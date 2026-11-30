@@ -369,9 +369,12 @@ def test_an_unsupported_lb_alone_is_backed_up(console):
     assert console.read_run(result["runId"])["verified"]
 
 def test_official_policy_is_available_without_matching_instances_and_rejects_other_types(console):
+    from armbackup.support import OFFICIAL_TYPES
+
     expand_subscription(console)
-    assert set(console.read_policy()["types"]) == {AGW, LB}
-    assert [entry["type"] for entry in console.public_context()["officialSupport"]] == [AGW, LB]
+    assert set(console.read_policy()["types"]) == OFFICIAL_TYPES
+    assert {AGW, LB} <= set(console.read_policy()["types"])
+    assert [entry["type"] for entry in console.public_context()["officialSupport"]][:2] == [AGW, LB]
     with pytest.raises(BackupError, match="Only official"):
         console.save_policy({"id": "not-official"}, {"policy": {"scopeIds": [SCOPE], "types": [PIP], "tags": []}})
 

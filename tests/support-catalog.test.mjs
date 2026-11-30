@@ -4,20 +4,29 @@ import { SUPPORTED_RESOURCES, officialPolicyTypes, legacyPolicyTypes, relatedPol
 import { DemoStore, savePolicy, DemoError } from "../src/armbackup/ui_static/model.mjs";
 
 test("official choices are fixed even with no instances and exclude contained or experimental types", () => {
-  assert.deepEqual(SUPPORTED_RESOURCES.map((entry) => entry.label), ["Application Gateway", "Load Balancer"]);
+  const labels = SUPPORTED_RESOURCES.map((entry) => entry.label);
+  assert.deepEqual(labels.slice(0, 2), ["Application Gateway", "Load Balancer"]);
+  assert.ok(labels.length >= 15);
+  assert.ok(labels.includes("Virtual Machine"));
+  assert.ok(labels.includes("AKS Cluster"));
+  assert.ok(labels.includes("Storage Account"));
   const types = SUPPORTED_RESOURCES.map((entry) => entry.type);
-  assert.deepEqual(officialPolicyTypes([types[0].toUpperCase(), "microsoft.cdn/profiles"]), [types[0]]);
-  assert.deepEqual(legacyPolicyTypes([...types, "microsoft.cdn/profiles"]), ["microsoft.cdn/profiles"]);
+  assert.ok(!types.includes("microsoft.network/publicipaddresses"));
+  assert.ok(!types.includes("microsoft.network/loadbalancers/backendaddresspools"));
+  assert.deepEqual(officialPolicyTypes([types[0].toUpperCase(), "microsoft.network/publicipaddresses"]), [types[0]]);
+  assert.deepEqual(legacyPolicyTypes([...types, "microsoft.network/publicipaddresses"]), ["microsoft.network/publicipaddresses"]);
 });
 
 test("each selectable resource type describes related and dependent resources in consistent English type names", () => {
-  const [agw, lb] = SUPPORTED_RESOURCES.map(resourceBackupCompanions);
+  const allCompanions = SUPPORTED_RESOURCES.map(resourceBackupCompanions);
+  const [agw, lb] = allCompanions;
   assert.equal(agw.relatedText, "Public IP · WAF Policy");
   assert.equal(agw.dependentText, "Listener · Backend Pool · HTTP Settings · Routing Rule · Health Probe");
   assert.equal(lb.relatedText, "Public IP");
   assert.equal(lb.dependentText, "Backend Pool · Load Balancing Rule · Health Probe");
-  for (const item of [agw.relatedText, agw.dependentText, lb.relatedText, lb.dependentText]) {
-    assert.doesNotMatch(item, /[가-힣]/);
+  for (const entry of allCompanions) {
+    if (entry.relatedText !== "없음") assert.doesNotMatch(entry.relatedText, /[가-힣]/);
+    if (entry.dependentText !== "없음") assert.doesNotMatch(entry.dependentText, /[가-힣]/);
   }
   assert.deepEqual(resourceBackupCompanions({}), { relatedText: "없음", dependentText: "없음" });
 });

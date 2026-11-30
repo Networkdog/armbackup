@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from functools import lru_cache
 from importlib.resources import files
@@ -16,6 +19,13 @@ LB = "microsoft.network/loadbalancers"
 LB_POOL = LB + "/backendaddresspools"
 WAF = "microsoft.network/applicationgatewaywebapplicationfirewallpolicies"
 PIP = "microsoft.network/publicipaddresses"
+AZFW = "microsoft.network/azurefirewalls"
+FW_POLICY = "microsoft.network/firewallpolicies"
+FW_RCG = FW_POLICY + "/rulecollectiongroups"
+NAT_GW = "microsoft.network/natgateways"
+PRIVATE_DNS = "microsoft.network/privatednszones"
+PRIVATE_DNS_LINK = PRIVATE_DNS + "/virtualnetworklinks"
+NIC = "microsoft.network/networkinterfaces"
 AFD = "microsoft.cdn/profiles"
 AFD_ENDPOINT = AFD + "/afdendpoints"
 AFD_ORIGIN_GROUP = AFD + "/origingroups"
@@ -24,19 +34,127 @@ AFD_ROUTE = AFD_ENDPOINT + "/routes"
 AFD_RULESET = AFD + "/rulesets"
 AFD_RULE = AFD_RULESET + "/rules"
 AFD_SECURITY = AFD + "/securitypolicies"
+VM = "microsoft.compute/virtualmachines"
+VM_EXT = VM + "/extensions"
+VMSS = "microsoft.compute/virtualmachinescalesets"
+VMSS_EXT = VMSS + "/extensions"
+DISK = "microsoft.compute/disks"
+WEB_SITE = "microsoft.web/sites"
+WEB_PLAN = "microsoft.web/serverfarms"
+CONTAINER_APP = "microsoft.app/containerapps"
+CONTAINER_ENV = "microsoft.app/managedenvironments"
+AKS = "microsoft.containerservice/managedclusters"
+KEY_VAULT = "microsoft.keyvault/vaults"
+STORAGE_ACCOUNT = "microsoft.storage/storageaccounts"
+UAMI = "microsoft.managedidentity/userassignedidentities"
+
+CONTAINED_PARENT_PREFIXES = (
+    AFD + "/",
+    LB + "/",
+    FW_POLICY + "/",
+    PRIVATE_DNS + "/",
+    VM + "/",
+    VMSS + "/",
+)
+
 PROFILE_LABELS = {
     NSG: ("NSG", "shield"), ROUTES: ("Route Table", "network"), VNET: ("Virtual Network", "network"),
     AGW: ("Application Gateway", "gateway"), LB: ("Load Balancer", "balance"),
     LB_POOL: ("Backend Pool", "balance"),
     WAF: ("WAF Policy", "shield"), PIP: ("Public IP", "globe"),
+    AZFW: ("Azure Firewall", "shield"), FW_POLICY: ("Firewall Policy", "shield"),
+    FW_RCG: ("Rule Collection Group", "sliders"), NAT_GW: ("NAT Gateway", "network"),
+    PRIVATE_DNS: ("Private DNS Zone", "globe"), PRIVATE_DNS_LINK: ("VNet Link", "network"),
+    NIC: ("Network Interface", "network"),
     AFD: ("Front Door", "globe"), AFD_ENDPOINT: ("Endpoint", "globe"),
     AFD_ORIGIN_GROUP: ("Origin Group", "network"), AFD_ORIGIN: ("Origin", "box"),
     AFD_ROUTE: ("Route", "network"), AFD_RULESET: ("Rule Set", "sliders"),
     AFD_RULE: ("Rule", "sliders"), AFD_SECURITY: ("Security Policy", "shield"),
+    VM: ("Virtual Machine", "box"), VM_EXT: ("VM Extension", "sliders"),
+    VMSS: ("VM Scale Set", "layers"), VMSS_EXT: ("VMSS Extension", "sliders"),
+    DISK: ("Managed Disk", "storage"),
+    WEB_SITE: ("App Service", "cloud"), WEB_PLAN: ("App Service Plan", "layers"),
+    CONTAINER_APP: ("Container App", "layers"), CONTAINER_ENV: ("Container Apps Env", "cloud"),
+    AKS: ("AKS Cluster", "layers"),
+    KEY_VAULT: ("Key Vault", "shield"),
+    STORAGE_ACCOUNT: ("Storage Account", "storage"),
+    UAMI: ("Managed Identity", "shield"),
 }
 SUPPORTED_TYPES = set(PROFILE_LABELS)
-PROFILE_APIS = {kind: "2024-02-01" if kind.startswith("microsoft.cdn/") else "2024-05-01"
-                for kind in SUPPORTED_TYPES}
+
+
+def _default_api_version(kind: str) -> str:
+    if kind.startswith("microsoft.cdn/"):
+        return "2024-02-01"
+    if kind.startswith("microsoft.network/privatednszones"):
+        return "2024-06-01"
+    if kind.startswith("microsoft.compute/"):
+        return "2024-07-01"
+    if kind.startswith("microsoft.web/"):
+        return "2023-12-01"
+    if kind.startswith("microsoft.app/"):
+        return "2024-03-01"
+    if kind.startswith("microsoft.containerservice/"):
+        return "2024-08-01"
+    if kind.startswith("microsoft.keyvault/"):
+        return "2023-07-01"
+    if kind.startswith("microsoft.storage/"):
+        return "2023-05-01"
+    if kind.startswith("microsoft.managedidentity/"):
+        return "2023-01-31"
+    return "2024-05-01"
+
+
+PROFILE_APIS: dict[str, str] = {kind: _default_api_version(kind) for kind in SUPPORTED_TYPES}
+_ACTIVE_API_VERSIONS: ContextVar[dict[str, str] | None] = ContextVar("_ACTIVE_API_VERSIONS", default=None)
+_ACTIVE_DROP_PATHS: ContextVar[dict[str, dict[str, str]] | None] = ContextVar("_ACTIVE_DROP_PATHS", default=None)
+
+
+def active_learned_api_versions() -> dict[str, str]:
+    return dict(_ACTIVE_API_VERSIONS.get() or {})
+
+
+def active_learned_drop_paths() -> dict[str, dict[str, str]]:
+    current = _ACTIVE_DROP_PATHS.get() or {}
+    return {kind: dict(paths) for kind, paths in current.items()}
+
+
+@contextmanager
+def learned_evolution_scope(
+    *,
+    api_versions: dict[str, str] | None = None,
+    drop_paths: dict[str, dict[str, str]] | None = None,
+) -> Iterator[None]:
+    merged_apis = active_learned_api_versions()
+    if api_versions:
+        for kind, version in api_versions.items():
+            if isinstance(kind, str) and isinstance(version, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}(-preview)?", version):
+                merged_apis[kind.lower()] = version
+    merged_drops = active_learned_drop_paths()
+    if drop_paths:
+        for kind, paths in drop_paths.items():
+            if isinstance(kind, str) and isinstance(paths, dict):
+                bucket = merged_drops.setdefault(kind.lower(), {})
+                for path, reason in paths.items():
+                    if isinstance(path, str) and path and isinstance(reason, str):
+                        bucket[path] = reason
+    tok_api = _ACTIVE_API_VERSIONS.set(merged_apis)
+    tok_drop = _ACTIVE_DROP_PATHS.set(merged_drops)
+    try:
+        yield
+    finally:
+        _ACTIVE_API_VERSIONS.reset(tok_api)
+        _ACTIVE_DROP_PATHS.reset(tok_drop)
+
+
+def effective_api_version(resource_type: str, configured: str | None = None) -> str:
+    kind = resource_type.lower()
+    learned = active_learned_api_versions()
+    if kind in learned:
+        return learned[kind]
+    if configured:
+        return configured
+    return PROFILE_APIS.get(kind, _default_api_version(kind))
 
 
 def arm_identity(resource_id: str) -> tuple[str, str, str | None]:
@@ -56,7 +174,7 @@ def arm_identity(resource_id: str) -> tuple[str, str, str | None]:
 
 def ownership_parent(resource_id: str) -> str | None:
     kind = arm_identity(resource_id)[0]
-    if kind.startswith((AFD + "/", LB + "/")):
+    if kind.startswith(CONTAINED_PARENT_PREFIXES):
         return "/".join(resource_id.split("/")[:9])
     return None
 
@@ -64,7 +182,7 @@ def ownership_parent(resource_id: str) -> str | None:
 def snapshot_tags(envelope: JsonObject) -> JsonObject:
     raw = object_value(envelope.get("raw"), "snapshot raw")
     metadata = object_value(envelope.get("metadata", {}), "snapshot metadata")
-    if str(envelope.get("resourceType", "")).startswith((AFD + "/", LB + "/")):
+    if str(envelope.get("resourceType", "")).lower().startswith(CONTAINED_PARENT_PREFIXES):
         owner = ownership_parent(envelope["resourceId"])
         if owner and str(metadata.get("ownershipParent", "")).lower() == owner.lower():
             return object_value(metadata.get("tags", {}), "captured ownership tags")
@@ -167,14 +285,270 @@ def _project(
     return deepcopy(value)
 
 
+_UNIVERSAL_READONLY_KEYS = {
+    "provisioningState",
+    "resourceGuid",
+    "uniqueIdentifier",
+    "etag",
+    "systemData",
+    "createdTime",
+    "changedTime",
+    "lastModifiedTime",
+    "timeCreated",
+    "instanceView",
+    "statuses",
+}
+
+_ADAPTIVE_READONLY_PROPERTIES: dict[str, set[str]] = {
+    AZFW: {"hubIPAddresses"},
+    FW_POLICY: {"firewalls", "childPolicies", "ruleCollectionGroups", "size"},
+    NAT_GW: {"subnets"},
+    PRIVATE_DNS: {
+        "maxNumberOfRecordSets",
+        "numberOfRecordSets",
+        "maxNumberOfVirtualNetworkLinks",
+        "numberOfVirtualNetworkLinks",
+        "maxNumberOfVirtualNetworkLinksWithRegistration",
+        "numberOfVirtualNetworkLinksWithRegistration",
+        "internalId",
+    },
+    PRIVATE_DNS_LINK: {"virtualNetworkLinkState"},
+    NIC: {"macAddress", "virtualMachine", "hostedWorkloads", "tapConfigurations", "primary"},
+    VM: {"vmId"},
+    VMSS: {"uniqueId"},
+    DISK: {
+        "managedBy",
+        "managedByExtended",
+        "diskState",
+        "diskSizeBytes",
+        "uniqueId",
+        "shareInfo",
+        "LastOwnershipUpdateTime",
+        "burstingEnabledTime",
+    },
+    WEB_SITE: {
+        "defaultHostName",
+        "outboundIpAddresses",
+        "possibleOutboundIpAddresses",
+        "repositorySiteName",
+        "usageState",
+        "availabilityState",
+        "state",
+        "hostNames",
+        "enabledHostNames",
+        "slotSwapStatus",
+        "suspendedTill",
+        "maxNumberOfWorkers",
+        "inProgressOperationId",
+        "inboundIpAddress",
+        "customDomainVerificationId",
+    },
+    WEB_PLAN: {
+        "status",
+        "numberOfSites",
+        "resourceGroup",
+        "geoRegion",
+        "subscription",
+        "maximumNumberOfWorkers",
+    },
+    CONTAINER_APP: {
+        "latestRevisionName",
+        "latestReadyRevisionName",
+        "latestRevisionFqdn",
+        "customDomainVerificationId",
+        "outboundIpAddresses",
+        "eventStreamEndpoint",
+        "runningStatus",
+    },
+    CONTAINER_ENV: {"defaultDomain", "staticIp", "deploymentErrors", "eventStreamEndpoint"},
+    AKS: {"fqdn", "privateFQDN", "azurePortalFQDN", "currentKubernetesVersion", "maxAgentPools"},
+    KEY_VAULT: {"vaultUri", "hsmPoolResourceId"},
+    STORAGE_ACCOUNT: {
+        "primaryEndpoints",
+        "secondaryEndpoints",
+        "primaryLocation",
+        "secondaryLocation",
+        "statusOfPrimary",
+        "statusOfSecondary",
+        "creationTime",
+        "keyCreationTime",
+        "privateEndpointConnections",
+        "accountMigrationInProgress",
+        "geoReplicationStats",
+        "failoverInProgress",
+    },
+    UAMI: {"tenantId", "principalId", "clientId"},
+}
+
+_SECRET_FIELD_NAMES = {
+    "adminPassword",
+    "protectedSettings",
+    "publishingPassword",
+    "keyVaultSecretValue",
+}
+
+
+def _drop_dot_path(
+    node: object,
+    segments: list[str],
+    prefix: str,
+    reason: str,
+    omissions: list[JsonObject],
+) -> None:
+    if not segments:
+        return
+    head = segments[0]
+    rest = segments[1:]
+    wildcard = head.endswith("[]") or head.endswith("[*]")
+    key = head[:-2] if head.endswith("[]") else head[:-3] if head.endswith("[*]") else head
+    if not isinstance(node, dict) or key not in node:
+        return
+    if not rest and not wildcard:
+        node.pop(key, None)
+        omissions.append({"path": f"{prefix}.{key}" if prefix else key, "change": "dropped", "reason": reason})
+        return
+    child = node.get(key)
+    next_prefix = f"{prefix}.{key}" if prefix else key
+    if wildcard and isinstance(child, list):
+        for index, item in enumerate(child):
+            label = (
+                f"{next_prefix}[name={item['name']}]"
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+                else f"{next_prefix}[{index}]"
+            )
+            if rest:
+                _drop_dot_path(item, rest, label, reason, omissions)
+    elif rest:
+        _drop_dot_path(child, rest, next_prefix, reason, omissions)
+
+
+def _apply_learned_drops(source: JsonObject, resource_type: str, omissions: list[JsonObject]) -> JsonObject:
+    active_drops = active_learned_drop_paths()
+    rules = {**active_drops.get("*", {}), **active_drops.get(resource_type.lower(), {})}
+    if not rules:
+        return source
+    cloned = deepcopy(source)
+    for path, reason in rules.items():
+        clean = path[9:] if path.startswith("resource.") else path
+        _drop_dot_path(cloned, clean.split("."), "", reason, omissions)
+    return cloned
+
+
+def _clean_identity(identity: object) -> JsonObject | None:
+    if not isinstance(identity, dict):
+        return None
+    result: JsonObject = {}
+    if isinstance(identity.get("type"), str):
+        result["type"] = identity["type"]
+    uamis = identity.get("userAssignedIdentities")
+    if isinstance(uamis, dict):
+        result["userAssignedIdentities"] = {str(uid): {} for uid in uamis if isinstance(uid, str)}
+    return result or None
+
+
+def _project_adaptive_value(
+    value: object,
+    path: str,
+    *,
+    own_id: str,
+    omissions: list[JsonObject],
+    root_readonly: set[str] | None = None,
+) -> object:
+    if isinstance(value, dict):
+        result: JsonObject = {}
+        extra_readonly = root_readonly or set()
+        for key, child in value.items():
+            if key in _UNIVERSAL_READONLY_KEYS or key in extra_readonly:
+                continue
+            if "[" in path and key == "type":
+                continue
+            if "[" in path and key == "id" and isinstance(child, str) and own_id and child.lower().startswith(own_id + "/"):
+                continue
+            child_path = f"{path}.{key}" if path else key
+            if key in _SECRET_FIELD_NAMES and child is not None:
+                omissions.append({
+                    "path": child_path,
+                    "change": "dropped",
+                    "reason": f"쓰기 전용 비밀 속성({key})은 백업 원본에 평문이 없거나 재전송할 수 없어 제외합니다.",
+                })
+                continue
+            if path == "properties.configuration.secrets[]" and key == "value" and child is not None:
+                omissions.append({
+                    "path": child_path,
+                    "change": "dropped",
+                    "reason": "Container App 시크릿 원문 값(value)은 재전송 대상에서 제외합니다.",
+                })
+                continue
+            if path == "properties.configuration.ingress" and key == "fqdn":
+                continue
+            if path == "properties.oidcIssuerProfile" and key == "issuerURL":
+                continue
+            projected = _project_adaptive_value(child, child_path, own_id=own_id, omissions=omissions)
+            result[key] = projected
+        return result
+    if isinstance(value, list):
+        items: list[object] = []
+        for index, item in enumerate(value):
+            item_path = (
+                f"{path}[name={item['name']}]"
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]
+                else f"{path}[]"
+                if path.endswith("secrets")
+                else f"{path}[{index}]"
+            )
+            items.append(_project_adaptive_value(item, item_path, own_id=own_id, omissions=omissions))
+        return items
+    return deepcopy(value)
+
+
+def _project_adaptive(raw: JsonObject, resource_type: str, omissions: list[JsonObject]) -> JsonObject:
+    object_value(raw, "resource")
+    kind = resource_type.lower()
+    own_id = str(raw.get("id", "")).lower()
+    body: JsonObject = {}
+    for top_key in ("location", "extendedLocation", "zones", "sku", "kind", "plan", "tags"):
+        if top_key in raw and raw[top_key] is not None:
+            body[top_key] = deepcopy(raw[top_key])
+    cleaned_identity = _clean_identity(raw.get("identity"))
+    if cleaned_identity is not None:
+        body["identity"] = cleaned_identity
+    if "properties" in raw and raw["properties"] is not None:
+        props = object_value(raw["properties"], "properties")
+        projected_props = object_value(
+            _project_adaptive_value(
+                props,
+                "properties",
+                own_id=own_id,
+                omissions=omissions,
+                root_readonly=_ADAPTIVE_READONLY_PROPERTIES.get(kind, set()),
+            ),
+            "projected properties",
+        )
+        if kind == AZFW:
+            for ip_cfg in projected_props.get("ipConfigurations", []) if isinstance(projected_props.get("ipConfigurations"), list) else []:
+                if isinstance(ip_cfg, dict) and isinstance(ip_cfg.get("properties"), dict):
+                    ip_cfg["properties"].pop("privateIPAddress", None)
+        if kind == UAMI and not projected_props:
+            pass
+        else:
+            body["properties"] = projected_props
+    return body
+
+
 def restore_projection(raw: JsonObject, resource_type: str) -> tuple[JsonObject, list[JsonObject]]:
-    if resource_type in {NSG, ROUTES}:
-        return project_body(raw, resource_type), []
-    schema = contracts()["roots"].get(resource_type)
-    if schema is None:
-        raise BackupError("No reviewed restore field contract for this type")
+    kind = resource_type.lower()
     omissions: list[JsonObject] = []
-    source = raw
+    learned_raw = _apply_learned_drops(raw, kind, omissions)
+    if kind in {NSG, ROUTES}:
+        return project_body(learned_raw, kind), omissions
+    schema = contracts()["roots"].get(kind)
+    if schema is None:
+        if kind in SUPPORTED_TYPES or kind in active_learned_api_versions():
+            return _project_adaptive(learned_raw, kind, omissions), omissions
+        raise BackupError("No reviewed restore field contract for this type")
+    source = learned_raw
+    raw = learned_raw
+    resource_type = kind
     if resource_type in {LB, LB_POOL}:
         source = deepcopy(raw)
         pools = (source.get("properties", {}).get("backendAddressPools", []) if resource_type == LB

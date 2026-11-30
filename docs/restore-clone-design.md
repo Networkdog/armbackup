@@ -1,10 +1,9 @@
 # 복원·복제 코어 엔진 및 사용자 인터페이스 설계 명세
 
-> 범위: Azure 제어 평면(Control Plane) 형상 백업·복원·복제의 공통 의미 규칙, 리소스 종류별 고유 제약, 확장 가능한 코어 아키텍처, 오류 예방 중심 사용자 인터페이스 계약.
-> 현재 공식 지원: **Standard Load Balancer**, **Application Gateway (WAF_v2)** 및 동반 리소스(`Public IP`, `Backend Pool`, `WAF Policy`, 공유 `VNet/Subnet`).
-> 차기 로드맵 설계 반영: **Virtual Machine (VM)**, **Virtual Machine Scale Set (VMSS)** 및 동반 리소스(`Network Interface`, `Managed Disk`, `Extension`, 공유 `Availability Set`·`Proximity Placement Group`·`Image`·`Key Vault`).
+> 범위: Azure 제어 평면(Control Plane) 형상 백업·복원·복제의 공통 의미 규칙, 리소스 종류별 고유 제약, Microsoft Foundry Agent 기반 적응형 실행·자가 진화 메모리 아키텍처, 오류 예방 중심 사용자 인터페이스 계약.
+> 현재 공식 지원(루트 17종 + 동반·하위 리소스): **Application Gateway**, **Load Balancer**, **Azure Firewall**, **Firewall Policy**, **Virtual Network**, **Network Security Group**, **Route Table**, **NAT Gateway**, **Private DNS Zone**, **Front Door**, **Virtual Machine**, **Virtual Machine Scale Set**, **App Service**, **Container App**, **AKS Cluster**, **Key Vault**, **Storage Account** 및 동반·하위 리소스(`Public IP`, `Backend Pool`, `WAF Policy`, `Rule Collection Group`, `Virtual Network Link`, `Network Interface`, `Managed Disk`, `VM/VMSS Extension`, `App Service Plan`, `User-Assigned Identity`, `Container Apps Environment`, `Subnet`, `AFD Endpoint/OriginGroup/Origin/Route/RuleSet/Rule/SecurityPolicy`).
 
-**한 줄 요약** — ARM 원본 응답(raw JSON)을 그대로 다시 `PUT`하지 않고, **① 리소스 종속·노출 관계 6분류**, **② 상태 의존·생성 후 불변 속성 5등급**, **③ 복제 고유 충돌·바인딩 규칙**을 선언형 리소스 명세(`ResourceTypeSpec`)로 모델링하여 코어 엔진과 UI가 실행 전에 오류 원인을 자동으로 해소하거나 안내한다.
+**한 줄 요약** — ARM 원본 응답(raw JSON)을 그대로 다시 `PUT`하지 않고, **① 리소스 종속·노출 관계 6분류**, **② 상태 의존·생성 후 불변 속성 5등급**, **③ 복제 고유 충돌·바인딩 규칙**, **④ Microsoft Foundry Agent 기반 리소스별 동적 계획·단계별 피드백 실시간 보정·Blob 자가 진화 메모리(`console/agent-memory/`)**를 결합해 리소스 상태와 향후 Azure API 업데이트에도 끊김 없이 적응한다.
 
 ---
 

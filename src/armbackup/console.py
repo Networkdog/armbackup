@@ -46,6 +46,14 @@ from armbackup.contracts import (
 )
 from armbackup.discovery import Resource, discover, management_groups
 from armbackup.events import make_events, verify_log_destination
+from armbackup.foundry_agent import (
+    AgentMemoryStore,
+    AgentReasoner,
+    FoundryAgentConfig,
+    FoundryProjectClient,
+    ProviderApiResolver,
+    RestoreAgentOrchestrator,
+)
 from armbackup.http import ArmClient
 from armbackup.local_archive import LocalArchive
 from armbackup.monitoring import LogsReader, activity_changes, resource_actor
@@ -55,9 +63,14 @@ from armbackup.resource_profiles import (
     AFD_ORIGIN_GROUP,
     AFD_RULESET,
     AGW,
+    FW_POLICY,
     LB,
+    PRIVATE_DNS,
     PROFILE_APIS,
     SUPPORTED_TYPES,
+    VM,
+    VMSS,
+    active_learned_api_versions,
     arm_identity,
     references,
     restore_body,
@@ -107,6 +120,7 @@ class ConsoleConfig:
     inventory_scope: Literal["lab", "subscription"] = "subscription"
     logging_warning: str = ""
     storage_subscription: str = ""
+    foundry: FoundryAgentConfig = FoundryAgentConfig()
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> ConsoleConfig:
@@ -236,6 +250,7 @@ class ConsoleConfig:
             capture, workspace_name, subscription_name, lab_id, guid,
             restore_raw == "true", int(days_raw), "blob", None,
             inventory_scope, log_warning, storage_sub,
+            FoundryAgentConfig.from_environment(env),
         )
         if result.logging_warning:
             print(json.dumps({"Event": "logging_config_degraded", "Message": result.logging_warning},
@@ -303,7 +318,7 @@ class ConsoleConfig:
         result = cls(capture, data["workspace_name"], data["subscription_name"],
                      lab_id, guid, enabled, days, archive_mode,
                      (path.parent / local_path).resolve() if isinstance(local_path, str) else None,
-                     inventory_scope, log_warning)
+                     inventory_scope, log_warning, "", FoundryAgentConfig.from_environment())
         if capture.logging_enabled:
             allowed_log_prefix = (
                 f"/subscriptions/{result.subscription.lower()}/resourcegroups/"
@@ -367,9 +382,13 @@ class ConsoleConfig:
         return Resource(resource_id, kind, parts[2] if target_scope else self.subscription, parts[4].lower())
 
     def api_version(self, resource_type: str) -> str:
-        if resource_type not in PROFILE_APIS:
+        kind = resource_type.lower()
+        learned = active_learned_api_versions()
+        if kind in learned:
+            return learned[kind]
+        if kind not in PROFILE_APIS:
             raise BackupError("No reviewed API version for this resource profile")
-        return self.capture.api_versions.get(resource_type, PROFILE_APIS[resource_type])
+        return self.capture.api_versions.get(kind, PROFILE_APIS[kind])
 
 
 class ScopedEvents:
@@ -413,6 +432,7 @@ class LiveConsole:
     def __init__(
         self, config: ConsoleConfig, arm: Arm, archive: BrowseArchive,
         events_factory: Callable[[str], Events], logs_reader: LogsReader,
+        *, agent_reasoner: AgentReasoner | None = None,
     ) -> None:
         self.config, self.arm, self.archive = config, arm, archive
         self.events_factory, self.logs_reader = events_factory, logs_reader
@@ -428,6 +448,13 @@ class LiveConsole:
         self.tenant_id = ""
         self.seed_dir: Path | None = None
         self.on_state_change: Callable[[], None] = lambda: None
+        self.agent_memory = AgentMemoryStore(archive)
+        self.agent_orchestrator = RestoreAgentOrchestrator(
+            config=config.foundry,
+            memory_store=self.agent_memory,
+            api_resolver=ProviderApiResolver(arm),
+            reasoner=agent_reasoner,
+        )
         self.views = StateRefresher(self.state_view, self.collect_state)
 
     def bootstrap_storage(self, seed_dir: Path | None = None) -> bool:
@@ -495,6 +522,7 @@ class LiveConsole:
                 defer_preflight=snapshot_only,
             )
         holder: list[LiveConsole] = []
+        reasoner = FoundryProjectClient(config.foundry, auth) if config.foundry.enabled else None
         result = cls(
             config, arm, archive,
             lambda run_id: make_events(
@@ -502,6 +530,7 @@ class LiveConsole:
                 on_warning=(lambda msg: holder[0]._record_logging_warning(msg)) if holder else None,
             ),
             LogsReader(auth, config.workspace_guid, config.scope),
+            agent_reasoner=reasoner,
         )
         holder.append(result)
         result.snapshot_only = snapshot_only
@@ -636,6 +665,22 @@ class LiveConsole:
                 if child["id"].lower() not in seen:
                     result.append(child)
                     seen.add(child["id"].lower())
+        for parent_type, collection_name in (
+            (FW_POLICY, "ruleCollectionGroups"),
+            (PRIVATE_DNS, "virtualNetworkLinks"),
+            (VM, "extensions"),
+            (VMSS, "extensions"),
+        ):
+            for parent in [raw for raw in result if str(raw["type"]).lower() == parent_type]:
+                parent_created = resource_created_at(parent)
+                for child in children(parent, collection_name, self.config.api_version(parent_type)):
+                    self.config.read_resource(child.get("id", ""))
+                    child_created = resource_created_at(child) or parent_created
+                    child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
+                             **({"createdTime": child_created} if child_created else {})}
+                    if child["id"].lower() not in seen:
+                        result.append(child)
+                        seen.add(child["id"].lower())
         for profile in roots:
             profile_created = resource_created_at(profile)
             for collection in ("afdEndpoints", "originGroups", "ruleSets", "securityPolicies"):
@@ -1173,6 +1218,12 @@ class LiveConsole:
             "loggingEnabled": self.config.capture.logging_enabled and self.logging_healthy,
             "loggingConfigured": bool(self.config.workspace_guid),
             "loggingWarning": self.logging_warning,
+            "foundryAgent": {
+                "configured": self.config.foundry.enabled,
+                "engineMode": "foundry-agent" if self.config.foundry.enabled else "adaptive-local",
+                "agentName": self.config.foundry.agent_name,
+                "modelDeployment": self.config.foundry.model_deployment if self.config.foundry.enabled else "",
+            },
             "limitations": [
                 "Only the configured subscription and reviewed resource profiles are authorized",
                 "NSG/route-table configuration only; attachments and data plane are not restored",
@@ -1224,10 +1275,14 @@ class LiveConsole:
         after = self.read_run(after_run)
         return history_detail(before, after, resource_id)
 
+    def agent_status(self) -> JsonObject:
+        return self.agent_orchestrator.status_summary()
+
     def bundle_graph(self, run_id: str) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 
-        return BundleConsole(self).graph(run_id)
+        with self.agent_memory.evolution_scope():
+            return BundleConsole(self).graph(run_id)
 
     def bundle_inventory(self) -> JsonObject:
         if self.snapshot_only:
@@ -1237,7 +1292,8 @@ class LiveConsole:
     def live_bundle_inventory(self) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 
-        graph = BundleConsole(self).inventory_graph()
+        with self.agent_memory.evolution_scope():
+            graph = BundleConsole(self).inventory_graph()
         for node in graph["nodes"]:
             node.pop("body", None)
         return graph
@@ -1245,22 +1301,26 @@ class LiveConsole:
     def bundle_review(self, payload: JsonObject) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 
-        return BundleConsole(self).prepare(payload)
+        with self.agent_memory.evolution_scope():
+            return BundleConsole(self).prepare(payload)
 
     def restore_targets(self, subscription_id: str = "", *, include_networks: bool = False) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 
-        return BundleConsole(self).targets(subscription_id, include_networks=include_networks)
+        with self.agent_memory.evolution_scope():
+            return BundleConsole(self).targets(subscription_id, include_networks=include_networks)
 
     def bundle_backup(self, job: JsonObject, payload: JsonObject) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 
-        return BundleConsole(self).backup(job, payload)
+        with self.agent_memory.evolution_scope():
+            return BundleConsole(self).backup(job, payload)
 
     def bundle_restore(self, job: JsonObject, payload: JsonObject) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 
-        return BundleConsole(self).restore(job, payload)
+        with self.agent_memory.evolution_scope():
+            return BundleConsole(self).restore(job, payload)
 
     def events(self, run_id: str, correlation_id: str, ticket: str = "") -> ScopedEvents:
         return ScopedEvents(self.events_factory(run_id), self.config.scope, correlation_id, ticket)
@@ -1298,14 +1358,18 @@ class LiveConsole:
                         identifiers.add(child["id"].lower())
                         chosen.append(child)
                 resource = self.config.read_resource(raw["id"])
-                if self.config.api_version(resource.type) != profile["apiVersion"]:
+                expected_profile_api = active_learned_api_versions().get(resource.type) or profile["apiVersion"]
+                if self.config.api_version(resource.type) != expected_profile_api:
                     raise BackupError("Configured capture API differs from the official support profile")
                 observed = self.observe(resource, self.config.api_version(resource.type))
                 if observed["status"] != "present":
                     raise BackupError("Official backup source cannot be confirmed: " + resource.id)
                 # Backup stores the raw ARM response; whether it can be restored is judged separately.
                 verify_backup_source(observed["raw"])
+                own_sub_prefix = f"/subscriptions/{self.config.subscription.lower()}/"
                 for reference in references(observed["raw"]):
+                    if not str(reference["id"]).lower().startswith(own_sub_prefix):
+                        continue
                     if related_kind(reference["id"]) not in profile["relatedTypes"]:
                         continue
                     key = reference["id"].lower()
@@ -1340,7 +1404,7 @@ class LiveConsole:
         job["phase"] = "capturing"
         capture_config = replace(self.config.capture,
                                  resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
-                                 api_versions={**PROFILE_APIS, **self.config.capture.api_versions})
+                                 api_versions={**PROFILE_APIS, **self.config.capture.api_versions, **active_learned_api_versions()})
         manifest = Backup(capture_config, self.arm, self.archive, events).run(
             run_id, inventory=selected, inventory_source="ARM allowed-scope list reconciled with ARG",
             selection=selection,
@@ -1731,9 +1795,10 @@ class LiveConsole:
         try:
             if self.snapshot_only:
                 self.verify_connection()
-            result = {"backup": self.backup, "policy": self.save_policy,
-                      "restore": self.restore, "bundle-backup": self.bundle_backup,
-                      "bundle-restore": self.bundle_restore, "purge": self.purge}[action](job, payload)
+            with self.agent_memory.evolution_scope():
+                result = {"backup": self.backup, "policy": self.save_policy,
+                          "restore": self.restore, "bundle-backup": self.bundle_backup,
+                          "bundle-restore": self.bundle_restore, "purge": self.purge}[action](job, payload)
             with self.jobs_lock:
                 job.update({"status": "Succeeded", "phase": "complete", "result": deepcopy(result)})
         except (BackupError, AzureError, OSError, ValueError) as exc:

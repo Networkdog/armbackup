@@ -194,6 +194,7 @@ export function readableJob(job) {
     discovery: "ARG·현재 범위 확인", capturing: "ARM 형상 수집·지정 저장소 보관",
     purging: "저장된 백업 삭제", "rebuilding-view": "화면 데이터 다시 구성",
     "safety-backup": "현재 형상 안전 백업·무결성 확인", applying: "ARM 적용·프로비저닝 대기",
+    "adapting-plan": "피드백 기반 작업 계획 자동 수정",
     verification: "사후 형상 검증", "persisting-audit": "영속 완료 기록 보관", complete: "완료" };
   const actionLabel = job.savePolicy ? "대상 저장 후 백업" : actions[job.action] || job.action;
   const phaseLabel = phases[job.phase] || job.phase;
@@ -303,6 +304,7 @@ export class LiveClient {
     return this.request(`/api/restore-targets${params.length ? `?${params.join("&")}` : ""}`);
   }
   async admin() { return this.request("/api/admin"); }
+  async agentStatus() { return this.request("/api/agent"); }
   async storage(prefix = "") {
     return this.request(prefix ? `/api/storage?prefix=${encodeURIComponent(prefix)}` : "/api/storage");
   }

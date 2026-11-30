@@ -71,6 +71,7 @@ export function classifyDirectory(path, configuredPrefix = "") {
   if (rel === "console/labels") return "백업 설명 라벨";
   if (rel === "console/plans" || rel === "console/bundle-plans") return "복원·복제 검토 계획";
   if (rel === "console/claims" || rel === "console/bundle-claims") return "복원 일회 승인 기록";
+  if (rel === "console/agent-memory" || rel.startsWith("console/agent-memory/")) return "에이전트 진화 메모리";
   if (rel.startsWith("console/schedule-")) return "일일 백업 예약";
   if (rel === "locks") return "동시 실행 잠금";
   return "디렉터리";
@@ -88,6 +89,7 @@ export function classifyBlob(name, configuredPrefix = "") {
   if (/^console\/labels\/[^/]+\.json$/.test(rel)) return { label: "백업 설명 라벨", icon: "logs" };
   if (/^console\/jobs\/[^/]+\/[^/]+\.json$/.test(rel)) return { label: "작업 이력 레코드", icon: "logs" };
   if (/^console\/(?:plans|bundle-plans|claims|bundle-claims)\/[^/]+\.json$/.test(rel)) return { label: "복원 계획·승인", icon: "restore" };
+  if (/^console\/agent-memory\/[^/]+\.json$/.test(rel)) return { label: "에이전트 진화 메모리", icon: "spark" };
   if (/^console\/schedule-[^/]+\/[^/]+\.json$/.test(rel)) return { label: "일일 백업 예약", icon: "calendar" };
   if (rel.startsWith("locks/") || rel.endsWith(".lock")) return { label: "범위 잠금", icon: "shield" };
   return { label: "Blob", icon: "logs" };

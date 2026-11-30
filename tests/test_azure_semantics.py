@@ -747,7 +747,7 @@ def test_roadmap_compute_specs_cover_vm_and_vmss_mutability_and_power_states():
     )
 
     assert {NIC, DISK} <= EXCLUSIVE_TARGETS
-    assert RESOURCE_SPECS[VM].stage == "roadmap" and RESOURCE_SPECS[VMSS].stage == "roadmap"
+    assert RESOURCE_SPECS[VM].stage == "official" and RESOURCE_SPECS[VMSS].stage == "official"
     snap_vm = {"location": "koreacentral", "zones": ["1"], "properties": {
         "hardwareProfile": {"vmSize": "Standard_D4s_v5"},
         "osProfile": {"computerName": "web-01", "adminUsername": "azureuser"},

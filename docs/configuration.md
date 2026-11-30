@@ -77,3 +77,18 @@ ARG Query API 버전은 현재 `2024-04-01`이고, 그것은 원본 자원의 `c
 실행 전에 DCR의 stream·schema·Workspace·endpoint를 실제 조회해 검사한다. DCR의 `transformKql`은 생략 또는 `source`만 허용한다. 지정 stream을 다른 Workspace로도 보내는 dataFlow는 거부한다.
 
 로그는 Workspace의 Logs Ingestion API 호환 custom table에 저장한다. 권장 테이블명은 `ArmBackup_CL`, stream은 `Custom-ArmBackup`, output stream은 `Custom-ArmBackup_CL`이다. [배포의 DCR 설정](deployment.md)을 따른다.
+
+## Microsoft Foundry Agent 및 자가 진화 메모리 설정 (선택)
+
+복원·복제 오케스트레이터(`foundry_agent.py`)는 Microsoft Foundry Project 엔드포인트가 구성된 경우 Foundry Prompt Agent + Responses API(`https://ai.azure.com/.default` 관리 ID 토큰 사용, 비밀키 불필요)로 리소스별 작업 계획 수립과 단계별 피드백 진단을 수행하며, 미구성 또는 네트워크 격리 시에도 로컬 적응형 계획·피드백 보정 엔진으로 중단 없이 동작한다.
+
+| 환경 변수 | 기본값 | 동작 |
+| --- | --- | --- |
+| `ARMBACKUP_FOUNDRY_PROJECT_ENDPOINT` | 미설정 (`""`) | `https://<account>.services.ai.azure.com/api/projects/<project>` 형식의 Foundry 프로젝트 엔드포인트 (`AZURE_AI_PROJECT_ENDPOINT` 호환) |
+| `ARMBACKUP_FOUNDRY_MODEL` | `gpt-4.1` | 에이전트 계획·피드백 추론에 사용할 Foundry 모델 배포 이름 (`MODEL_DEPLOYMENT_NAME` 호환) |
+| `ARMBACKUP_FOUNDRY_AGENT_NAME` | `armbackup-restore-agent` | Foundry 프로젝트 내 버전 관리되는 Prompt Agent 이름 |
+| `ARMBACKUP_FOUNDRY_MEMORY_STORE` | 미설정 (`""`) | 선택적 Foundry `memory_search_preview` 스토어 이름 |
+| `ARMBACKUP_FOUNDRY_TIMEOUT_SECONDS` | `25` | Foundry API 요청 타임아웃(`5..120`초) |
+
+데이터베이스를 사용하지 않는 아키텍처 원칙에 따라, 실행 과정에서 학습된 Azure API 버전 매핑(`api_version_override`), 신규 읽기 전용 제외 속성(`drop_field`), 불변 속성(`immutable_field`), 실행 인사이트는 모두 Blob 저장소의 `console/agent-memory/<timestamp>-<id>.json`에 불변(write-once) 객체로 저장되어 다음 백업·복원·복제 작업의 컨텍스트로 자동 재활용된다.
+

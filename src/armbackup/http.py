@@ -33,13 +33,37 @@ def arm_url(path: str, api_version: str | None) -> str:
     return url.geturl()
 
 
-def error_code(response: requests.Response) -> str:
+_DATE_VER_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2}(?:-preview)?)\b")
+_SAFE_TARGET_RE = re.compile(r"^[A-Za-z0-9_.\[\]$-]{1,120}$")
+_PROP_NAME_RE = re.compile(r"(?:property|parameter|field)\s+['\"]([A-Za-z0-9_.\[\]$-]{1,120})['\"]", re.IGNORECASE)
+
+
+def error_meta(response: requests.Response) -> tuple[str, str, tuple[str, ...]]:
     try:
         data = response.json()
     except ValueError:
-        return "InvalidErrorResponse"
-    code = data.get("error", {}).get("code", "ArmError") if isinstance(data, dict) else "ArmError"
-    return code if isinstance(code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", code) else "ArmError"
+        return "InvalidErrorResponse", "", ()
+    err = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(err, dict):
+        return "ArmError", "", ()
+    raw_code = err.get("code", "ArmError")
+    code = raw_code if isinstance(raw_code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", raw_code) else "ArmError"
+    raw_target = err.get("target", "")
+    target = raw_target if isinstance(raw_target, str) and _SAFE_TARGET_RE.fullmatch(raw_target) else ""
+    msg = err.get("message", "")
+    api_vers: tuple[str, ...] = ()
+    if isinstance(msg, str):
+        if "api-version" in msg.lower() or "apiversion" in code.lower():
+            api_vers = tuple(dict.fromkeys(m.group(1) for m in _DATE_VER_RE.finditer(msg)))
+        if not target:
+            prop_match = _PROP_NAME_RE.search(msg)
+            if prop_match and _SAFE_TARGET_RE.fullmatch(prop_match.group(1)):
+                target = prop_match.group(1)
+    return code, target, api_vers
+
+
+def error_code(response: requests.Response) -> str:
+    return error_meta(response)[0]
 
 
 def retry_delay(value: str | None, attempt: int) -> float:
@@ -97,7 +121,13 @@ class ArmClient:
                 self.sleep(retry_delay(response.headers.get("Retry-After"), attempt))
                 continue
             if not 200 <= response.status_code < 300:
-                raise ArmHttpError(response.status_code, error_code(response))
+                code, target, supported_vers = error_meta(response)
+                raise ArmHttpError(
+                    response.status_code,
+                    code,
+                    target=target,
+                    supported_api_versions=supported_vers,
+                )
             return response
         raise BackupError("ARM retry loop exhausted")
 

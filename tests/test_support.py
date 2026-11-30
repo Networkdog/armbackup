@@ -31,8 +31,10 @@ def balancer():
 
 
 def test_official_roots_are_fixed_prioritized_and_do_not_include_dependency_types():
-    assert [entry["type"] for entry in CATALOG["resources"]] == [AGW, LB]
-    assert OFFICIAL_TYPES == {AGW, LB}
+    catalog_types = [entry["type"] for entry in CATALOG["resources"]]
+    assert catalog_types[:2] == [AGW, LB]
+    assert len(catalog_types) >= 15
+    assert OFFICIAL_TYPES == set(catalog_types)
     assert not {WAF, PIP, LB_POOL} & OFFICIAL_TYPES
     verify_official_configuration(gateway())
     verify_official_configuration(balancer())

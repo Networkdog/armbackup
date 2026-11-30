@@ -9,6 +9,7 @@ from armbackup.resource_profiles import (
     LB,
     PROFILE_APIS,
     SUPPORTED_TYPES,
+    active_learned_api_versions,
     arm_identity,
     references,
     restore_projection,
@@ -24,7 +25,8 @@ def verify_backup_source(raw: JsonObject) -> None:
     """Backup only needs a stable, official-type source; restorability is judged separately."""
     if str(raw.get("type", "")).lower() not in OFFICIAL_TYPES:
         raise BackupError("This resource is not an official selectable backup type")
-    if raw.get("properties", {}).get("provisioningState") not in {None, "Succeeded"}:
+    props = raw.get("properties")
+    if isinstance(props, dict) and props.get("provisioningState") not in {None, "Succeeded"}:
         raise BackupError("Official backup requires a stable successfully provisioned resource")
 
 
@@ -34,10 +36,12 @@ def verify_restore_profile(raw: JsonObject) -> None:
     if kind not in OFFICIAL_TYPES:
         raise BackupError("This resource is not an official selectable backup type")
     props = raw.get("properties")
-    if not isinstance(props, dict):
+    if props is not None and not isinstance(props, dict):
+        raise BackupError("Resource properties are missing or malformed")
+    if kind in {AGW, LB} and not isinstance(props, dict):
         raise BackupError("Resource properties are missing or malformed")
     if kind == AGW:
-        sku_name = (props.get("sku") or {}).get("name") or (raw.get("sku") or {}).get("name")
+        sku_name = ((props or {}).get("sku") or {}).get("name") or (raw.get("sku") or {}).get("name")
         if sku_name is not None and not isinstance(sku_name, str):
             raise BackupError("Application Gateway SKU name must be a string")
     elif kind == LB:
@@ -96,21 +100,27 @@ def related_kind(identifier: str) -> str:
 
 def verify_official_capture(envelope: JsonObject, captured_ids: set[str]) -> None:
     """Capture integrity only: the stored source is complete. Restore support is not required to back up."""
-    kind = envelope["resourceType"]
-    if envelope.get("captureApiVersion") != PROFILE_APIS.get(kind):
+    kind = str(envelope["resourceType"]).lower()
+    expected_api = active_learned_api_versions().get(kind) or PROFILE_APIS.get(kind)
+    if envelope.get("captureApiVersion") != expected_api:
         raise BackupError("Capture API version is outside the certified support profile")
     profile = next((entry for entry in CATALOG["resources"] if entry["type"] == kind), None)
     if profile is None:
-        dependencies = {kind for entry in CATALOG["resources"]
-                        for kind in entry["relatedTypes"] + entry["containedTypes"]}
-        if kind in dependencies and envelope["raw"].get("properties", {}).get("provisioningState") not in {None, "Succeeded"}:
+        dependencies = {dep for entry in CATALOG["resources"]
+                        for dep in entry["relatedTypes"] + entry["containedTypes"]}
+        raw_props = envelope["raw"].get("properties")
+        if kind in dependencies and isinstance(raw_props, dict) and raw_props.get("provisioningState") not in {None, "Succeeded"}:
             raise BackupError("Official backup dependency is not stably provisioned")
         return
     raw = envelope["raw"]
     verify_backup_source(raw)
+    res_id = str(envelope["resourceId"])
+    own_sub = ("/".join(res_id.split("/")[:3]).lower() + "/") if res_id.lower().startswith("/subscriptions/") else ""
     for reference in references(raw):
-        if (related_kind(reference["id"]) in profile["relatedTypes"]
-                and reference["id"].lower() not in captured_ids):
+        ref_id = str(reference["id"])
+        if own_sub and ref_id.lower().startswith("/subscriptions/") and not ref_id.lower().startswith(own_sub):
+            continue
+        if related_kind(ref_id) in profile["relatedTypes"] and ref_id.lower() not in captured_ids:
             raise BackupError("A required related resource changed or was omitted during capture")
     if kind == LB:
         for pool in raw.get("properties", {}).get("backendAddressPools", []):

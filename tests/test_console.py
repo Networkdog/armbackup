@@ -168,7 +168,7 @@ def test_subscription_inventory_includes_untagged_resources_and_actual_managemen
 
 def test_historical_reviewed_snapshots_remain_restorable_outside_the_official_selector(console):
     other_id = expand_subscription(console)
-    policy = console.validate_policy({"scopeIds": [f"/subscriptions/{SID}"], "types": [NSG], "tags": []})
+    policy = console.validate_policy({"scopeIds": [f"/subscriptions/{SID}"], "types": ["microsoft.network/publicipaddresses"], "tags": []})
     with pytest.raises(BackupError, match="Only official"):
         console.save_policy({"id": "scope-policy"}, {"policy": policy})
     capture = replace(console.config.capture, resource_groups=(GROUP, "rg-existing-service"))

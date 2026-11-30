@@ -1,5 +1,11 @@
 import { backupHealth, relativeTime } from "./backup-view.mjs";
 import {
+  renderAgentExecutionPipeline,
+  renderAgentMemoryDialogBody,
+  renderAgentPlanCard,
+  renderAgentResultSummary,
+} from "./agent-visualizer.mjs";
+import {
   openNetworkBindingPicker,
   openResourcePicker,
   openTargetLocationPicker,
@@ -22,12 +28,28 @@ const SAFE_SEGMENT_RE = /^[A-Za-z0-9_.-]+$/;
 const PORTAL_TYPE_LABELS = {
   "microsoft.network/applicationgateways": "Application Gateway",
   "microsoft.network/loadbalancers": "Load Balancer",
+  "microsoft.network/azurefirewalls": "Azure Firewall",
+  "microsoft.network/firewallpolicies": "Firewall Policy",
+  "microsoft.network/natgateways": "NAT Gateway",
+  "microsoft.network/privatednszones": "Private DNS Zone",
   "microsoft.network/publicipaddresses": "Public IP",
+  "microsoft.network/networkinterfaces": "Network Interface",
   "microsoft.network/applicationgatewaywebapplicationfirewallpolicies": "WAF Policy",
   "microsoft.network/networksecuritygroups": "NSG",
   "microsoft.network/routetables": "Route Table",
   "microsoft.network/virtualnetworks": "Virtual Network",
   "microsoft.cdn/profiles": "Front Door",
+  "microsoft.compute/virtualmachines": "Virtual Machine",
+  "microsoft.compute/virtualmachinescalesets": "VM Scale Set",
+  "microsoft.compute/disks": "Managed Disk",
+  "microsoft.web/sites": "App Service",
+  "microsoft.web/serverfarms": "App Service Plan",
+  "microsoft.app/containerapps": "Container App",
+  "microsoft.app/managedenvironments": "Container Apps Env",
+  "microsoft.containerservice/managedclusters": "AKS Cluster",
+  "microsoft.keyvault/vaults": "Key Vault",
+  "microsoft.storage/storageaccounts": "Storage Account",
+  "microsoft.managedidentity/userassignedidentities": "Managed Identity",
 };
 
 function normalizeTopLevelArmResource(resourceId) {
@@ -175,26 +197,36 @@ export function deriveCompanionDirectName(compNode, primaryTargetName, primaryNo
 export function resolveCloneTargetName(node, model = {}) {
   const baseName = String(node?.name || "").trim();
   if (!baseName) return "";
+  const rType = String(node?.resourceType || node?.type || "").toLowerCase();
   const mode = CLONE_NAME_MODES.includes(model?.cloneNameMode) ? model.cloneNameMode : "prefix";
   if (mode !== "direct") {
     const custom = String(model?.smartNames?.[key(node.id || "")] || "").trim();
     if (custom) return custom;
-  }
-  if (mode === "suffix") {
-    const suffix = String(model?.cloneSuffix ?? "").trim();
-    return suffix ? `${baseName}-${suffix}` : baseName;
-  }
-  if (mode === "sequence") {
-    const seq = String(model?.cloneSequence ?? "").trim();
-    return seq ? applySequenceName(baseName, seq) : baseName;
   }
   if (mode === "direct") {
     const directVal = String(model?.directNames?.[key(node.id || "")] ?? "").trim();
     if (directVal) return directVal;
     return model?.targetGroup ? baseName : "";
   }
-  const prefix = String(model?.clonePrefix ?? "").trim();
-  return prefix ? `${prefix}-${baseName}` : baseName;
+  let rawCandidate = baseName;
+  if (mode === "suffix") {
+    const suffix = String(model?.cloneSuffix ?? "").trim();
+    rawCandidate = suffix ? `${baseName}-${suffix}` : baseName;
+  } else if (mode === "sequence") {
+    const seq = String(model?.cloneSequence ?? "").trim();
+    rawCandidate = seq ? applySequenceName(baseName, seq) : baseName;
+  } else {
+    const prefix = String(model?.clonePrefix ?? "").trim();
+    rawCandidate = prefix ? `${prefix}-${baseName}` : baseName;
+  }
+  if (rType === "microsoft.storage/storageaccounts" && rawCandidate !== baseName) {
+    const alnum = rawCandidate.toLowerCase().replace(/[^a-z0-9]/g, "");
+    return (alnum.length >= 3 ? alnum : `${alnum}sa01`).slice(0, 24);
+  }
+  if (rType === "microsoft.keyvault/vaults" && rawCandidate !== baseName && rawCandidate.length > 24) {
+    return rawCandidate.replace(/-{2,}/g, "-").slice(0, 24).replace(/-+$/g, "");
+  }
+  return rawCandidate;
 }
 
 export function suggestDnsLabel(baseLabel, prefix = "", targetGroup = "") {
@@ -506,7 +538,8 @@ function collectActionInputs(model, graph, selected, subnetLookup = null) {
     for (const fe of node.cloneHints?.staticFrontends || []) {
       const ipKey = `${key(node.id)}::${key(fe.name)}`;
       const ipItemKey = `ip:${ipKey}`;
-      const ipPath = `properties.frontendIPConfigurations[name=${fe.name}].properties.privateIPAddress`;
+      const colField = fe.collectionField || "frontendIPConfigurations";
+      const ipPath = `properties.${colField}[name=${fe.name}].properties.privateIPAddress`;
       if (deferredMap[ipItemKey] && model.mode !== "update") {
         deferredPortal.push({ resourceId: node.id, kind: "private-ip", target: fe.name });
         continue;
@@ -1241,12 +1274,13 @@ export class BundlePanel {
     const total = Number(job.totalCount) || steps.length || 1;
     const applied = Array.isArray(job.appliedResources) ? job.appliedResources.length : (Number(job.completedCount) || 0);
     const verified = Array.isArray(job.verifiedResources) ? job.verifiedResources.length : 0;
-    const phaseWeights = { queued: 8, "safety-backup": 22, applying: 22 + Math.round((applied / total) * 58), verification: 80 + Math.round((verified / total) * 18), "persisting-audit": 99, complete: 100 };
+    const phaseWeights = { queued: 8, "safety-backup": 22, applying: 22 + Math.round((applied / total) * 58), "adapting-plan": 25 + Math.round((applied / total) * 55), verification: 80 + Math.round((verified / total) * 18), "persisting-audit": 99, complete: 100 };
     const pct = Math.min(99, Math.max(5, phaseWeights[job.phase] ?? 15));
     const phaseLabels = {
       queued: "서버 작업 대기열 등록됨",
       "safety-backup": "적용 전 현재 형상 안전 백업 및 무결성 확인 중",
       applying: `Azure ARM 형상 적용 및 프로비저닝 대기 중 (${applied}/${total}${job.currentResourceName ? ` · ${job.currentResourceName}` : ""})`,
+      "adapting-plan": `단계 피드백 분석 및 작업 계획 실시간 수정 중 (${job.currentResourceName || "에이전트 보정"})`,
       verification: `적용 후 전체 형상 비교 검증 중 (${verified}/${total}${job.currentResourceName ? ` · ${job.currentResourceName}` : ""})`,
       "persisting-audit": "영속 작업 완료 기록 저장 중",
     };
@@ -1261,6 +1295,9 @@ export class BundlePanel {
     const stepsHtml = steps.length
       ? `<ul class="job-step-list" aria-label="리소스별 백그라운드 진행 상태">${steps.map((s) => `<li class="job-step-item status-${esc(s.status || "pending")}"><span><strong>${esc(s.name || String(s.resourceId || "").split("/").at(-1))}</strong></span><span class="relation-label ${s.status === "succeeded" || s.status === "applied" ? "placeholder" : "shared"}">${esc(stepStatusLabel[s.status] || s.status)}</span></li>`).join("")}</ul>`
       : "";
+    const agentExecutionHtml = job.agent
+      ? renderAgentExecutionPipeline(job.agent, { esc, icon, formatTime: (val) => this.time(val) })
+      : stepsHtml;
     return `<section class="bundle-progress" role="status" aria-live="polite" aria-label="서버 백그라운드 실행 현황">
       <div class="bundle-progress-head">
         <div class="bundle-progress-title"><span class="spinner" aria-hidden="true"></span><strong>${isClone ? "복제" : "복원"} 백그라운드 실행 중</strong></div>
@@ -1268,7 +1305,7 @@ export class BundlePanel {
       </div>
       <progress class="job-progress-meter" value="${pct}" max="100">${pct}%</progress>
       <p class="bundle-progress-detail">${esc(phaseLabels[job.phase] || job.phase)} · 작업 ID <code>${esc(job.id)}</code>${job.safetyRunId ? ` · 안전 백업 <code>${esc(job.safetyRunId)}</code>` : ""}</p>
-      ${stepsHtml}
+      ${agentExecutionHtml}
     </section>`;
   }
 
@@ -1289,10 +1326,11 @@ export class BundlePanel {
     const portalTodoHtml = portalTodos.length
       ? `<div class="portal-todo-box result-portal-todos"><h3>Azure 포털 직접 설정 항목 (${portalTodos.length}건)</h3><ul class="portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul></div>`
       : "";
+    const agentResultHtml = result.agent ? renderAgentResultSummary(result.agent, { esc, icon }) : "";
     const portalHtml = portalItems.map((item) => item.primary
       ? `<a class="button primary small portal-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${item.id} (새 탭에서 Azure 포털 열기)`)}">${icon("external")}Azure 포털에서 열기 · ${esc(item.name)}</a>`
       : `<a class="button small portal-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${item.id} (새 탭에서 Azure 포털 열기)`)}">${icon("external")}${esc(item.name)} <span class="muted">(${esc(item.typeLabel)})</span></a>`).join("");
-    return `<section class="bundle-result" aria-label="실행 완료 결과"><div class="bundle-result-head"><h2>${icon("check")}${headingText}</h2><code>${esc(result.safetyRunId || result.runId)}</code></div><span>안전 백업 / 작업 ID는 로그에서 추적${esc(skippedText)} · 서비스·주소·업무 데이터는 별도 검증</span>${portalTodoHtml}<div class="bundle-result-actions">${portalHtml}<button class="button small" type="button" data-bundle="logs">${icon("logs")}실행 로그</button></div></section>`;
+    return `<section class="bundle-result" aria-label="실행 완료 결과"><div class="bundle-result-head"><h2>${icon("check")}${headingText}</h2><code>${esc(result.safetyRunId || result.runId)}</code></div><span>안전 백업 / 작업 ID는 로그에서 추적${esc(skippedText)} · 서비스·주소·업무 데이터는 별도 검증</span>${agentResultHtml}${portalTodoHtml}<div class="bundle-result-actions">${portalHtml}<button class="button small" type="button" data-bundle="logs">${icon("logs")}실행 로그</button></div></section>`;
   }
 
   wantTargets() {
@@ -1988,9 +2026,13 @@ export class BundlePanel {
     const clone = m.mode === "clone";
     if (!plan) return this.planDraftHtml(locked);
     const showDest = Boolean(clone && plan.target && (m.targetGroup || this.isCrossSubscription() || !this.embedded));
+    const agentCardHtml = plan.agentPlan
+      ? renderAgentPlanCard(plan.agentPlan, { esc, icon, formatTime: (val) => this.time(val) })
+      : "";
     return `<div class="bundle-plan">
       ${this.embedded ? "" : `<h3>${icon("layers")}${clone ? `복제 계획 · ${plan.actions.length}개 리소스 생성` : `복원 계획 · ${plan.actions.length}개 리소스 적용`}</h3>`}
       ${showDest ? `<p class="clone-destination">${icon("arrow")}대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}
+      ${agentCardHtml}
       <ol class="plan-action-list">${plan.actions.map((action) => {
         const srcName = String(action.sourceResourceId || action.resourceId || "").split("/").at(-1);
         const label = clone && srcName && srcName !== action.name ? `${esc(srcName)} ${icon("arrow")} <strong>${esc(action.name)}</strong>` : `<strong>${esc(action.name)}</strong>`;
@@ -2442,6 +2484,48 @@ export class BundlePanel {
     });
   }
 
+  async openAgentMemoryModal() {
+    const modal = this.modalControls();
+    if (!modal) return;
+    modal.openDialog(
+      "Foundry 에이전트 · 자가 진화 메모리",
+      `<div class="operation-strip" role="status"><span class="spinner"></span>Blob 저장소의 에이전트 진화 메모리를 조회하고 있습니다.</div>`,
+      `<button class="button" type="button" id="agent-memory-close">닫기</button>`,
+    );
+    const bindClose = () => {
+      modal.dialogElement?.querySelector?.("#agent-memory-close")?.addEventListener("click", () => modal.closeDialog(), { once: true });
+    };
+    bindClose();
+    try {
+      const status = typeof this.api?.agentStatus === "function"
+        ? await this.api.agentStatus()
+        : {
+            foundryConfigured: Boolean(this.state?.workspace?.foundryAgent?.configured),
+            engineMode: this.state?.workspace?.foundryAgent?.engineMode || "adaptive-local",
+            agentName: this.state?.workspace?.foundryAgent?.agentName || "armbackup-restore-agent",
+            modelDeployment: this.state?.workspace?.foundryAgent?.modelDeployment || "",
+            memoryCount: (this.model.plan?.agentPlan?.recalledMemories || []).length,
+            learnedApiVersionCount: 0,
+            learnedFieldRuleCount: 0,
+            learnedApiVersions: {},
+            recentMemories: this.model.plan?.agentPlan?.recalledMemories || [],
+          };
+      modal.openDialog(
+        "Foundry 에이전트 · 자가 진화 메모리",
+        renderAgentMemoryDialogBody(status, { esc, icon, formatTime: (val) => this.time(val) }),
+        `<button class="button" type="button" id="agent-memory-close">닫기</button>`,
+      );
+      bindClose();
+    } catch (error) {
+      modal.openDialog(
+        "Foundry 에이전트 · 자가 진화 메모리",
+        `<div class="diff-empty-state unconfirmed">${esc(error instanceof Error ? error.message : "에이전트 상태를 불러오지 못했습니다.")}</div>`,
+        `<button class="button" type="button" id="agent-memory-close">닫기</button>`,
+      );
+      bindClose();
+    }
+  }
+
   openExtraResourcesModal() {
     const modal = this.modalControls();
     if (!modal || !this.graph?.nodes) return;
@@ -2632,6 +2716,7 @@ export class BundlePanel {
     const action = target.dataset.bundle;
     if (action === "pick-target") { this.openTargetModal(); return; }
     if (action === "pick-extra-resources") { this.openExtraResourcesModal(); return; }
+    if (action === "agent-memory") { await this.openAgentMemoryModal(); return; }
     if (action === "reload") { this.model.error = ""; this.invalidate(); await this.load(); return; }
     if (action === "retarget") { if (this.targets) this.targets.error = ""; this.render(); return; }
     if (action === "clear") { this.model.selected = []; this.invalidate(); this.render(); return; }

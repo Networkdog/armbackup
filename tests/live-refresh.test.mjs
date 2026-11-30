@@ -93,7 +93,7 @@ test("combined saving uses the draft type gate even when the stored policy still
   const h = harness(), c = h.context;
   await c.refresh("", false);
   c.ui.stale = false;
-  c.state.policy = { ...c.state.policy, types: ["microsoft.network/networksecuritygroups"] };
+  c.state.policy = { ...c.state.policy, types: ["microsoft.network/publicipaddresses"] };
   c.ui.policy = { ...c.ui.policy, types: ["microsoft.network/loadbalancers"] };
   c.syncViewStatus();
   assert.equal(h.combined.disabled, false);

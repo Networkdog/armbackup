@@ -106,6 +106,8 @@ def test_disabled_schedule_never_runs(console):
 
 
 def test_failed_attempts_retry_after_the_delay_up_to_the_daily_limit(console):
+    job = console.submit("policy", {"policy": {"scopeIds": [RID], "types": ["microsoft.network/applicationgateways"], "tags": []}})
+    console.futures[job["id"]].result(timeout=5)
     console.save_schedule({"time": "02:00", "enabled": True})
     moment = [kst("2026-11-10", "02:01")]
     scheduler = scheduler_at(console, moment)
@@ -200,6 +202,8 @@ def test_live_console_never_serves_the_sample_data_modules(live_url):
 
 def test_status_lists_only_resources_the_saved_policy_would_back_up(console):
     key = RID.lower()
+    init_job = console.submit("policy", {"policy": {"scopeIds": [RID], "types": ["microsoft.network/applicationgateways"], "tags": []}})
+    console.futures[init_job["id"]].result(timeout=5)
     state = console.state()
     assert [r["inPolicy"] for r in state["resources"] if r["id"].lower() == key] == [False]
     save_policy(console)

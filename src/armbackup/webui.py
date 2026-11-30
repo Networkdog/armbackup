@@ -53,6 +53,7 @@ ASSETS = {
     "/backup-calendar.mjs": ("backup-calendar.mjs", "text/javascript; charset=utf-8"),
     "/demo-history.mjs": ("demo-history.mjs", "text/javascript; charset=utf-8"),
     "/bundle-panel.mjs": ("bundle-panel.mjs", "text/javascript; charset=utf-8"),
+    "/agent-visualizer.mjs": ("agent-visualizer.mjs", "text/javascript; charset=utf-8"),
     "/backup-view.mjs": ("backup-view.mjs", "text/javascript; charset=utf-8"),
     "/restore-target.mjs": ("restore-target.mjs", "text/javascript; charset=utf-8"),
     "/resource-picker.mjs": ("resource-picker.mjs", "text/javascript; charset=utf-8"),
@@ -329,6 +330,8 @@ class ConsoleHandler(PreviewHandler):
                     ))
                 elif url.path == "/api/admin":
                     self._json(console.admin_status())
+                elif url.path == "/api/agent":
+                    self._json(console.agent_status())
                 elif url.path == "/api/storage":
                     self._json(console.storage_explorer(parameters.get("prefix", [""])[0]))
                 elif url.path == "/api/diagnostics":

@@ -567,5 +567,134 @@ test("clone naming supports prefix, suffix, sequence number, and direct custom n
   assert.ok(suggestCloneDnsLabel("shop-prod-01", panel.model, "pip-agw-korea-blue", "pip-agw-prod-01").includes("agw-korea-blue"));
 });
 
+test("Foundry Agent plan pipeline, live step-feedback revisions, evolved memories, and Storage Account naming render cleanly", () => {
+  const saNode = {
+    id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/stprodvault01",
+    name: "stprodvault01",
+    resourceType: "microsoft.storage/storageaccounts",
+    label: "Storage Account",
+    icon: "storage",
+    location: "koreacentral",
+    restoreSupported: true,
+    cloneHints: {},
+  };
+  assert.equal(resolveCloneTargetName(saNode, { cloneNameMode: "prefix", clonePrefix: "dr" }), "drstprodvault01");
+
+  const root = {
+    innerHTML: "",
+    addEventListener() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    insertAdjacentHTML(_pos, html) { this.innerHTML = html + this.innerHTML; },
+  };
+  const panel = Object.create(BundlePanel.prototype);
+  Object.assign(panel, {
+    root,
+    alive: true,
+    embedded: true,
+    intent: "restore",
+    timezone: "Asia/Seoul",
+    graph: { nodes: [saNode], edges: [], addresses: [] },
+    state: { workspace: { subscription: "11111111-1111-1111-1111-111111111111", resourceGroup: "rg" }, runs: [], current: {} },
+    model: {
+      runId: "r1",
+      selected: [saNode.id],
+      includeRelated: true,
+      excludedRelated: [],
+      mode: "update",
+      immutableConflict: "keep-current",
+      overridesText: "",
+      ticket: "",
+      reason: "",
+      ack: true,
+      confirmGroup: "",
+      approved: true,
+      busy: false,
+      error: "",
+      plan: {
+        id: "p-agent",
+        approvalSha256: "sha",
+        expiresAt: "2026-11-15T12:00:00Z",
+        actions: [{ resourceId: saNode.id, sourceResourceId: saNode.id, name: "stprodvault01", wasPresent: true, adjustments: [], warnings: [] }],
+        agentPlan: {
+          planVersion: 1,
+          engineMode: "foundry-agent",
+          model: "gpt-4.1",
+          strategy: "Foundry Agent가 리소스 특성 및 진화 메모리를 반영했습니다.",
+          recalledMemories: [{ kind: "api_version_override", resourceType: "microsoft.storage/storageaccounts", summary: "API 2025-01-01 사용" }],
+          steps: [{ step: 1, resourceId: saNode.id, name: "stprodvault01", label: "Storage Account", operation: "update", apiVersion: "2025-01-01", rationale: "TLS 설정 복원", preconditions: ["안전 백업 확인"], verification: "드리프트 0건 확인", status: "planned" }],
+          revisions: [],
+          timeline: [],
+        },
+      },
+      result: null,
+    },
+    activeJob: null,
+  });
+  panel.render();
+  assert.match(root.innerHTML, /Foundry Agent · gpt-4\.1/);
+  assert.match(root.innerHTML, /이전 실행에서 학습된 진화 메모리 1건/);
+  assert.match(root.innerHTML, /data-bundle="agent-memory"/);
+
+  // Simulate live background execution with dynamic plan revision v2
+  panel.setActiveJob({
+    id: "job-agent-live",
+    action: "bundle-restore",
+    operationMode: "update",
+    status: "Running",
+    phase: "adapting-plan",
+    totalCount: 1,
+    completedCount: 0,
+    currentResourceName: "stprodvault01",
+    steps: [{ resourceId: saNode.id, name: "stprodvault01", status: "applying", revised: true }],
+    agent: {
+      planVersion: 2,
+      engineMode: "foundry-agent",
+      model: "gpt-4.1",
+      steps: [{
+        step: 1,
+        resourceId: saNode.id,
+        name: "stprodvault01",
+        label: "Storage Account",
+        apiVersion: "2025-01-01",
+        status: "running",
+        revised: true,
+        attempts: 2,
+        revisionSummary: "stprodvault01: 미지원·읽기전용 속성 제외",
+        feedback: [{ code: "ReadOnlyProperty", httpStatus: 400, message: "Property is read-only" }],
+      }],
+      revisions: [{ version: 2, kind: "drop-readonly-field", summary: "미지원·읽기전용 속성 제외", reason: "신규 읽기 전용 속성 자동 제외", at: "2026-11-15T01:05:00Z" }],
+      timeline: [{ at: "2026-11-15T01:04:00Z", title: "계획 수립", detail: "초기 계획" }, { at: "2026-11-15T01:05:00Z", title: "계획 v2 자동 수정", detail: "속성 제외" }],
+    },
+  });
+  assert.match(root.innerHTML, /계획 v2 \(보정됨\)/);
+  assert.match(root.innerHTML, /피드백 취합 및 실시간 계획 수정/);
+  assert.match(root.innerHTML, /계획 수정 재실행/);
+
+  // Simulate completion with newly saved self-evolving memory
+  panel.setJobOutcome({
+    id: "job-agent-live",
+    action: "bundle-restore",
+    status: "Succeeded",
+    result: {
+      status: "Succeeded",
+      mode: "update",
+      safetyRunId: "20261115T010600Z-abcdef123456",
+      primaryResourceIds: [saNode.id],
+      resourceIds: [saNode.id],
+      agent: {
+        planVersion: 2,
+        engineMode: "foundry-agent",
+        model: "gpt-4.1",
+        steps: [{ step: 1, status: "succeeded" }],
+        revisions: [{ version: 2, kind: "drop-readonly-field", summary: "미지원·읽기전용 속성 제외", reason: "자동 제외" }],
+        newMemories: [{ kind: "drop_field", resourceType: "microsoft.storage/storageaccounts", summary: "읽기전용 속성 자동 제외 학습됨" }],
+      },
+    },
+  });
+  assert.match(root.innerHTML, /신규 자가 진화 메모리 1건이 Blob 저장소에 축적되었습니다/);
+});
+
+
 
 

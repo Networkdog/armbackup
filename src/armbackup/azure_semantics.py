@@ -32,23 +32,37 @@ from armbackup.resource_profiles import (
     AFD_RULESET,
     AFD_SECURITY,
     AGW,
+    AKS,
+    AZFW,
+    CONTAINER_APP,
+    CONTAINER_ENV,
+    DISK,
+    FW_POLICY,
+    FW_RCG,
+    KEY_VAULT,
     LB,
     LB_POOL,
+    NAT_GW,
+    NIC,
     PIP,
+    PRIVATE_DNS,
+    PRIVATE_DNS_LINK,
+    STORAGE_ACCOUNT,
+    UAMI,
+    VM,
+    VM_EXT,
+    VMSS,
+    VMSS_EXT,
     VNET,
     WAF,
+    WEB_PLAN,
+    WEB_SITE,
     arm_identity,
     references,
 )
 from armbackup.restore import NSG, ROUTES
 
 SUBNET_TYPE = VNET + "/subnets"
-VM = "microsoft.compute/virtualmachines"
-VM_EXT = VM + "/extensions"
-VMSS = "microsoft.compute/virtualmachinescalesets"
-VMSS_EXT = VMSS + "/extensions"
-NIC = "microsoft.network/networkinterfaces"
-DISK = "microsoft.compute/disks"
 
 RelationClass = Literal["inline", "contained", "exclusive", "shareable", "shared-infra", "excluded"]
 ExposureKind = Literal["top-level", "parent-blade"]
@@ -94,6 +108,24 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
         resource_type=LB_POOL, category="network", exposure="parent-blade", stage="companion",
         shared_infra_types=(VNET,),
     ),
+    AZFW: ResourceTypeSpec(
+        resource_type=AZFW, category="network", exposure="top-level", stage="official",
+        exclusive_types=(PIP,), shareable_types=(FW_POLICY,), shared_infra_types=(SUBNET_TYPE,),
+        immutable_paths=(
+            ("zones", "Azure Firewall의 가용성 영역은 만든 뒤에 바꿀 수 없습니다."),
+            ("properties.sku.tier", "Azure Firewall SKU 계층(Standard/Premium/Basic)은 제자리에서 바꿀 수 없습니다."),
+        ),
+    ),
+    FW_POLICY: ResourceTypeSpec(
+        resource_type=FW_POLICY, category="network", exposure="top-level", stage="official",
+        contained_types=(FW_RCG,),
+        immutable_paths=(
+            ("properties.sku.tier", "Firewall Policy 계층은 만든 뒤에 다운그레이드할 수 없습니다."),
+        ),
+    ),
+    FW_RCG: ResourceTypeSpec(
+        resource_type=FW_RCG, category="network", exposure="parent-blade", stage="companion",
+    ),
     PIP: ResourceTypeSpec(
         resource_type=PIP, category="network", exposure="top-level", stage="companion",
         immutable_paths=(
@@ -108,22 +140,38 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
         resource_type=WAF, category="network", exposure="top-level", stage="companion",
     ),
     VNET: ResourceTypeSpec(
-        resource_type=VNET, category="network", exposure="top-level", stage="legacy",
+        resource_type=VNET, category="network", exposure="top-level", stage="official",
+        shareable_types=(NSG, ROUTES, NAT_GW),
     ),
     NSG: ResourceTypeSpec(
-        resource_type=NSG, category="network", exposure="top-level", stage="legacy",
+        resource_type=NSG, category="network", exposure="top-level", stage="official",
     ),
     ROUTES: ResourceTypeSpec(
-        resource_type=ROUTES, category="network", exposure="top-level", stage="legacy",
+        resource_type=ROUTES, category="network", exposure="top-level", stage="official",
+    ),
+    NAT_GW: ResourceTypeSpec(
+        resource_type=NAT_GW, category="network", exposure="top-level", stage="official",
+        exclusive_types=(PIP,),
+        immutable_paths=(
+            ("zones", "NAT Gateway의 가용성 영역은 만든 뒤에 바꿀 수 없습니다."),
+        ),
+    ),
+    PRIVATE_DNS: ResourceTypeSpec(
+        resource_type=PRIVATE_DNS, category="network", exposure="top-level", stage="official",
+        contained_types=(PRIVATE_DNS_LINK,), shared_infra_types=(VNET,),
+    ),
+    PRIVATE_DNS_LINK: ResourceTypeSpec(
+        resource_type=PRIVATE_DNS_LINK, category="network", exposure="parent-blade", stage="companion",
+        shared_infra_types=(VNET,),
     ),
     AFD: ResourceTypeSpec(
-        resource_type=AFD, category="edge", exposure="top-level", stage="legacy",
+        resource_type=AFD, category="edge", exposure="top-level", stage="official",
         contained_types=(AFD_ENDPOINT, AFD_ORIGIN_GROUP, AFD_ORIGIN, AFD_ROUTE, AFD_RULESET, AFD_RULE, AFD_SECURITY),
     ),
     VM: ResourceTypeSpec(
-        resource_type=VM, category="compute", exposure="top-level", stage="roadmap",
+        resource_type=VM, category="compute", exposure="top-level", stage="official",
         contained_types=(VM_EXT,), exclusive_types=(NIC, DISK),
-        shareable_types=(NSG,), shared_infra_types=(SUBNET_TYPE,),
+        shareable_types=(NSG, UAMI), shared_infra_types=(SUBNET_TYPE,),
         immutable_paths=(
             ("zones", "Virtual Machine의 가용성 영역은 일반 업데이트로 바꿀 수 없습니다."),
             ("properties.availabilitySet.id", "가용성 집합(Availability Set)은 VM 생성 시에만 지정할 수 있습니다."),
@@ -131,28 +179,88 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
             ("properties.osProfile.adminUsername", "관리자 계정 이름(adminUsername)은 생성 이후 바꿀 수 없습니다."),
         ),
     ),
+    VM_EXT: ResourceTypeSpec(
+        resource_type=VM_EXT, category="compute", exposure="parent-blade", stage="companion",
+    ),
     VMSS: ResourceTypeSpec(
-        resource_type=VMSS, category="compute", exposure="top-level", stage="roadmap",
-        contained_types=(VMSS_EXT,), shareable_types=(NSG,), shared_infra_types=(SUBNET_TYPE, LB_POOL),
+        resource_type=VMSS, category="compute", exposure="top-level", stage="official",
+        contained_types=(VMSS_EXT,), shareable_types=(NSG, UAMI), shared_infra_types=(SUBNET_TYPE, LB_POOL),
         immutable_paths=(
             ("properties.platformFaultDomainCount", "확장 집합의 장애 도메인 수(platformFaultDomainCount)는 만든 뒤에 바꿀 수 없습니다."),
         ),
     ),
+    VMSS_EXT: ResourceTypeSpec(
+        resource_type=VMSS_EXT, category="compute", exposure="parent-blade", stage="companion",
+    ),
     NIC: ResourceTypeSpec(
-        resource_type=NIC, category="network", exposure="top-level", stage="roadmap",
+        resource_type=NIC, category="network", exposure="top-level", stage="companion",
         exclusive_types=(PIP,), shareable_types=(NSG,), shared_infra_types=(SUBNET_TYPE, LB_POOL),
     ),
     DISK: ResourceTypeSpec(
-        resource_type=DISK, category="compute", exposure="top-level", stage="roadmap",
+        resource_type=DISK, category="compute", exposure="top-level", stage="companion",
         immutable_paths=(
             ("zones", "관리 디스크의 가용성 영역은 만든 뒤에 바꿀 수 없습니다."),
             ("properties.creationData.createOption", "디스크 생성 원본 옵션(createOption)은 만든 뒤에 바꿀 수 없습니다."),
         ),
     ),
+    WEB_SITE: ResourceTypeSpec(
+        resource_type=WEB_SITE, category="compute", exposure="top-level", stage="official",
+        shareable_types=(WEB_PLAN, UAMI), shared_infra_types=(SUBNET_TYPE,),
+        immutable_paths=(
+            ("kind", "App Service 종류(kind)는 만든 뒤에 바꿀 수 없습니다."),
+        ),
+    ),
+    WEB_PLAN: ResourceTypeSpec(
+        resource_type=WEB_PLAN, category="compute", exposure="top-level", stage="companion",
+        immutable_paths=(
+            ("kind", "App Service Plan OS/종류(kind)는 만든 뒤에 바꿀 수 없습니다."),
+            ("properties.reserved", "Linux 예약 플랜 여부(reserved)는 만든 뒤에 바꿀 수 없습니다."),
+        ),
+    ),
+    CONTAINER_APP: ResourceTypeSpec(
+        resource_type=CONTAINER_APP, category="compute", exposure="top-level", stage="official",
+        shareable_types=(UAMI,), shared_infra_types=(CONTAINER_ENV,),
+        immutable_paths=(
+            ("properties.environmentId", "Container App이 속한 관리형 환경(environmentId)은 만든 뒤에 바꿀 수 없습니다."),
+            ("properties.managedEnvironmentId", "Container App이 속한 관리형 환경(managedEnvironmentId)은 만든 뒤에 바꿀 수 없습니다."),
+        ),
+    ),
+    CONTAINER_ENV: ResourceTypeSpec(
+        resource_type=CONTAINER_ENV, category="compute", exposure="top-level", stage="companion",
+        shared_infra_types=(SUBNET_TYPE,),
+    ),
+    AKS: ResourceTypeSpec(
+        resource_type=AKS, category="compute", exposure="top-level", stage="official",
+        shareable_types=(UAMI,), shared_infra_types=(SUBNET_TYPE,),
+        immutable_paths=(
+            ("properties.nodeResourceGroup", "AKS 노드 리소스 그룹(nodeResourceGroup) 이름은 만든 뒤에 바꿀 수 없습니다."),
+            ("properties.networkProfile.networkPlugin", "AKS 네트워크 플러그인은 만든 뒤에 바꿀 수 없습니다."),
+            ("properties.networkProfile.serviceCidr", "AKS 서비스 CIDR은 만든 뒤에 바꿀 수 없습니다."),
+        ),
+    ),
+    KEY_VAULT: ResourceTypeSpec(
+        resource_type=KEY_VAULT, category="network", exposure="top-level", stage="official",
+        shared_infra_types=(SUBNET_TYPE,),
+        immutable_paths=(
+            ("properties.tenantId", "Key Vault의 Entra 테넌트 ID는 바꿀 수 없습니다."),
+        ),
+    ),
+    STORAGE_ACCOUNT: ResourceTypeSpec(
+        resource_type=STORAGE_ACCOUNT, category="network", exposure="top-level", stage="official",
+        shared_infra_types=(SUBNET_TYPE,),
+        immutable_paths=(
+            ("properties.isHnsEnabled", "Storage Account의 계층적 네임스페이스(Data Lake Gen2) 설정은 만든 뒤에 바꿀 수 없습니다."),
+        ),
+    ),
+    UAMI: ResourceTypeSpec(
+        resource_type=UAMI, category="compute", exposure="top-level", stage="companion",
+    ),
 }
 
 EXCLUSIVE_TARGETS = {PIP, NIC, DISK}
-REBINDABLE_SHARED_TYPES = {VNET, SUBNET_TYPE, WAF, NSG, ROUTES}
+REBINDABLE_SHARED_TYPES = {
+    VNET, SUBNET_TYPE, WAF, NSG, ROUTES, NAT_GW, FW_POLICY, WEB_PLAN, CONTAINER_ENV, UAMI,
+}
 IMMUTABLE_PATHS: dict[str, tuple[tuple[str, str], ...]] = {
     "*": COMMON_IMMUTABLE,
     **{kind: spec.immutable_paths for kind, spec in RESOURCE_SPECS.items() if spec.immutable_paths},
@@ -371,6 +479,16 @@ def immutable_conflicts(
             add_conflict("properties.singlePlacementGroup", snap_spg, live_spg, keepable=True,
                          reason="다중 배치 그룹(singlePlacementGroup=false) 확장 집합은 단일 배치 그룹(true)으로 되돌릴 수 없습니다.")
 
+    if kind == KEY_VAULT:
+        if _get(live, "properties.enablePurgeProtection") is True and not _get(snapshot, "properties.enablePurgeProtection"):
+            add_conflict(
+                "properties.enablePurgeProtection",
+                _get(snapshot, "properties.enablePurgeProtection"),
+                True,
+                keepable=True,
+                reason="Key Vault의 삭제 보호(enablePurgeProtection)는 한 번 켜면 끌 수 없습니다.",
+            )
+
     return conflicts
 
 
@@ -517,6 +635,8 @@ def exclusive_reference(body: object, copies: set[str]) -> str | None:
     ``copies`` are the lower-cased IDs of the clones themselves; references to those are fine.
     """
     for item in references(body):
+        if str(item.get("path", "")).endswith("creationData.sourceResourceId"):
+            continue
         if item["id"].lower() in copies:
             continue
         try:
@@ -646,6 +766,69 @@ def validate_name(name: object) -> str:
     if not isinstance(name, str) or not RESOURCE_NAME.fullmatch(name):
         raise BackupError("새 이름은 영문·숫자로 시작하는 1~80자 (영문·숫자·_.-)여야 합니다.")
     return name
+
+
+def normalize_clone_resource_name(
+    kind: str,
+    source_name: str,
+    prefix: str | None,
+    *,
+    explicit_name: object = None,
+) -> tuple[str, JsonObject | None]:
+    """Validate or auto-sanitize clone resource names for Azure services with strict naming rules."""
+    import hashlib
+
+    low_kind = kind.lower()
+    if explicit_name is not None:
+        cleaned = validate_name(explicit_name)
+        if low_kind == STORAGE_ACCOUNT and not re.fullmatch(r"^[a-z0-9]{3,24}$", cleaned):
+            raise BackupError("Storage Account 이름은 하이픈 없이 영문 소문자와 숫자만 사용한 3~24자여야 합니다.")
+        if low_kind == KEY_VAULT and (
+            not re.fullmatch(r"^[a-zA-Z][a-zA-Z0-9-]{1,22}[a-zA-Z0-9]$", cleaned) or "--" in cleaned
+        ):
+            raise BackupError("Key Vault 이름은 영문자로 시작하는 3~24자(영문·숫자·단일 하이픈)여야 합니다.")
+        return cleaned, None
+
+    default_name = f"{prefix}-{source_name}" if prefix else source_name
+    if low_kind == STORAGE_ACCOUNT:
+        alnum = re.sub(r"[^a-z0-9]", "", default_name.lower())
+        suffix = hashlib.sha256(f"{prefix or ''}:{source_name}".encode()).hexdigest()[:6]
+        if len(alnum) > 24:
+            sanitized = alnum[:18] + suffix
+        elif len(alnum) < 3:
+            sanitized = (alnum + "sa" + suffix)[:8]
+        elif sanitized_needed := (alnum != default_name):
+            sanitized = alnum if prefix else (alnum[:18] + suffix)
+            _ = sanitized_needed
+        else:
+            sanitized = alnum
+        if sanitized != default_name:
+            return sanitized, {
+                "path": "name",
+                "change": "renamed",
+                "reason": f"Storage Account 이름 제약(소문자·숫자 3~24자, 하이픈 불가)에 맞춰 '{sanitized}'(으)로 자동 정규화합니다.",
+            }
+        return sanitized, None
+
+    if low_kind == KEY_VAULT:
+        candidate = re.sub(r"-{2,}", "-", re.sub(r"[^a-zA-Z0-9-]", "-", default_name)).strip("-")
+        if not candidate or not candidate[0].isalpha():
+            candidate = "kv-" + candidate
+        if len(candidate) > 24 or len(candidate) < 3:
+            suffix = hashlib.sha256(f"{prefix or ''}:{source_name}".encode()).hexdigest()[:5]
+            base = candidate[:18].rstrip("-")
+            candidate = f"{base}-{suffix}"
+        if candidate != default_name:
+            return candidate, {
+                "path": "name",
+                "change": "renamed",
+                "reason": f"Key Vault 이름 제약(3~24자 전역 고유 규칙)에 맞춰 '{candidate}'(으)로 자동 정규화합니다.",
+            }
+        return candidate, None
+
+    if len(default_name) > 60:
+        raise BackupError("Expanded clone resource name exceeds the reviewed 60-character bound")
+    return default_name, None
 
 
 def validate_location(location: object) -> str:
@@ -946,6 +1129,34 @@ def clone_hints(kind: str, body: JsonObject | None, raw: JsonObject | None = Non
                     agw_pools.append({"name": pool["name"], "targets": targets})
             if agw_pools:
                 hints["agwBackendPools"] = agw_pools
+    if kind == NIC:
+        nic_frontends: list[JsonObject] = []
+        nic_ips: set[str] = set()
+        for item in _get(body, "properties.ipConfigurations") or []:
+            if not isinstance(item, dict) or not isinstance(item.get("properties"), dict):
+                continue
+            ip_props = item["properties"]
+            raw_ip = ip_props.get("privateIPAddress")
+            if isinstance(raw_ip, str) and raw_ip:
+                nic_ips.add(raw_ip)
+            if _norm(ip_props.get("privateIPAllocationMethod")) == "static" and isinstance(raw_ip, str) and raw_ip:
+                nic_frontends.append({
+                    "name": str(item.get("name", "")),
+                    "privateIPAddress": raw_ip,
+                    "subnetId": str(_get(ip_props, "subnet.id") or ""),
+                    "requiresStatic": False,
+                    "collectionField": "ipConfigurations",
+                })
+        if nic_frontends:
+            for entry in nic_frontends:
+                entry["suggestedPrivateIp"] = suggest_placeholder_ip(
+                    (), [str(entry["privateIPAddress"])], avoid_ips=nic_ips,
+                )
+            hints["staticFrontends"] = nic_frontends
+    if kind == VM:
+        admin_user = _get(body, "properties.osProfile.adminUsername")
+        if isinstance(admin_user, str) and admin_user:
+            hints["vmAdminUsername"] = admin_user
     return hints
 
 
@@ -1088,6 +1299,7 @@ def adjust_clone(
     effective_location: str = "",
     target_subscription: str = "",
     source_location: str = "",
+    source_id: str = "",
     cloned_or_rebound: set[str] | None = None,
     deferred_private_ips: set[tuple[str, str]] | None = None,
     deferred_lb_pools: set[tuple[str, str]] | None = None,
@@ -1111,6 +1323,114 @@ def adjust_clone(
             kind, source, body, overridden, adjustments,
             owner_key=owner_key, deferred_private_ips=deferred_private_ips or set(),
         )
+    if kind == NIC:
+        nic_sources = {
+            str(item.get("name", "")).lower(): item
+            for item in (_get(source, "properties.ipConfigurations") or [])
+            if isinstance(item, dict)
+        }
+        deferred_set = deferred_private_ips or set()
+        for ip_cfg in props.get("ipConfigurations") or []:
+            if not isinstance(ip_cfg, dict) or not isinstance(ip_cfg.get("properties"), dict):
+                continue
+            ip_props = ip_cfg["properties"]
+            cname = str(ip_cfg.get("name", ""))
+            cpath = f"properties.ipConfigurations[name={cname}].properties"
+            if "privateIPAddress" not in ip_props:
+                continue
+            origin_props = nic_sources.get(cname.lower(), {}).get("properties", {})
+            static = _norm(ip_props.get("privateIPAllocationMethod")) == "static"
+            shared_subnet = (
+                str(_get(ip_props, "subnet.id") or "").lower()
+                == str(_get(origin_props, "subnet.id") or "").lower()
+            )
+            is_deferred = (owner_key, cname.lower()) in deferred_set or (owner_key, "*") in deferred_set
+            if not static:
+                ip_props.pop("privateIPAddress", None)
+                adjustments.append({
+                    "path": cpath + ".privateIPAddress",
+                    "change": "dropped",
+                    "reason": "동적 사설 IP의 현재 주소는 Azure가 배정한 값이라 복제 NIC에서 새로 배정받습니다.",
+                })
+            elif is_deferred:
+                ip_props["privateIPAllocationMethod"] = "Dynamic"
+                ip_props.pop("privateIPAddress", None)
+                adjustments.append({
+                    "path": cpath + ".privateIPAddress",
+                    "change": "deferred-portal",
+                    "portalTodo": True,
+                    "reason": f"복제 완료 후 Azure 포털(네트워크 인터페이스 IP 구성 '{cname}')에서 정적 사설 IP를 직접 설정하도록 동적 배정으로 먼저 생성합니다.",
+                })
+            elif shared_subnet and ip_props.get("privateIPAddress") == origin_props.get("privateIPAddress"):
+                if cpath + ".privateIPAddress" in overridden:
+                    raise BackupError(
+                        f"{cpath}: 지정한 정적 사설 IP({ip_props.get('privateIPAddress')})가 원본과 같은 서브넷에서 겹칩니다."
+                    )
+                ip_props["privateIPAllocationMethod"] = "Dynamic"
+                ip_props.pop("privateIPAddress", None)
+                adjustments.append({
+                    "path": cpath + ".privateIPAddress",
+                    "change": "dynamic",
+                    "reason": "같은 서브넷에서 원본 NIC의 정적 사설 IP와 겹치지 않도록 동적 배정으로 바꿉니다.",
+                })
+    if kind == DISK and "properties.creationData.createOption" not in overridden:
+        creation = props.setdefault("creationData", {})
+        if isinstance(creation, dict):
+            source_parts = source_id.split("/") if source_id else []
+            source_sub = source_parts[2].lower() if len(source_parts) > 2 else ""
+            same_sub = bool(source_sub and target_subscription and source_sub == target_subscription.lower())
+            same_loc = not (source_location and effective_location and _norm(source_location) != _norm(effective_location))
+            if source_id and same_sub and same_loc and _norm(creation.get("createOption")) != "empty":
+                creation.clear()
+                creation["createOption"] = "Copy"
+                creation["sourceResourceId"] = source_id
+                adjustments.append({
+                    "path": "properties.creationData",
+                    "change": "overridden",
+                    "reason": "원본 관리 디스크의 복제본(Copy)으로 새 디스크를 생성하도록 creationData를 전환합니다.",
+                })
+            elif _norm(creation.get("createOption")) not in {"empty", ""}:
+                creation.clear()
+                creation["createOption"] = "Empty"
+                adjustments.append({
+                    "path": "properties.creationData.createOption",
+                    "change": "overridden",
+                    "reason": "구독·리전 경계를 넘는 복제에서는 디스크 스냅샷 내보내기 없이 직접 Copy할 수 없어 동일 크기의 빈 디스크(Empty)로 생성합니다.",
+                })
+                warnings.append("타 구독·리전 복제 디스크는 동일 용량의 빈 관리 디스크(Empty)로 생성됩니다.")
+    if kind == VM:
+        os_disk = _get(props, "storageProfile.osDisk")
+        managed_id = str(_get(os_disk, "managedDisk.id") or "").lower() if isinstance(os_disk, dict) else ""
+        has_pw = "properties.osProfile.adminPassword" in overridden or bool(_get(props, "osProfile.adminPassword"))
+        ssh_only = bool(_get(props, "osProfile.linuxConfiguration.disablePasswordAuthentication")) and bool(
+            _get(props, "osProfile.linuxConfiguration.ssh.publicKeys")
+        )
+        if isinstance(os_disk, dict) and managed_id and managed_id in (cloned_or_rebound or set()) and not has_pw and not ssh_only:
+            os_disk["createOption"] = "Attach"
+            os_disk.pop("osDiskSizeGB", None)
+            if isinstance(props.get("storageProfile"), dict):
+                props["storageProfile"].pop("imageReference", None)
+            if "osProfile" in props:
+                props.pop("osProfile", None)
+                adjustments.append({
+                    "path": "properties.storageProfile.osDisk.createOption",
+                    "change": "overridden",
+                    "reason": "함께 복제된 OS 관리 디스크를 연결(Attach)해 부팅하므로 백업에 없는 암호(osProfile) 없이 VM을 생성합니다.",
+                })
+    if kind == AKS and "properties.nodeResourceGroup" not in overridden and "nodeResourceGroup" in props:
+        props.pop("nodeResourceGroup", None)
+        adjustments.append({
+            "path": "properties.nodeResourceGroup",
+            "change": "dropped",
+            "reason": "원본 AKS 클러스터의 노드 리소스 그룹과 충돌하지 않도록 Azure가 새 노드 리소스 그룹을 자동 생성하게 비워 둡니다.",
+        })
+    if kind == WEB_SITE and "properties.hostNameSslStates" not in overridden and "hostNameSslStates" in props:
+        props.pop("hostNameSslStates", None)
+        adjustments.append({
+            "path": "properties.hostNameSslStates",
+            "change": "dropped",
+            "reason": "원본 웹 앱의 기본·사용자 지정 도메인 호스트명 충돌을 막기 위해 복제 웹 앱의 기본 호스트명으로 새로 구성합니다.",
+        })
     if kind == AGW and deferred_agw_pools:
         for pool in props.get("backendAddressPools") or []:
             if not isinstance(pool, dict) or not isinstance(pool.get("properties"), dict):

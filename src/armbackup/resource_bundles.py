@@ -10,11 +10,11 @@ from armbackup.azure_semantics import (
     drop_cross_boundary_pool_vnet,
     excluded_relations,
     exposure_of,
+    normalize_clone_resource_name,
     reconcile_gateway_secrets_and_identity,
     relation_class_of,
     relation_of,
     validate_location,
-    validate_name,
 )
 from armbackup.contracts import BackupError, JsonObject, digest, encode_json
 from armbackup.resource_profiles import (
@@ -25,6 +25,7 @@ from armbackup.resource_profiles import (
     AFD_RULE,
     AFD_RULESET,
     AGW,
+    CONTAINED_PARENT_PREFIXES,
     LB,
     LB_POOL,
     PIP,
@@ -81,6 +82,7 @@ def clone_targets(graph: JsonObject, selected: list[str], prefix: str | None,
         if arm_identity(nodes[key]["id"])[2]:
             raise BackupError("하위 리소스 이름은 따로 바꿀 수 없습니다. 부모 이름을 바꾸면 함께 바뀝니다.")
     mapping: dict[str, str] = {}
+    name_adjustments: dict[str, JsonObject] = {}
     for identifier in sorted(selected, key=lambda value: len(value.split("/"))):
         kind, name, parent = arm_identity(identifier)
         if parent:
@@ -89,12 +91,14 @@ def clone_targets(graph: JsonObject, selected: list[str], prefix: str | None,
                                   "존재하므로 단독으로 복제할 수 없습니다. 부모 리소스를 선택하면 함께 복제됩니다.")
             target = mapping[parent.lower()] + identifier[len(parent):]
         else:
-            if identifier.lower() in renames:
-                new_name = validate_name(renames[identifier.lower()])
-            else:
-                new_name = prefix + "-" + name if prefix else name
-                if len(new_name) > 60:
-                    raise BackupError("Expanded clone resource name exceeds the reviewed 60-character bound")
+            new_name, name_adj = normalize_clone_resource_name(
+                kind,
+                name,
+                prefix,
+                explicit_name=renames[identifier.lower()] if identifier.lower() in renames else None,
+            )
+            if name_adj is not None:
+                name_adjustments[identifier.lower()] = name_adj
             base = identifier.rsplit("/", 1)[0]
             if target_scope is not None:
                 base = target_scope + "/" + base.split("/", 5)[5]
@@ -147,6 +151,7 @@ def clone_targets(graph: JsonObject, selected: list[str], prefix: str | None,
             body["tags"] = deepcopy(node["body"]["tags"])
         overridden: set[str] = set()
         adjustments: list[JsonObject] = [
+            *([name_adjustments[key]] if key in name_adjustments else []),
             *deepcopy(node.get("omitted", [])),
             *(
                 {"path": ref_path, "change": "rebound",
@@ -213,6 +218,7 @@ def clone_targets(graph: JsonObject, selected: list[str], prefix: str | None,
             effective_location=effective_loc,
             target_subscription=target_sub,
             source_location=source_loc,
+            source_id=str(node.get("id", "")),
             cloned_or_rebound=cloned_or_rebound,
             deferred_private_ips=deferred_priv_ips,
             deferred_lb_pools=deferred_lb_pools,
@@ -302,7 +308,7 @@ def topology(envelopes: list[JsonObject]) -> JsonObject:
             if node["resourceType"] in {AGW, LB} and reference["id"].lower().startswith(key + "/"):
                 continue
             owner = dependency_owner(reference["id"], identifiers)
-            if owner == key:
+            if owner == key or (owner and str(nodes[owner].get("parentId") or "").lower() == key):
                 continue
             target = nodes[owner]["id"] if owner else reference["id"]
             edge = {"from": node["id"], "to": target, "kind": "reference" if owner else "shared",
@@ -341,7 +347,14 @@ def select_bundle(graph: JsonObject, resource_ids: list[str], *, include_related
         changed = False
         for key, node in nodes.items():
             parent = str(node["parentId"] or "").lower()
-            root_selected = any(nodes[root]["resourceType"] == AFD and key.startswith(root + "/") for root in selected)
+            root_selected = any(
+                key.startswith(root + "/") and key.startswith(tuple(r + "/" for r in selected if nodes[r]["resourceType"] in {
+                    AFD, LB, "microsoft.network/firewallpolicies", "microsoft.network/privatednszones",
+                    "microsoft.compute/virtualmachines", "microsoft.compute/virtualmachinescalesets",
+                }))
+                for root in selected
+            )
+            _ = CONTAINED_PARENT_PREFIXES
             if root_selected and key not in selected:
                 selected.add(key)
                 changed = True

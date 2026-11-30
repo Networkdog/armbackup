@@ -23,8 +23,17 @@ class BackupError(Exception):
 
 
 class ArmHttpError(BackupError):
-    def __init__(self, status: int, code: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        *,
+        target: str = "",
+        supported_api_versions: tuple[str, ...] = (),
+    ) -> None:
         self.status, self.code = status, code
+        self.target = target
+        self.supported_api_versions = supported_api_versions
         super().__init__(f"ARM HTTP {status}: {code}")
 
 

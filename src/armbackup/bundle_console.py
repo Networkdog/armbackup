@@ -49,6 +49,7 @@ from armbackup.resource_profiles import (
     LB_POOL,
     PIP,
     PROFILE_APIS,
+    active_learned_api_versions,
     arm_identity,
     configuration_body,
     ownership_parent,
@@ -143,7 +144,7 @@ class BundleConsole:
         job.update({"phase": "capturing", "runId": run_id})
         capture = self.config.capture
         capture = replace(capture, resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
-                          api_versions={**PROFILE_APIS, **capture.api_versions})
+                          api_versions={**PROFILE_APIS, **capture.api_versions, **active_learned_api_versions()})
         selection = {"scope": self.config.read_scope, "scopeIds": definition["resourceIds"],
                      "types": sorted({resource.type for resource in selected}), "tags": []}
         result = Backup(capture, self.console.arm, self.console.archive, events).run(
@@ -555,8 +556,17 @@ class BundleConsole:
                     node["tags"].get("armbackupLab") != self.config.lab_id
                     or node["tags"].get("armbackupWorkload") != "true"):
                 raise BackupError(f"{node['name']}: bundle source lacks approved LAB workload ownership")
+            learned_apis = active_learned_api_versions()
+            configured_api = self.config.api_version(resource.type)
             api = node["captureApiVersion"]
-            if api != self.config.api_version(resource.type):
+            if resource.type in learned_apis and api != configured_api:
+                adjustments.append({
+                    "path": "apiVersion",
+                    "change": "overridden",
+                    "reason": f"에이전트 진화 메모리에 따라 API 버전을 {api} → {configured_api}(으)로 자동 업그레이드합니다.",
+                })
+                api = configured_api
+            elif api != configured_api:
                 raise BackupError("Bundle API version differs from the reviewed configuration")
             observed = self.console.observe(resource, api, target_scope=target_scope)
             if (self.config.inventory_scope == "lab" and observed["status"] == "present"
@@ -825,6 +835,23 @@ class BundleConsole:
                     adjustments.extend(gw_adj)
                     warnings.extend(gw_warn)
                 conflicts = immutable_conflicts(resource.type, body, live, observed["raw"])
+                learned_immutables = self.console.agent_memory.compiled_rules()["immutablePaths"].get(resource.type, {})
+                existing_conflict_paths = {str(c["path"]) for c in conflicts}
+                for lpath, lreason in learned_immutables.items():
+                    if lpath in existing_conflict_paths:
+                        continue
+                    from armbackup.foundry_agent import _read_field_path
+
+                    has_snap, snap_v = _read_field_path(body, lpath)
+                    has_live, live_v = _read_field_path(live, lpath)
+                    if (has_snap or has_live) and snap_v != live_v:
+                        conflicts.append({
+                            "path": lpath,
+                            "backup": snap_v,
+                            "current": live_v,
+                            "reason": lreason,
+                            "keepable": True,
+                        })
                 if conflicts and policy != "keep-current":
                     raise BackupError(f"{node['name']}: {immutable_message(conflicts)}")
                 if conflicts:
@@ -938,6 +965,15 @@ class BundleConsole:
         addresses = [address for address in graph["addresses"] if address["from"].lower() in selected_ids]
         if (external or addresses) and payload.get("acknowledgeExternal") is not True:
             raise BackupError("Explicitly acknowledge shared/address dependencies; they are not restored")
+        all_warnings = [w for act in actions for w in act.get("warnings", [])]
+        for act in actions:
+            act["operation"] = "clone" if mode == "clone" else ("update" if act.get("wasPresent") else "create")
+        agent_plan = self.console.agent_orchestrator.build_plan(
+            mode=mode,
+            actions=actions,
+            warnings=all_warnings,
+            external_references=external,
+        )
         identifier = str(uuid.uuid4())
         plan: JsonObject = {
             "id": identifier, "schemaVersion": 1, "scope": self.config.scope, "sourceRunId": run_id,
@@ -947,6 +983,7 @@ class BundleConsole:
             "expiresAt": (datetime.now(UTC) + timedelta(minutes=60)).isoformat().replace("+00:00", "Z"),
             "bundle": definition, "actions": actions, "sharedDependencies": external,
             "addressDependencies": addresses,
+            "agentPlan": agent_plan,
             "limitations": ["Only reviewed API fields in the configured subscription", "Public IP/domain identities may change after recreation",
                             "Backend contents, secrets/certificates and shared resources are not restored",
                             "No atomic lock over Azure Portal/other tools", "Failure is not rollback"],
@@ -973,7 +1010,8 @@ class BundleConsole:
                 "sharedDependencies": external, "addressDependencies": addresses,
                 "target": target, "confirmation": self._confirmation_for(plan, self.config.confirmation),
                 "bundle": definition, "limitations": plan["limitations"],
-                "portalTodos": portal_todos}
+                "portalTodos": portal_todos,
+                "agentPlan": agent_plan}
 
     def _safety(self, plan: JsonObject, job: JsonObject, events: Events) -> str:
         run_id = new_run_id()
@@ -1044,6 +1082,20 @@ class BundleConsole:
         created_by_parent: dict[str, str] = {}
         target_scope = plan.get("targetScope")
         op_mode = str(plan.get("operationMode", plan["mode"]))
+        orchestrator = self.console.agent_orchestrator
+        stored_agent_plan = plan.get("agentPlan")
+        agent_state: JsonObject = (
+            deepcopy(stored_agent_plan)
+            if isinstance(stored_agent_plan, dict)
+            else orchestrator.build_plan(
+                mode=op_mode,
+                actions=plan["actions"],
+                warnings=[],
+                external_references=plan.get("sharedDependencies", []),
+            )
+        )
+        pending_memories: list[JsonObject] = []
+        dynamic_omitted_or_kept: list[JsonObject] = []
         steps: list[JsonObject] = [
             {
                 "resourceId": action["resourceId"],
@@ -1054,6 +1106,15 @@ class BundleConsole:
             }
             for action in plan["actions"]
         ]
+
+        def _sync_agent_job(**extra: object) -> None:
+            with self.console.jobs_lock:
+                job.update({
+                    **extra,
+                    "steps": deepcopy(steps),
+                    "agent": deepcopy(agent_state),
+                })
+
         with self.console.archive.guard("capture"):
             self.console.guard_scope()
             if target_scope:
@@ -1067,22 +1128,28 @@ class BundleConsole:
             if self.console.archive.names(claim):
                 raise BackupError("This bundle plan was already submitted; inspect its result")
             self.console.archive.put(claim, encode_json({"operationId": job["id"], "claimedAt": utc_now()}))
-            job.update({
-                "phase": "safety-backup",
-                "operationMode": op_mode,
-                "ticket": plan["ticket"],
-                "planId": identifier,
-                "sourceRunId": plan["sourceRunId"],
-                "plannedResources": [action["resourceId"] for action in plan["actions"]],
-                "appliedResources": [],
-                "verifiedResources": [],
-                "totalCount": len(plan["actions"]),
-                "completedCount": 0,
-                "currentResourceName": "",
-                "steps": deepcopy(steps),
+            _sync_agent_job(
+                phase="safety-backup",
+                operationMode=op_mode,
+                ticket=plan["ticket"],
+                planId=identifier,
+                sourceRunId=plan["sourceRunId"],
+                plannedResources=[action["resourceId"] for action in plan["actions"]],
+                appliedResources=[],
+                verifiedResources=[],
+                totalCount=len(plan["actions"]),
+                completedCount=0,
+                currentResourceName="",
                 **({"portalTodos": deepcopy(plan["portalTodos"])} if plan.get("portalTodos") else {}),
-            })
+            )
             safety_id = self._safety(plan, job, events)
+            agent_state.setdefault("timeline", []).append({
+                "at": utc_now(),
+                "phase": "safety-backup",
+                "title": f"안전 백업(Safety Snapshot) 검증 완료 · {safety_id}",
+                "detail": f"대상 리소스 {len(plan['actions'])}건의 변경 전 스냅샷 무결성 확인 완료",
+            })
+            _sync_agent_job()
             source = self.console.read_run(plan["sourceRunId"])
             if not source["verified"]:
                 raise BackupError("Bundle source no longer verifies")
@@ -1101,124 +1168,218 @@ class BundleConsole:
                 )
                 if current_external["fingerprint"] != external["fingerprint"]:
                     raise BackupError("Shared dependency changed after review; no write performed")
-            for idx, action in enumerate(plan["actions"]):
-                self.console.guard_scope()
-                self.console.archive.assert_lock()
-                if deadline <= datetime.now(UTC):
-                    raise BackupError("Bundle approval expired before write; safety is retained")
-                resource = self.config.resource(action["resourceId"], target_scope)
-                observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
-                parent = arm_identity(resource.id)[2]
-                parent_applied = parent is not None and parent.lower() in {item_id.lower() for item_id in applied}
-                expect_present = plan.get("operationMode") != "clone" and bool(action.get("wasPresent"))
-                if not expect_present and observed["status"] != "missing":
-                    expected = created_by_parent.get(resource.id.lower())
-                    if (resource.type != LB_POOL or not parent_applied or expected is None
-                            or observed.get("fingerprint") != expected):
-                        raise BackupError("A create-only bundle target appeared before write")
-                if expect_present:
-                    if observed["status"] != "present":
-                        raise BackupError("An update-only bundle target disappeared before write")
-                    if observed["fingerprint"] != action["expectedFingerprint"]:
-                        config_fingerprint = digest(encode_json(configuration_body(observed["raw"], resource.type)))
-                        dependency_applied = any(
-                            reference["id"].lower() == applied_id.lower()
-                            or reference["id"].lower().startswith(applied_id.lower() + "/")
-                            for reference in references(action["body"]) for applied_id in applied)
-                        if (not parent_applied and not dependency_applied) or config_fingerprint != action["expectedConfigurationFingerprint"]:
-                            job["targetDrift"] = {"resourceId": resource.id,
-                                                  "configurationChanged": config_fingerprint != action["expectedConfigurationFingerprint"]}
-                            raise BackupError("An update-only bundle target changed before write")
-                        events.emit("bundle_readonly_state_revalidated", resource_id=resource.id,
-                                    status="Succeeded", planId=identifier, safetyRunId=safety_id)
-                        events.flush()
-                body = restore_body(action["body"], resource.type)
-                steps[idx]["status"] = "applying"
-                job.update({
-                    "phase": "applying",
-                    "targetResourceId": resource.id,
-                    "currentResourceName": action["name"],
-                    "currentStepIndex": idx + 1,
-                    "writeAttempted": True,
-                    "appliedResources": list(applied),
-                    "steps": deepcopy(steps),
-                })
-                events.emit("bundle_resource_apply_started", resource_id=resource.id, status="Running",
-                            planId=identifier, safetyRunId=safety_id)
-                events.flush()
-                try:
-                    self.console.arm.request("PUT", resource.id, action["apiVersion"], body)
-                    current = None
-                    for _ in range(480):
-                        observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
-                        if observed["status"] == "missing":
-                            time.sleep(5)
-                            continue
+
+            def _live_body_lookup(res_id: str, api_ver: str) -> JsonObject | None:
+                res_obj = self.config.resource(res_id, target_scope)
+                obs = self.console.observe(res_obj, api_ver, target_scope=target_scope)
+                if obs["status"] != "present" or not isinstance(obs.get("raw"), dict):
+                    return None
+                return restore_body(obs["raw"], res_obj.type)
+
+            try:
+                for idx, action in enumerate(plan["actions"]):
+                    self.console.guard_scope()
+                    self.console.archive.assert_lock()
+                    if deadline <= datetime.now(UTC):
+                        raise BackupError("Bundle approval expired before write; safety is retained")
+                    resource = self.config.resource(action["resourceId"], target_scope)
+                    observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
+                    parent = arm_identity(resource.id)[2]
+                    parent_applied = parent is not None and parent.lower() in {item_id.lower() for item_id in applied}
+                    expect_present = plan.get("operationMode") != "clone" and bool(action.get("wasPresent"))
+                    if not expect_present and observed["status"] != "missing":
+                        expected = created_by_parent.get(resource.id.lower())
+                        if (resource.type != LB_POOL or not parent_applied or expected is None
+                                or observed.get("fingerprint") != expected):
+                            raise BackupError("A create-only bundle target appeared before write")
+                    if expect_present:
                         if observed["status"] != "present":
-                            raise BackupError("Applied bundle state is unconfirmed; inspect current state")
-                        current = observed["raw"]
-                        state = current.get("properties", {}).get("provisioningState", "Succeeded")
-                        if state in {"Failed", "Canceled"}:
-                            raise BackupError("Bundle resource provisioning failed; no rollback assumed")
-                        if state == "Succeeded":
-                            break
-                        time.sleep(5)
-                    else:
-                        raise BackupError("Bundle resource provisioning timeout; inspect actual state")
-                except Exception:
-                    steps[idx]["status"] = "failed"
-                    job["steps"] = deepcopy(steps)
-                    raise
-                applied.append(resource.id)
-                steps[idx]["status"] = "applied"
-                job.update({
-                    "appliedResources": list(applied),
-                    "completedCount": len(applied),
-                    "steps": deepcopy(steps),
-                })
-                if not expect_present:
-                    for child_action in plan["actions"]:
-                        if (child_action["resourceType"] == LB_POOL
-                                and arm_identity(child_action["resourceId"])[2] == resource.id):
-                            child = self.console.observe(self.config.resource(child_action["resourceId"], target_scope),
-                                                         child_action["apiVersion"], target_scope=target_scope)
-                            if child["status"] == "present":
-                                created_by_parent[child_action["resourceId"].lower()] = child["fingerprint"]
-                events.emit("bundle_resource_apply_completed", resource_id=resource.id, status="Succeeded",
-                            planId=identifier, safetyRunId=safety_id)
-                events.flush()
-            job["phase"] = "verification"
-            for idx, action in enumerate(plan["actions"]):
-                resource = self.config.resource(action["resourceId"], target_scope)
-                steps[idx]["status"] = "verifying"
-                job.update({
-                    "targetResourceId": resource.id,
-                    "currentResourceName": action["name"],
-                    "steps": deepcopy(steps),
-                })
-                observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
-                comparison = compare(
-                    {"raw": {**action["body"], "id": resource.id}, "captureApiVersion": action["apiVersion"]},
-                    observed, resource.type, complete=True,
-                )
-                if comparison["status"] != "same":
-                    steps[idx]["status"] = "failed"
-                    job["steps"] = deepcopy(steps)
-                    job["verification"] = {"resourceId": resource.id, **comparison}
-                    detail = ", ".join(item["path"] for item in comparison["diffs"]) or comparison["reason"]
-                    raise BackupError(
-                        f"{resource.id.rsplit('/', 1)[-1]}: Azure write completed, but post-write "
-                        f"verification is {comparison['status']} ({detail}); inspect current state "
-                        "and safety backup; failure is not rollback"
+                            raise BackupError("An update-only bundle target disappeared before write")
+                        if observed["fingerprint"] != action["expectedFingerprint"]:
+                            config_fingerprint = digest(encode_json(configuration_body(observed["raw"], resource.type)))
+                            dependency_applied = any(
+                                reference["id"].lower() == applied_id.lower()
+                                or reference["id"].lower().startswith(applied_id.lower() + "/")
+                                for reference in references(action["body"]) for applied_id in applied)
+                            if (not parent_applied and not dependency_applied) or config_fingerprint != action["expectedConfigurationFingerprint"]:
+                                job["targetDrift"] = {"resourceId": resource.id,
+                                                      "configurationChanged": config_fingerprint != action["expectedConfigurationFingerprint"]}
+                                raise BackupError("An update-only bundle target changed before write")
+                            events.emit("bundle_readonly_state_revalidated", resource_id=resource.id,
+                                        status="Succeeded", planId=identifier, safetyRunId=safety_id)
+                            events.flush()
+
+                    action_exec_mode = "clone" if op_mode == "clone" else ("update" if expect_present else "create")
+                    agent_steps = agent_state.get("steps") or []
+                    agent_step = agent_steps[idx] if idx < len(agent_steps) and isinstance(agent_steps[idx], dict) else None
+                    step_started = time.monotonic()
+                    steps[idx]["status"] = "applying"
+                    if agent_step is not None:
+                        agent_step["status"] = "running"
+                        agent_step["startedAt"] = utc_now()
+                    _sync_agent_job(
+                        phase="applying",
+                        targetResourceId=resource.id,
+                        currentResourceName=action["name"],
+                        currentStepIndex=idx + 1,
+                        writeAttempted=True,
+                        appliedResources=list(applied),
                     )
-                verified.append(resource.id)
-                steps[idx]["status"] = "succeeded"
-                job.update({
-                    "verifiedResources": list(verified),
-                    "steps": deepcopy(steps),
-                })
-                events.emit("bundle_resource_verified", resource_id=resource.id, status="Succeeded",
-                            planId=identifier, safetyRunId=safety_id)
+                    events.emit("bundle_resource_apply_started", resource_id=resource.id, status="Running",
+                                planId=identifier, safetyRunId=safety_id)
+                    events.flush()
+
+                    attempt = 0
+                    while True:
+                        if agent_step is not None:
+                            agent_step["attempts"] = attempt + 1
+                        try:
+                            body = restore_body(action["body"], resource.type)
+                            self.console.arm.request("PUT", resource.id, action["apiVersion"], body)
+                            current = None
+                            for _ in range(480):
+                                observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
+                                if observed["status"] == "missing":
+                                    time.sleep(5)
+                                    continue
+                                if observed["status"] != "present":
+                                    raise BackupError("Applied bundle state is unconfirmed; inspect current state")
+                                current = observed["raw"]
+                                state = current.get("properties", {}).get("provisioningState", "Succeeded")
+                                if state in {"Failed", "Canceled"}:
+                                    raise BackupError("Bundle resource provisioning failed; no rollback assumed")
+                                if state == "Succeeded":
+                                    break
+                                time.sleep(5)
+                            else:
+                                raise BackupError("Bundle resource provisioning timeout; inspect actual state")
+                            break
+                        except ArmHttpError as exc:
+                            revised = orchestrator.adapt_step_on_error(
+                                agent_state=agent_state,
+                                step_index=idx + 1,
+                                action=action,
+                                remaining_actions=plan["actions"][idx + 1 :],
+                                exc=exc,
+                                attempt=attempt,
+                                subscription_id=resource.subscription,
+                                mode=action_exec_mode,
+                                live_body_fn=_live_body_lookup,
+                                omitted_or_kept=dynamic_omitted_or_kept,
+                                pending_memories=pending_memories,
+                            )
+                            if revised:
+                                attempt += 1
+                                steps[idx]["revised"] = True
+                                _sync_agent_job(phase="adapting-plan")
+                                events.emit(
+                                    "bundle_plan_adapted",
+                                    resource_id=resource.id,
+                                    status="Retrying",
+                                    planId=identifier,
+                                    safetyRunId=safety_id,
+                                    planVersion=int(agent_state.get("planVersion", 1)),
+                                )
+                                events.flush()
+                                continue
+                            steps[idx]["status"] = "failed"
+                            if agent_step is not None:
+                                agent_step["status"] = "failed"
+                                agent_step["durationMs"] = int((time.monotonic() - step_started) * 1000)
+                            _sync_agent_job()
+                            raise
+                        except Exception:
+                            steps[idx]["status"] = "failed"
+                            if agent_step is not None:
+                                agent_step["status"] = "failed"
+                                agent_step["durationMs"] = int((time.monotonic() - step_started) * 1000)
+                            _sync_agent_job()
+                            raise
+
+                    applied.append(resource.id)
+                    steps[idx]["status"] = "applied"
+                    if agent_step is not None:
+                        agent_step["status"] = "applied"
+                        agent_step["durationMs"] = int((time.monotonic() - step_started) * 1000)
+                        agent_step.setdefault("feedback", []).append({
+                            "at": utc_now(),
+                            "attempt": attempt + 1,
+                            "httpStatus": 200,
+                            "code": "Succeeded",
+                            "message": f"ARM PUT 및 provisioningState=Succeeded 확인 ({agent_step['durationMs']}ms)",
+                        })
+                    _sync_agent_job(
+                        phase="applying",
+                        appliedResources=list(applied),
+                        completedCount=len(applied),
+                    )
+                    if not expect_present:
+                        for child_action in plan["actions"]:
+                            if (child_action["resourceType"] == LB_POOL
+                                    and arm_identity(child_action["resourceId"])[2] == resource.id):
+                                child = self.console.observe(self.config.resource(child_action["resourceId"], target_scope),
+                                                             child_action["apiVersion"], target_scope=target_scope)
+                                if child["status"] == "present":
+                                    created_by_parent[child_action["resourceId"].lower()] = child["fingerprint"]
+                    events.emit("bundle_resource_apply_completed", resource_id=resource.id, status="Succeeded",
+                                planId=identifier, safetyRunId=safety_id)
+                    events.flush()
+
+                for idx, action in enumerate(plan["actions"]):
+                    resource = self.config.resource(action["resourceId"], target_scope)
+                    steps[idx]["status"] = "verifying"
+                    agent_steps = agent_state.get("steps") or []
+                    agent_step = agent_steps[idx] if idx < len(agent_steps) and isinstance(agent_steps[idx], dict) else None
+                    if agent_step is not None:
+                        agent_step["status"] = "verifying"
+                    _sync_agent_job(
+                        phase="verification",
+                        targetResourceId=resource.id,
+                        currentResourceName=action["name"],
+                    )
+                    observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
+                    comparison = compare(
+                        {"raw": {**action["body"], "id": resource.id}, "captureApiVersion": action["apiVersion"]},
+                        observed, resource.type, complete=True,
+                    )
+                    if comparison["status"] != "same":
+                        steps[idx]["status"] = "failed"
+                        if agent_step is not None:
+                            agent_step["status"] = "failed"
+                        job["verification"] = {"resourceId": resource.id, **comparison}
+                        _sync_agent_job()
+                        detail = ", ".join(item["path"] for item in comparison["diffs"]) or comparison["reason"]
+                        raise BackupError(
+                            f"{resource.id.rsplit('/', 1)[-1]}: Azure write completed, but post-write "
+                            f"verification is {comparison['status']} ({detail}); inspect current state "
+                            "and safety backup; failure is not rollback"
+                        )
+                    verified.append(resource.id)
+                    steps[idx]["status"] = "succeeded"
+                    if agent_step is not None:
+                        agent_step["status"] = "succeeded"
+                    _sync_agent_job(verifiedResources=list(verified))
+                    events.emit("bundle_resource_verified", resource_id=resource.id, status="Succeeded",
+                                planId=identifier, safetyRunId=safety_id)
+            except Exception:
+                orchestrator.finalize_execution(
+                    agent_state=agent_state,
+                    mode=op_mode,
+                    run_id=safety_id,
+                    succeeded=False,
+                    pending_memories=pending_memories,
+                )
+                _sync_agent_job()
+                raise
+
+            orchestrator.finalize_execution(
+                agent_state=agent_state,
+                mode=op_mode,
+                run_id=safety_id,
+                succeeded=True,
+                pending_memories=pending_memories,
+            )
+            _sync_agent_job()
             events.flush()
             events.emit("bundle_restore_completed", status="Succeeded", resource_id=self.config.scope,
                         resources=len(applied), safetyRunId=safety_id, planId=identifier)
@@ -1228,7 +1389,7 @@ class BundleConsole:
                 for action in plan["actions"]
                 if action.get("resourceType") == LB_POOL
             }
-            omitted_or_kept = []
+            omitted_or_kept = [*dynamic_omitted_or_kept]
             for action in plan["actions"]:
                 for adj in action.get("adjustments", []):
                     if adj.get("change") not in {"dropped", "kept-current", "placeholder", "deferred-portal"}:
@@ -1255,6 +1416,7 @@ class BundleConsole:
                 "safetyRunId": safety_id,
                 "omittedOrKept": omitted_or_kept,
                 "portalTodos": list(plan.get("portalTodos", [])),
+                "agent": deepcopy(agent_state),
                 "verifiedAt": utc_now(), "sharedResourcesWriteAttempted": False}
 
 

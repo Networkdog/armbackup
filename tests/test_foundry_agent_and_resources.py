@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import copy
+from dataclasses import replace
+from typing import Any
+from unittest.mock import Mock
+
+from conftest import SID, MemoryEvents
+
+from armbackup.backup import Backup
+from armbackup.console import ConsoleConfig, LiveConsole
+from armbackup.contracts import ArmHttpError, JsonObject
+from armbackup.discovery import Resource
+from armbackup.foundry_agent import FoundryAgentConfig
+from armbackup.local_archive import LocalArchive
+from armbackup.monitoring import LogsReader
+from armbackup.resource_profiles import (
+    AKS,
+    DISK,
+    FW_POLICY,
+    FW_RCG,
+    KEY_VAULT,
+    NIC,
+    STORAGE_ACCOUNT,
+    VM,
+    VM_EXT,
+    WEB_PLAN,
+    WEB_SITE,
+    arm_identity,
+    restore_projection,
+)
+
+GROUP = "rg-armbackup-unit"
+SCOPE = f"/subscriptions/{SID}/resourceGroups/{GROUP}"
+
+
+class MultiTypeArm:
+    def __init__(self) -> None:
+        self.resources: dict[str, JsonObject] = {}
+        self.calls: list[tuple[str, str, str | None, JsonObject | None]] = []
+
+    def pages(self, path: str, api_version: str) -> Any:
+        if path == "/subscriptions":
+            yield {"subscriptionId": SID, "state": "Enabled", "displayName": "Unit Subscription"}
+        elif path in {f"/subscriptions/{SID}/resources", f"/subscriptions/{SID}/resources?$expand=createdTime"}:
+            for raw in list(self.resources.values()):
+                if len(str(raw["id"]).split("/")) == 9:
+                    yield copy.deepcopy(raw)
+        elif path == f"/subscriptions/{SID}/resourcegroups":
+            yield {"id": SCOPE, "name": GROUP, "location": "koreacentral", "properties": {"provisioningState": "Succeeded"}}
+        elif "Microsoft.Insights/eventtypes/" in path:
+            return
+        else:
+            for suffix, child_kind in (("/extensions", VM_EXT), ("/rulecollectiongroups", FW_RCG)):
+                if path.lower().endswith(suffix):
+                    parent_prefix = path[: -len(suffix)].lower() + suffix + "/"
+                    for raw in list(self.resources.values()):
+                        if str(raw["id"]).lower().startswith(parent_prefix) and str(raw["type"]).lower() == child_kind:
+                            yield copy.deepcopy(raw)
+                    return
+            return
+
+    def request(self, method: str, path: str, api_version: str | None = None, body: JsonObject | None = None) -> JsonObject:
+        self.calls.append((method, path, api_version, copy.deepcopy(body)))
+        if method == "GET" and path.lower() == f"/subscriptions/{SID}".lower():
+            return {"subscriptionId": SID, "state": "Enabled", "displayName": "Unit Subscription"}
+        if method == "GET" and path.lower() == SCOPE.lower():
+            return {"id": SCOPE, "name": GROUP, "location": "koreacentral", "properties": {"provisioningState": "Succeeded"}}
+        if method == "POST" and path.endswith("Microsoft.ResourceGraph/resources"):
+            query = str((body or {}).get("query", ""))
+            if "ancestors=" in query:
+                return {"data": [{"id": f"/subscriptions/{SID}", "ancestors": []}], "totalRecords": 1}
+            return {
+                "data": [{"id": raw["id"], "type": raw["type"], "resourceGroup": GROUP} for raw in self.resources.values()],
+                "totalRecords": len(self.resources),
+                "resultTruncated": "false",
+            }
+        key = path.lower()
+        if method == "GET":
+            if key not in self.resources:
+                raise ArmHttpError(404, "ResourceNotFound")
+            return copy.deepcopy(self.resources[key])
+        if method == "PUT":
+            kind, name, _ = arm_identity(path)
+            stored = {**copy.deepcopy(body or {}), "id": path, "name": name, "type": kind}
+            stored.setdefault("properties", {})["provisioningState"] = "Succeeded"
+            self.resources[key] = stored
+            return copy.deepcopy(stored)
+        raise AssertionError(f"Unexpected {method} {path}")
+
+
+def make_console(
+    tmp_path: Any,
+    *,
+    foundry: FoundryAgentConfig | None = None,
+    reasoner: Any = None,
+) -> LiveConsole:
+    from armbackup.config import Config
+
+    capture = Config(
+        subscriptions=(SID,),
+        tables=("Resources",),
+        resource_groups=(GROUP,),
+        exclude_types=(),
+        api_versions={
+            "microsoft.network/networksecuritygroups": "2024-05-01",
+            "microsoft.network/routetables": "2024-05-01",
+            "microsoft.network/virtualnetworks": "2024-05-01",
+        },
+        collections={},
+        workers=2,
+        retries=1,
+        timeout=10,
+        allow_preview=False,
+        credential="cli",
+        client_id=None,
+        storage_url="https://armbackupunit01.blob.core.windows.net",
+        container="armbackup",
+        prefix="unit",
+        require_private_storage=False,
+        logs_endpoint="",
+        logs_rule_id="",
+        logs_stream="",
+        workspace_id="",
+        dcr_id="",
+    )
+    cfg = ConsoleConfig(
+        capture=capture,
+        workspace_name="Unit Console",
+        subscription_name="Unit Subscription",
+        lab_id="subscription",
+        workspace_guid="",
+        restore_enabled=True,
+        activity_days=2,
+        archive_mode="local",
+        local_archive=tmp_path / "archive",
+        inventory_scope="subscription",
+        foundry=foundry or FoundryAgentConfig(),
+    )
+    arm = MultiTypeArm()
+    archive = LocalArchive(tmp_path / "archive")
+    events = MemoryEvents()
+    return LiveConsole(
+        cfg,
+        arm,
+        archive,
+        lambda _run_id: events,
+        Mock(spec=LogsReader),
+        agent_reasoner=reasoner,
+    )
+
+
+def test_vm_nic_disk_and_extension_bundle_clones_in_topological_order(tmp_path: Any) -> None:
+    console = make_console(tmp_path)
+    subnet_id = f"{SCOPE}/providers/Microsoft.Network/virtualNetworks/vnet-app/subnets/snet-vm"
+    vnet = {
+        "id": f"{SCOPE}/providers/Microsoft.Network/virtualNetworks/vnet-app",
+        "name": "vnet-app",
+        "type": "microsoft.network/virtualnetworks",
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "addressSpace": {"addressPrefixes": ["10.20.0.0/16"]},
+            "subnets": [{"id": subnet_id, "name": "snet-vm", "properties": {"addressPrefix": "10.20.1.0/24", "provisioningState": "Succeeded"}}],
+        },
+    }
+    subnet_raw = {
+        "id": subnet_id,
+        "name": "snet-vm",
+        "type": "microsoft.network/virtualnetworks/subnets",
+        "location": "koreacentral",
+        "properties": {"addressPrefix": "10.20.1.0/24", "provisioningState": "Succeeded"},
+    }
+    disk = {
+        "id": f"{SCOPE}/providers/Microsoft.Compute/disks/vm-web-osdisk",
+        "name": "vm-web-osdisk",
+        "type": DISK,
+        "location": "koreacentral",
+        "sku": {"name": "Premium_LRS"},
+        "properties": {
+            "provisioningState": "Succeeded",
+            "osType": "Linux",
+            "diskSizeGB": 64,
+            "diskState": "Attached",
+            "managedBy": f"{SCOPE}/providers/Microsoft.Compute/virtualMachines/vm-web-01",
+            "creationData": {"createOption": "FromImage"},
+        },
+    }
+    nic = {
+        "id": f"{SCOPE}/providers/Microsoft.Network/networkInterfaces/vm-web-nic",
+        "name": "vm-web-nic",
+        "type": NIC,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "macAddress": "00-0D-3A-11-22-33",
+            "virtualMachine": {"id": f"{SCOPE}/providers/Microsoft.Compute/virtualMachines/vm-web-01"},
+            "ipConfigurations": [
+                {
+                    "name": "ipconfig1",
+                    "properties": {
+                        "privateIPAllocationMethod": "Static",
+                        "privateIPAddress": "10.20.1.10",
+                        "subnet": {"id": subnet_id},
+                    },
+                }
+            ],
+        },
+    }
+    vm = {
+        "id": f"{SCOPE}/providers/Microsoft.Compute/virtualMachines/vm-web-01",
+        "name": "vm-web-01",
+        "type": VM,
+        "location": "koreacentral",
+        "identity": {"type": "SystemAssigned", "principalId": "ro-principal", "tenantId": "ro-tenant"},
+        "properties": {
+            "provisioningState": "Succeeded",
+            "vmId": "readonly-vm-guid",
+            "hardwareProfile": {"vmSize": "Standard_D2s_v5"},
+            "osProfile": {"computerName": "vm-web-01", "adminUsername": "azureuser"},
+            "storageProfile": {
+                "imageReference": {"publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "latest"},
+                "osDisk": {
+                    "osType": "Linux",
+                    "createOption": "FromImage",
+                    "managedDisk": {"id": disk["id"]},
+                },
+            },
+            "networkProfile": {"networkInterfaces": [{"id": nic["id"], "properties": {"primary": True}}]},
+        },
+    }
+    ext = {
+        "id": f"{vm['id']}/extensions/ama-linux",
+        "name": "ama-linux",
+        "type": VM_EXT,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "publisher": "Microsoft.Azure.Monitor",
+            "type": "AzureMonitorLinuxAgent",
+            "typeHandlerVersion": "1.29",
+            "autoUpgradeMinorVersion": True,
+            "protectedSettings": {"secretToken": "do-not-replay"},
+        },
+    }
+    for item in (vnet, subnet_raw, disk, nic, vm, ext):
+        console.arm.resources[str(item["id"]).lower()] = copy.deepcopy(item)
+
+    console.save_policy({"id": "vm-pol"}, {"policy": {"scopeIds": [vm["id"]], "types": [VM], "tags": []}})
+    cap = console.backup({"id": "vm-cap"}, {})
+    assert cap["capturedCount"] == 4  # VM + NIC + DISK + VM_EXT
+
+    plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [vm["id"]],
+        "mode": "clone",
+        "includeRelated": True,
+        "clonePrefix": "dr",
+        "acknowledgeExternal": True,
+    })
+    order_types = [act["resourceType"] for act in plan["actions"]]
+    assert order_types.index(DISK) < order_types.index(VM)
+    assert order_types.index(NIC) < order_types.index(VM)
+    assert order_types.index(VM) < order_types.index(VM_EXT)
+    assert plan["agentPlan"]["steps"] and len(plan["agentPlan"]["steps"]) == 4
+
+    job: JsonObject = {"id": "vm-clone-job", "writeAttempted": False}
+    result = console.bundle_restore(job, {
+        "planId": plan["id"],
+        "approvalSha256": plan["approvalSha256"],
+        "confirmGroup": "",
+    })
+    assert result["status"] == "Succeeded"
+    cloned_disk = console.arm.resources[f"{SCOPE}/providers/Microsoft.Compute/disks/dr-vm-web-osdisk".lower()]
+    assert cloned_disk["properties"]["creationData"]["createOption"] == "Copy"
+    assert cloned_disk["properties"]["creationData"]["sourceResourceId"] == disk["id"]
+    cloned_vm = console.arm.resources[f"{SCOPE}/providers/Microsoft.Compute/virtualMachines/dr-vm-web-01".lower()]
+    assert cloned_vm["properties"]["storageProfile"]["osDisk"]["createOption"] == "Attach"
+    assert "osProfile" not in cloned_vm["properties"]
+    assert "principalId" not in cloned_vm["identity"]
+    cloned_nic = console.arm.resources[f"{SCOPE}/providers/Microsoft.Network/networkInterfaces/dr-vm-web-nic".lower()]
+    assert cloned_nic["properties"]["ipConfigurations"][0]["properties"]["privateIPAllocationMethod"] == "Dynamic"
+
+
+def test_storage_keyvault_aks_appservice_and_firewall_policy_semantics(tmp_path: Any) -> None:
+    console = make_console(tmp_path)
+    sa = {
+        "id": f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stprodvault01",
+        "name": "stprodvault01",
+        "type": STORAGE_ACCOUNT,
+        "location": "koreacentral",
+        "sku": {"name": "Standard_LRS"},
+        "kind": "StorageV2",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "minimumTlsVersion": "TLS1_2",
+            "primaryEndpoints": {"blob": "https://stprodvault01.blob.core.windows.net/"},
+            "isHnsEnabled": True,
+        },
+    }
+    kv = {
+        "id": f"{SCOPE}/providers/Microsoft.KeyVault/vaults/kv-prod-enterprise-vault",
+        "name": "kv-prod-enterprise-vault",
+        "type": KEY_VAULT,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "tenantId": "11111111-1111-1111-1111-111111111111",
+            "sku": {"family": "A", "name": "standard"},
+            "enableRbacAuthorization": True,
+            "enablePurgeProtection": True,
+            "vaultUri": "https://kv-prod-enterprise-vault.vault.azure.net/",
+        },
+    }
+    aks = {
+        "id": f"{SCOPE}/providers/Microsoft.ContainerService/managedClusters/aks-core",
+        "name": "aks-core",
+        "type": AKS,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "dnsPrefix": "aks-core",
+            "fqdn": "aks-core-1234.hcp.koreacentral.azmk8s.io",
+            "nodeResourceGroup": "MC_rg_aks-core_koreacentral",
+            "agentPoolProfiles": [{"name": "systempool", "count": 2, "vmSize": "Standard_D4s_v5", "mode": "System"}],
+        },
+    }
+    plan_asp = {
+        "id": f"{SCOPE}/providers/Microsoft.Web/serverfarms/asp-prod",
+        "name": "asp-prod",
+        "type": WEB_PLAN,
+        "location": "koreacentral",
+        "sku": {"name": "P1v3", "tier": "PremiumV3"},
+        "kind": "linux",
+        "properties": {"provisioningState": "Succeeded", "reserved": True, "numberOfSites": 1},
+    }
+    site = {
+        "id": f"{SCOPE}/providers/Microsoft.Web/sites/app-configvault-01",
+        "name": "app-configvault-01",
+        "type": WEB_SITE,
+        "location": "koreacentral",
+        "kind": "app,linux",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "serverFarmId": plan_asp["id"],
+            "defaultHostName": "app-configvault-01.azurewebsites.net",
+            "hostNameSslStates": [{"name": "app-configvault-01.azurewebsites.net", "sslState": "Disabled"}],
+            "httpsOnly": True,
+        },
+    }
+    fwp = {
+        "id": f"{SCOPE}/providers/Microsoft.Network/firewallPolicies/fwp-hub",
+        "name": "fwp-hub",
+        "type": FW_POLICY,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "threatIntelMode": "Alert",
+            "firewalls": [{"id": f"{SCOPE}/providers/Microsoft.Network/azureFirewalls/fw-hub"}],
+        },
+    }
+    rcg = {
+        "id": f"{fwp['id']}/ruleCollectionGroups/DefaultNetworkRuleCollectionGroup",
+        "name": "DefaultNetworkRuleCollectionGroup",
+        "type": FW_RCG,
+        "properties": {"provisioningState": "Succeeded", "priority": 200, "ruleCollections": []},
+    }
+
+    aks_proj, _ = restore_projection(aks, AKS)
+    assert "fqdn" not in aks_proj["properties"]
+
+    for raw in (sa, kv, aks, plan_asp, site, fwp, rcg):
+        console.arm.resources[str(raw["id"]).lower()] = copy.deepcopy(raw)
+
+    console.save_policy(
+        {"id": "multi-pol"},
+        {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT, KEY_VAULT, AKS, WEB_SITE, FW_POLICY], "tags": []}},
+    )
+    cap = console.backup({"id": "multi-cap"}, {})
+    assert cap["capturedCount"] == 7  # 5 roots + WEB_PLAN + FW_RCG
+
+    clone_plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [sa["id"], kv["id"], aks["id"], site["id"], fwp["id"]],
+        "mode": "clone",
+        "includeRelated": True,
+        "clonePrefix": "dr",
+        "acknowledgeExternal": True,
+    })
+    actions_by_type = {act["resourceType"]: act for act in clone_plan["actions"]}
+    # Storage Account clone name has no hyphens and is <= 24 lowercase alphanumeric
+    assert actions_by_type[STORAGE_ACCOUNT]["name"].isalnum()
+    assert actions_by_type[STORAGE_ACCOUNT]["name"].islower()
+    assert len(actions_by_type[STORAGE_ACCOUNT]["name"]) <= 24
+    # Key Vault clone name is <= 24 chars
+    assert len(actions_by_type[KEY_VAULT]["name"]) <= 24
+    # AKS clone drops nodeResourceGroup
+    assert any(adj["path"] == "properties.nodeResourceGroup" for adj in actions_by_type[AKS]["adjustments"])
+
+    job: JsonObject = {"id": "multi-clone-exec", "writeAttempted": False}
+    outcome = console.bundle_restore(job, {
+        "planId": clone_plan["id"],
+        "approvalSha256": clone_plan["approvalSha256"],
+        "confirmGroup": "",
+    })
+    assert outcome["status"] == "Succeeded"
+
+
+class MockFoundryReasoner:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, JsonObject, str]] = []
+
+    def ensure_agent(self) -> str:
+        return "armbackup-restore-agent"
+
+    def invoke_json(
+        self,
+        task: str,
+        payload: JsonObject,
+        *,
+        previous_response_id: str = "",
+    ) -> tuple[JsonObject, str]:
+        self.calls.append((task, payload, previous_response_id))
+        if task == "plan_restore_workflow":
+            return {
+                "strategy": "Foundry Agent가 리소스 특성 및 누적 진화 메모리를 반영해 단계별 복원 계획을 수립했습니다.",
+                "stepNotes": [{"step": 1, "rationale": "Foundry Agent: Storage TLS 및 네트워크 ACL 우선 검증", "risk": "low"}],
+            }, "resp_plan_001"
+        if task == "diagnose_step_failure_and_revise_plan":
+            code = str(payload.get("errorCode", ""))
+            if "ApiVersion" in code:
+                return {
+                    "action": "upgrade_api_version",
+                    "apiVersion": "2025-01-01",
+                    "reason": "Foundry Agent 진단: Azure Storage API 버전이 2025-01-01로 업데이트되어 계획을 실시간 보정합니다.",
+                }, "resp_rev_002"
+            if "ReadOnly" in code:
+                return {
+                    "action": "drop_field",
+                    "fieldPath": "properties.futureReadOnlyPreviewFlag",
+                    "reason": "Foundry Agent 진단: 신규 Azure 업데이트로 읽기 전용 전환된 속성을 제외하고 재시도합니다.",
+                }, "resp_rev_003"
+        return {}, "resp_other"
+
+
+def test_foundry_agent_dynamically_revises_plan_and_evolves_memory_for_azure_updates(tmp_path: Any) -> None:
+    reasoner = MockFoundryReasoner()
+    foundry_cfg = FoundryAgentConfig(
+        project_endpoint="https://unit-foundry.services.ai.azure.com/api/projects/configvault",
+        model_deployment="gpt-4.1",
+        agent_name="armbackup-restore-agent",
+    )
+    console = make_console(tmp_path, foundry=foundry_cfg, reasoner=reasoner)
+
+    sa = {
+        "id": f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stevolve01",
+        "name": "stevolve01",
+        "type": STORAGE_ACCOUNT,
+        "location": "koreacentral",
+        "sku": {"name": "Standard_LRS"},
+        "kind": "StorageV2",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "minimumTlsVersion": "TLS1_2",
+            "futureReadOnlyPreviewFlag": "legacy-captured-value",
+        },
+    }
+    console.arm.resources[sa["id"].lower()] = copy.deepcopy(sa)
+    cap_cfg = replace(console.config.capture, api_versions={**console.config.capture.api_versions, STORAGE_ACCOUNT: "2023-05-01"})
+    run_id = "20261115T010000Z-000000000001"
+    Backup(cap_cfg, console.arm, console.archive, MemoryEvents()).run(
+        run_id,
+        inventory=[Resource(sa["id"], STORAGE_ACCOUNT, SID, GROUP)],
+    )
+
+    # Drift live resource
+    console.arm.resources[sa["id"].lower()]["properties"]["minimumTlsVersion"] = "TLS1_0"
+
+    # Plan 1: Foundry Agent creates initial plan (API 2023-05-01, futureReadOnlyPreviewFlag still in body)
+    plan1 = console.bundle_review({
+        "runId": run_id,
+        "resourceIds": [sa["id"]],
+        "mode": "update",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    assert plan1["agentPlan"]["engineMode"] == "foundry-agent"
+    assert plan1["agentPlan"]["responseId"] == "resp_plan_001"
+    assert plan1["actions"][0]["apiVersion"] == "2023-05-01"
+
+    # Simulate Azure update: PUT rejects 2023-05-01 AND rejects futureReadOnlyPreviewFlag!
+    orig_request = console.arm.request
+
+    def evolving_azure_request(method: str, path: str, api: str | None = None, body: JsonObject | None = None) -> JsonObject:
+        if method == "PUT" and path.lower() == sa["id"].lower():
+            if api == "2023-05-01":
+                raise ArmHttpError(
+                    400,
+                    "InvalidApiVersionParameter",
+                    supported_api_versions=("2024-01-01", "2025-01-01"),
+                )
+            if isinstance(body, dict) and "futureReadOnlyPreviewFlag" in body.get("properties", {}):
+                raise ArmHttpError(
+                    400,
+                    "ReadOnlyProperty",
+                    target="futureReadOnlyPreviewFlag",
+                )
+        return orig_request(method, path, api, body)
+
+    console.arm.request = evolving_azure_request  # type: ignore[method-assign]
+
+    job1: JsonObject = {"id": "evolve-job-1", "writeAttempted": False}
+    res1 = console.bundle_restore(job1, {
+        "planId": plan1["id"],
+        "approvalSha256": plan1["approvalSha256"],
+        "confirmGroup": SID,
+    })
+    assert res1["status"] == "Succeeded"
+    # Verify multi-turn previous_response_id continuity!
+    diag_calls = [call for call in reasoner.calls if call[0] == "diagnose_step_failure_and_revise_plan"]
+    assert len(diag_calls) == 2
+    assert diag_calls[0][2] == "resp_plan_001"
+    assert diag_calls[1][2] == "resp_rev_002"
+    # Verify live plan revisions & saved self-evolving memories in Blob/Archive!
+    agent_out = res1["agent"]
+    assert agent_out["planVersion"] == 3
+    assert [rev["kind"] for rev in agent_out["revisions"]] == ["api-version-upgrade", "drop-readonly-field"]
+    assert len(agent_out["newMemories"]) >= 2
+    assert console.archive.names("console/agent-memory")
+
+    # Verify agent_status() reflects the evolved rules!
+    status = console.agent_status()
+    assert status["foundryConfigured"] is True
+    assert status["learnedApiVersions"][STORAGE_ACCOUNT] == "2025-01-01"
+    assert status["learnedFieldRuleCount"] >= 1
+
+    # NEXT OPERATION (Self-Evolution Verification!):
+    # Drift again and run bundle_review() — the agent recalls its own memory BEFORE execution,
+    # automatically upgrading apiVersion to 2025-01-01 and omitting futureReadOnlyPreviewFlag proactively!
+    console.arm.resources[sa["id"].lower()]["properties"]["minimumTlsVersion"] = "TLS1_1"
+    plan2 = console.bundle_review({
+        "runId": run_id,
+        "resourceIds": [sa["id"]],
+        "mode": "update",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    assert plan2["actions"][0]["apiVersion"] == "2025-01-01"
+    assert any(adj["path"] == "apiVersion" for adj in plan2["actions"][0]["adjustments"])
+    assert any("futureReadOnlyPreviewFlag" in adj["path"] for adj in plan2["actions"][0]["adjustments"])
+    assert len(plan2["agentPlan"]["recalledMemories"]) >= 2
+
+    # Executing plan2 succeeds on the FIRST PUT attempt with 0 retries needed!
+    put_calls_before = len([c for c in console.arm.calls if c[0] == "PUT"])
+    job2: JsonObject = {"id": "evolve-job-2", "writeAttempted": False}
+    res2 = console.bundle_restore(job2, {
+        "planId": plan2["id"],
+        "approvalSha256": plan2["approvalSha256"],
+        "confirmGroup": SID,
+    })
+    put_calls_after = len([c for c in console.arm.calls if c[0] == "PUT"])
+    assert res2["status"] == "Succeeded"
+    assert put_calls_after - put_calls_before == 1
+    assert res2["agent"]["revisions"] == []
