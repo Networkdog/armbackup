@@ -1,12 +1,8 @@
-import importlib.util
 import json
-import threading
 from dataclasses import replace
-from http.server import ThreadingHTTPServer
 from unittest.mock import Mock, patch
 
 import pytest
-import requests
 from azure.core.exceptions import HttpResponseError, ResourceExistsError
 from conftest import RID, ROOT, SID, CaptureArm, MemoryArchive, MemoryEvents
 from test_http_archive_logs import dcr
@@ -191,53 +187,3 @@ def test_blob_write_errors_sanitized(config):
         with pytest.raises(BackupError) as error:
             archive.put("runs/raw.json", b"{}")
         assert "secret" not in str(error.value)
-
-
-def test_health_host_does_not_expose_files():
-    spec = importlib.util.spec_from_file_location("site_health", ROOT / "webjob" / "site_health.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), module.Health)
-    thread = threading.Thread(target=server.serve_forever)
-    thread.start()
-    try:
-        url = f"http://127.0.0.1:{server.server_port}"
-        assert requests.get(url + "/health", timeout=5).status_code == 200
-        assert requests.get(url + "/config.json", timeout=5).status_code == 404
-        assert requests.get(url + "/../config.json", timeout=5).status_code == 404
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
-
-
-def test_deployment_requires_managed_identity_and_private_storage(tmp_path, config_data):
-    spec = importlib.util.spec_from_file_location("packager", ROOT / "scripts" / "package_webjob.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    path = tmp_path / "config.json"
-    config_data["credential"] = "cli"
-    path.write_text(json.dumps(config_data), encoding="utf-8")
-    with pytest.raises(ValueError, match="managed_identity"):
-        module.build(tmp_path / "invalid.zip", config_path=path, dependencies=False)
-
-
-def test_linux_package_excludes_host_generated_console_launchers(tmp_path):
-    import zipfile
-    from pathlib import Path
-    spec = importlib.util.spec_from_file_location("packager", ROOT / "scripts" / "package_webjob.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-
-    def installer(args, **kwargs):
-        destination = Path(args[args.index("--target") + 1])
-        (destination / "bin").mkdir(parents=True)
-        (destination / "bin" / "launcher.exe").write_bytes(b"MZ")
-        (destination / "library.py").write_text("value = 1", encoding="utf-8")
-
-    output = tmp_path / "linux.zip"
-    with patch.object(module.subprocess, "run", side_effect=installer):
-        module.build(output, dependencies=True)
-    with zipfile.ZipFile(output) as archive:
-        assert not any(n.endswith(".exe") for n in archive.namelist())
-        assert any(n.endswith("library.py") for n in archive.namelist())

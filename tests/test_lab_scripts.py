@@ -11,7 +11,7 @@ from armbackup.contracts import BackupError
 
 @pytest.fixture
 def cleanup_module():
-    spec = importlib.util.spec_from_file_location("lab_cleanup", ROOT / "scripts" / "cleanup_lab.py")
+    spec = importlib.util.spec_from_file_location("lab_cleanup", ROOT / "scripts" / "lab" / "cleanup_lab.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

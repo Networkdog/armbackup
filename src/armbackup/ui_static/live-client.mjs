@@ -1,9 +1,12 @@
+import { summarizeJobError } from "./issue-diagnostics.mjs";
+
 export class ConsoleError extends Error {
-  constructor(message, status = 0, loginUrl = "") {
+  constructor(message, status = 0, loginUrl = "", details = null) {
     super(message);
     this.name = "ConsoleError";
     this.status = status;
     this.loginUrl = loginUrl;
+    this.details = details;
   }
 }
 
@@ -47,18 +50,19 @@ export function snapshotHealth(state, now = Date.now()) {
   };
 }
 
-function responseError(response) {
+function responseError(response, operation = "") {
+  const meta = { kind: "http-non-json", httpStatus: response.status, redirected: Boolean(response.redirected), operation };
   if (response.status === 401) {
-    return new ConsoleError("HTTP 401 · 로그인 세션을 확인하지 못했습니다. 지정된 운영자 계정으로 다시 로그인하세요.", 401);
+    return new ConsoleError("HTTP 401 · 로그인 세션을 확인하지 못했습니다. 지정된 운영자 계정으로 다시 로그인하세요.", 401, "", meta);
   }
   if (response.status === 403) {
-    return new ConsoleError("HTTP 403 · 접근이 거부되었습니다. 허용된 계정과 App Service 인증·요청 출처 설정을 확인하세요.", 403);
+    return new ConsoleError("HTTP 403 · 접근이 거부되었습니다. 허용된 계정과 App Service 인증·요청 출처 설정을 확인하세요.", 403, "", meta);
   }
-  if (!response.ok) return new ConsoleError(`HTTP ${response.status} · 서버 또는 게이트웨이가 JSON 오류 응답을 반환하지 않았습니다.`, response.status);
+  if (!response.ok) return new ConsoleError(`HTTP ${response.status} · 서버 또는 게이트웨이가 JSON 오류 응답을 반환하지 않았습니다.`, response.status, "", meta);
   if (response.redirected) {
-    return new ConsoleError("HTTP 401 · 로그인 페이지로 이동했습니다. 지정된 운영자 계정으로 다시 로그인하세요.", 401);
+    return new ConsoleError("HTTP 401 · 로그인 페이지로 이동했습니다. 지정된 운영자 계정으로 다시 로그인하세요.", 401, "", meta);
   }
-  return new ConsoleError("서버에서 올바른 JSON을 받지 못했습니다. 작업 성공을 가정하지 않습니다.", response.status);
+  return new ConsoleError("서버에서 올바른 JSON을 받지 못했습니다. 작업 성공을 가정하지 않습니다.", response.status, "", meta);
 }
 
 export const TERMINAL = new Set(["Succeeded", "Failed"]);
@@ -205,8 +209,21 @@ export function readableJob(job) {
 }
 
 export function jobFailureError(current) {
-  const stage = current.savePolicy ? current.policySaved ? "대상 저장 완료 · 백업 실패 · " : "대상 저장 실패 · 백업 미실행 · " : "";
-  return new ConsoleError(`${stage}${current.error || "작업 실패"} · 작업 ${current.id}${current.safetyRunId ? ` · 안전 백업 ${current.safetyRunId}` : ""}${current.warning ? " · Azure가 변경됐을 수 있습니다. 실패는 롤백을 의미하지 않습니다." : ""}`);
+  const stage = current.savePolicy ? current.policySaved ? "대상 저장 완료 · 백업 실패\n" : "대상 저장 실패 · 백업 미실행\n" : "";
+  const friendly = summarizeJobError(current);
+  const raw = String(current.error || "작업 실패").trim();
+  const reasonText = friendly || raw;
+  const rollbackWarning = current.warning ? "\nAzure가 변경됐을 수 있습니다. 실패는 롤백을 의미하지 않습니다." : "";
+  return new ConsoleError(
+    `${stage}${reasonText}${current.safetyRunId ? ` · 안전 백업 ${current.safetyRunId}` : ""}${rollbackWarning}`,
+    0,
+    "",
+    {
+      kind: "job-failed",
+      job: current,
+      diagnostics: current.diagnostics || null,
+    },
+  );
 }
 
 export function validateReview(input) {
@@ -231,34 +248,63 @@ export class LiveClient {
   }
 
   async request(path, payload) {
+    const method = payload === undefined ? "GET" : "POST";
+    const operationLabel = `${method} ${path}`;
     const headers = { Accept: "application/json" };
     if (this.session) headers["X-Console-Token"] = this.session.sessionToken;
     if (payload !== undefined) headers["Content-Type"] = "application/json";
     let response;
     try {
       response = await this.fetcher(path, {
-        method: payload === undefined ? "GET" : "POST", headers,
+        method, headers,
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
         credentials: "same-origin", cache: "no-store",
         signal: AbortSignal.timeout(path === "/api/session" || path.startsWith("/api/state") ? 15_000 : 120_000),
       });
     } catch (error) {
       if (!(error instanceof Error)) throw error;
-      throw new ConsoleError(`서버 응답을 확인하지 못했습니다. ${error.name} · 이미 제출한 작업은 재실행하지 말고 작업 ID로 확인해 주세요.`);
+      throw new ConsoleError(
+        `서버 응답을 확인하지 못했습니다. ${error.name} · 이미 제출한 작업은 재실행하지 말고 작업 ID로 확인해 주세요.`,
+        0,
+        "",
+        {
+          kind: "transport-error",
+          operation: operationLabel,
+          errorCode: error.name,
+          serverError: error.message || error.name,
+        },
+      );
     }
     let data;
     try { data = await response.json(); }
     catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
-      throw responseError(response);
+      throw responseError(response, operationLabel);
     }
     if (!response.ok) {
       const message = typeof data?.error === "string" && data.error
-        ? `HTTP ${response.status} · ${data.error}` : responseError(response).message;
-      throw new ConsoleError(message, response.status, data?.loginUrl === "/login" ? "/login" : "");
+        ? `HTTP ${response.status} · ${data.error}` : responseError(response, operationLabel).message;
+      throw new ConsoleError(
+        message,
+        response.status,
+        data?.loginUrl === "/login" ? "/login" : "",
+        {
+          kind: "api-error",
+          httpStatus: response.status,
+          errorCode: typeof data?.code === "string" ? data.code : "",
+          serverError: typeof data?.error === "string" ? data.error : "",
+          serverNote: typeof data?.message === "string" ? data.message : "",
+          diagnostics: data?.diagnostics && typeof data.diagnostics === "object" ? data.diagnostics : null,
+          operation: operationLabel,
+        },
+      );
     }
     if (!data || typeof data !== "object" || Array.isArray(data)) {
-      throw new ConsoleError("서버가 JSON 객체를 반환하지 않았습니다. 작업 성공을 가정하지 않습니다.", response.status);
+      throw new ConsoleError("서버가 JSON 객체를 반환하지 않았습니다. 작업 성공을 가정하지 않습니다.", response.status, "", {
+        kind: "http-non-json",
+        httpStatus: response.status,
+        operation: operationLabel,
+      });
     }
     return data;
   }
@@ -278,7 +324,16 @@ export class LiveClient {
     for (let attempt = 0; attempt < 1200; attempt++) {
       onProgress(refresh);
       if (refresh.status === "Failed") {
-        throw new ConsoleError(`현재 상태 갱신 실패: ${refresh.error || "서버 갱신 작업을 확인하세요."}`);
+        throw new ConsoleError(`현재 상태 갱신 실패: ${refresh.error || "서버 갱신 작업을 확인하세요."}`, 0, "", {
+          kind: "state-refresh-failed",
+          refreshId: refresh.id || "",
+          errorCode: refresh.errorCode || "",
+          serverError: refresh.error || "",
+          startedAt: refresh.startedAt || "",
+          finishedAt: refresh.finishedAt || "",
+          diagnostics: refresh.diagnostics || null,
+          operation: "POST /api/state/refresh",
+        });
       }
       if (refresh.status === "Succeeded") {
         if (refresh.state?.mode !== "live-lab" || !Array.isArray(refresh.state.runs) || !Array.isArray(refresh.state.resources)) {

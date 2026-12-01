@@ -17,7 +17,7 @@ from armbackup.contracts import ArmHttpError, BackupError, JsonObject, credentia
 from armbackup.http import ArmClient
 from armbackup.monitoring import LogsReader
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def runner(console_path: Path) -> None:
@@ -198,7 +198,7 @@ def verify(console_path: Path) -> None:
                       for path in (ROOT / "src" / "armbackup").glob("*.py")},
             "capture": capture_data, "console": console_data,
             "runner": base64.b64encode(Path(__file__).read_bytes()).decode(),
-            "helper": base64.b64encode((ROOT / "scripts" / "provision_lab.py").read_bytes()).decode(),
+            "helper": base64.b64encode((Path(__file__).with_name("provision_lab.py")).read_bytes()).decode(),
             "requirements": (ROOT / "requirements.txt").read_text(encoding="utf-8"),
         }
         encoded = base64.b64encode(zlib.compress(encode_json(payload), level=9)).decode()

@@ -85,6 +85,17 @@ param(
   [string]$LogRuleId = '',
   [string]$LogEndpoint = '',
   [string]$LogStream = '',
+  [string]$FoundryAccount = '',
+  [string]$FoundryAccountResourceGroup = '',
+  [string]$OpenAiAccount = '',
+  [string]$OpenAiAccountResourceGroup = '',
+  [string]$FoundryProjectEndpoint = '',
+  [string]$FoundryModel = 'gpt-4.1',
+  [string]$FoundryAgentName = 'armbackup-restore-agent',
+  [string]$FoundryMemoryStore = '',
+  [bool]$EnsureFoundryModelDeployment = $true,
+  [switch]$RecreateOnPlanChange,
+  [switch]$CleanupLegacyStandaloneResources,
   [switch]$OryxBuild,
   [switch]$NoWaitHealth,
   [string]$PackagePath,
@@ -110,6 +121,8 @@ $roles = @{
   SecretsUser = '4633458b-17de-408a-b874-0445c86b69e6'
   LogReader   = '73c42c96-874c-492b-b04d-ab87d138a893'
   MetricsPub  = '3913510d-42f4-4e42-8a64-420c390055eb'
+  AzureAiUser = '53ca6127-db72-4b80-b1b0-d745d6d5456d'
+  OpenAiUser  = '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 }
 $tempFiles = New-Object System.Collections.Generic.List[string]
 
@@ -154,6 +167,7 @@ function Get-StableApiVersion([string]$TypeOrId) {
   if ($lower -match 'microsoft\.storage/storageaccounts') { return '2025-06-01' }
   if ($lower -match 'microsoft\.keyvault/vaults') { return '2023-07-01' }
   if ($lower -match 'microsoft\.managedidentity/userassignedidentities') { return '2023-01-31' }
+  if ($lower -match 'microsoft\.cognitiveservices/accounts') { return '2024-10-01' }
   if ($lower -match 'microsoft\.web/') { return '2023-12-01' }
   if ($lower -match 'microsoft\.network/privateendpoints') { return '2024-05-01' }
   if ($lower -match 'microsoft\.operationalinsights/workspaces') { return '2023-09-01' }
@@ -220,6 +234,7 @@ function Get-ScmHostName([string]$DefaultHost, [string]$SiteName) {
 
 try {
   # 1. Load deploy.config.json automatically if present (CLI parameters take precedence)
+  $cfg = $null
   if (-not $ConfigFile) {
     $defaultCfg = Join-Path $PSScriptRoot 'deploy.config.json'
     if (Test-Path $defaultCfg) { $ConfigFile = $defaultCfg }
@@ -293,7 +308,15 @@ try {
     if (-not $PSBoundParameters.ContainsKey('StorageContainerName') -and (Get-ConfigProp $cfg 'storageContainerName')) { $StorageContainerName = [string](Get-ConfigProp $cfg 'storageContainerName') }
     if (-not $PSBoundParameters.ContainsKey('StorageBlobPrefix') -and (Get-ConfigProp $cfg 'storageBlobPrefix')) { $StorageBlobPrefix = [string](Get-ConfigProp $cfg 'storageBlobPrefix') }
     if (-not $PSBoundParameters.ContainsKey('WorkspaceDisplayName') -and (Get-ConfigProp $cfg 'workspaceDisplayName')) { $WorkspaceDisplayName = [string](Get-ConfigProp $cfg 'workspaceDisplayName') }
-    if (-not $PSBoundParameters.ContainsKey('TargetSubscriptionId') -and (Get-ConfigProp $cfg 'targetSubscriptionId')) { $TargetSubscriptionId = [string](Get-ConfigProp $cfg 'targetSubscriptionId') }
+    if (-not $PSBoundParameters.ContainsKey('TargetSubscriptionId')) {
+      $tSubSingle = Get-ConfigProp $cfg 'targetSubscriptionId'
+      if ($tSubSingle) {
+        $TargetSubscriptionId = [string]$tSubSingle
+      } else {
+        $tSubArr = @(Get-ConfigProp $cfg 'targetSubscriptionIds' | Where-Object { $_ })
+        if ($tSubArr.Count -gt 0) { $TargetSubscriptionId = [string]$tSubArr[0] }
+      }
+    }
     if (-not $PSBoundParameters.ContainsKey('TargetSubscriptionName') -and (Get-ConfigProp $cfg 'targetSubscriptionName')) { $TargetSubscriptionName = [string](Get-ConfigProp $cfg 'targetSubscriptionName') }
     if (-not $PSBoundParameters.ContainsKey('RestoreEnabled') -and $null -ne (Get-ConfigProp $cfg 'restoreEnabled')) { $RestoreEnabled = [bool](Get-ConfigProp $cfg 'restoreEnabled') }
     if (-not $PSBoundParameters.ContainsKey('ActivityDays') -and $null -ne (Get-ConfigProp $cfg 'activityDays')) { $ActivityDays = [int](Get-ConfigProp $cfg 'activityDays') }
@@ -330,6 +353,39 @@ try {
     if (-not $PSBoundParameters.ContainsKey('LogRuleId') -and (Get-ConfigProp $cfg 'logRuleId')) { $LogRuleId = [string](Get-ConfigProp $cfg 'logRuleId') }
     if (-not $PSBoundParameters.ContainsKey('LogEndpoint') -and (Get-ConfigProp $cfg 'logEndpoint')) { $LogEndpoint = [string](Get-ConfigProp $cfg 'logEndpoint') }
     if (-not $PSBoundParameters.ContainsKey('LogStream') -and (Get-ConfigProp $cfg 'logStream')) { $LogStream = [string](Get-ConfigProp $cfg 'logStream') }
+    if (-not $PSBoundParameters.ContainsKey('FoundryAccount')) {
+      $fAcct = Get-ConfigProp $cfg 'foundryAccount'
+      if (-not $fAcct) { $fAcct = Get-ConfigProp $cfg 'foundryAccountId' }
+      if ($fAcct) { $FoundryAccount = [string]$fAcct }
+    }
+    if (-not $PSBoundParameters.ContainsKey('FoundryAccountResourceGroup') -and (Get-ConfigProp $cfg 'foundryAccountResourceGroup')) {
+      $FoundryAccountResourceGroup = [string](Get-ConfigProp $cfg 'foundryAccountResourceGroup')
+    }
+    if (-not $PSBoundParameters.ContainsKey('OpenAiAccount')) {
+      $oAcct = Get-ConfigProp $cfg 'openAiAccount'
+      if (-not $oAcct) { $oAcct = Get-ConfigProp $cfg 'openAiAccountId' }
+      if ($oAcct) { $OpenAiAccount = [string]$oAcct }
+    }
+    if (-not $PSBoundParameters.ContainsKey('OpenAiAccountResourceGroup') -and (Get-ConfigProp $cfg 'openAiAccountResourceGroup')) {
+      $OpenAiAccountResourceGroup = [string](Get-ConfigProp $cfg 'openAiAccountResourceGroup')
+    }
+    if (-not $PSBoundParameters.ContainsKey('FoundryProjectEndpoint')) {
+      $fEp = Get-ConfigProp $cfg 'foundryProjectEndpoint'
+      if (-not $fEp) { $fEp = Get-ConfigProp $cfg 'foundryEndpoint' }
+      if ($fEp) { $FoundryProjectEndpoint = [string]$fEp }
+    }
+    if (-not $PSBoundParameters.ContainsKey('FoundryModel') -and (Get-ConfigProp $cfg 'foundryModel')) { $FoundryModel = [string](Get-ConfigProp $cfg 'foundryModel') }
+    if (-not $PSBoundParameters.ContainsKey('FoundryAgentName') -and (Get-ConfigProp $cfg 'foundryAgentName')) { $FoundryAgentName = [string](Get-ConfigProp $cfg 'foundryAgentName') }
+    if (-not $PSBoundParameters.ContainsKey('FoundryMemoryStore') -and (Get-ConfigProp $cfg 'foundryMemoryStore')) { $FoundryMemoryStore = [string](Get-ConfigProp $cfg 'foundryMemoryStore') }
+    if (-not $PSBoundParameters.ContainsKey('EnsureFoundryModelDeployment') -and $null -ne (Get-ConfigProp $cfg 'ensureFoundryModelDeployment')) {
+      $EnsureFoundryModelDeployment = [bool](Get-ConfigProp $cfg 'ensureFoundryModelDeployment')
+    }
+    if (-not $PSBoundParameters.ContainsKey('RecreateOnPlanChange') -and $null -ne (Get-ConfigProp $cfg 'recreateOnPlanChange')) {
+      if ([bool](Get-ConfigProp $cfg 'recreateOnPlanChange')) { $RecreateOnPlanChange = [switch]::Present }
+    }
+    if (-not $PSBoundParameters.ContainsKey('CleanupLegacyStandaloneResources') -and $null -ne (Get-ConfigProp $cfg 'cleanupLegacyStandaloneResources')) {
+      if ([bool](Get-ConfigProp $cfg 'cleanupLegacyStandaloneResources')) { $CleanupLegacyStandaloneResources = [switch]::Present }
+    }
     if (-not $PSBoundParameters.ContainsKey('AssignRoleAssignments') -and $null -ne (Get-ConfigProp $cfg 'assignRoleAssignments')) {
       if ([bool](Get-ConfigProp $cfg 'assignRoleAssignments')) { $AssignRoleAssignments = [switch]::Present }
     }
@@ -438,11 +494,22 @@ try {
   $existingKvId = if ($UseKeyVaultSecret) { Resolve-ResourceId $KeyVaultName 'Microsoft.KeyVault/vaults' $KeyVaultResourceGroup } else { '' }
   $existingStId = Resolve-ResourceId $StorageAccountName 'Microsoft.Storage/storageAccounts' $StorageAccountResourceGroup
   $existingLawId = Resolve-ResourceId $LogAnalyticsWorkspace 'Microsoft.OperationalInsights/workspaces' $LogAnalyticsWorkspaceResourceGroup
+  $existingFoundryId = if ($FoundryAccount) { Resolve-ResourceId $FoundryAccount 'Microsoft.CognitiveServices/accounts' $FoundryAccountResourceGroup } else { '' }
+  if (-not $existingFoundryId -and $FoundryProjectEndpoint -match '^https://([a-zA-Z0-9-]+)\.services\.ai\.azure\.com/') {
+    $inferredFoundryName = $Matches[1]
+    $foundFoundry = @(Invoke-AzJson resource list --name $inferredFoundryName --resource-type 'Microsoft.CognitiveServices/accounts' -AllowFailure | Where-Object { $_.name -ieq $inferredFoundryName })
+    if ($foundFoundry.Count -eq 1) {
+      $existingFoundryId = [string]$foundFoundry[0].id
+      Write-Host "    Resolved Microsoft Foundry account from endpoint: $existingFoundryId"
+    }
+  }
+  $existingOpenAiId = if ($OpenAiAccount) { Resolve-ResourceId $OpenAiAccount 'Microsoft.CognitiveServices/accounts' $OpenAiAccountResourceGroup } else { '' }
   $uamiLookupRg = if ($ManagedIdentityResourceGroup) { $ManagedIdentityResourceGroup } else { $ResourceGroup }
   $existingUamiId = if ($ExistingManagedIdentity) { Resolve-ResourceId $ExistingManagedIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities' $uamiLookupRg } else { '' }
   $additionalUamiIds = @()
   $uamiClientId = ''
   $uamiPrincipalId = ''
+  $preservedSitePwHash = ''
 
   Wait-ActiveGroupDeployments $ResourceGroup 'armbackup-appservice-'
   if ($existingStId) { Wait-ActiveGroupDeployments (($existingStId -split '/')[4]) 'ab-' }
@@ -451,6 +518,69 @@ try {
   $webAppId = "/subscriptions/$subscription/resourceGroups/$ResourceGroup/providers/Microsoft.Web/sites/$Name"
   $rgExists = ((Invoke-Az group exists -n $ResourceGroup).Trim() -eq 'true')
   $existingSite = if ($rgExists) { Invoke-AzJson resource show --ids $webAppId --api-version 2023-12-01 -AllowFailure } else { $null }
+  if ($existingSite -and $existingPlanId -and $existingSite.properties.serverFarmId -and ($existingSite.properties.serverFarmId.ToLowerInvariant() -ne $existingPlanId.ToLowerInvariant())) {
+    $curPlanRg = ($existingSite.properties.serverFarmId -split '/')[4]
+    $newPlanRg = ($existingPlanId -split '/')[4]
+    if ($curPlanRg -ine $newPlanRg) {
+      if (-not $RecreateOnPlanChange) {
+        throw "Existing Web App '$Name' is hosted on '$($existingSite.properties.serverFarmId)' (RG '$curPlanRg'), which is in a different webspace than target shared plan '$existingPlanId' (RG '$newPlanRg'). Azure forbids moving an existing Web App across webspaces (Conflict 59602). Re-run with -RecreateOnPlanChange (or set `"recreateOnPlanChange`": true in deploy.config.json) to recreate '$Name' cleanly on the shared plan."
+      }
+      Write-Step "Migrating Web App '$Name' across webspaces ('$curPlanRg' -> '$newPlanRg' shared plan)"
+      if ($existingSite.identity -and $existingSite.identity.userAssignedIdentities) {
+        $prevUamiProps = @($existingSite.identity.userAssignedIdentities.PSObject.Properties)
+        if ($prevUamiProps.Count -gt 0) {
+          if (-not $existingUamiId) {
+            $existingUamiId = [string]$prevUamiProps[0].Name
+            if ($prevUamiProps[0].Value -and $prevUamiProps[0].Value.clientId) { $uamiClientId = [string]$prevUamiProps[0].Value.clientId }
+            if ($prevUamiProps[0].Value -and $prevUamiProps[0].Value.principalId) { $uamiPrincipalId = [string]$prevUamiProps[0].Value.principalId }
+            Write-Host "    Preserving attached User Assigned Managed Identity across plan migration: $existingUamiId"
+          }
+          foreach ($propUami in $prevUamiProps) {
+            if ($propUami.Name.ToLowerInvariant() -ne $existingUamiId.ToLowerInvariant()) {
+              $additionalUamiIds += [string]$propUami.Name
+            }
+          }
+        }
+      }
+      if (-not $RotateAdminPassword -and (-not $AdminPassword) -and (-not $AdminPasswordHash)) {
+        $prevSettings = Invoke-AzJson rest --method post --url "https://management.azure.com$webAppId/config/appsettings/list?api-version=2023-12-01" -AllowFailure
+        if ($prevSettings -and $prevSettings.properties) {
+          if ($prevSettings.properties.PSObject.Properties['ARMBACKUP_AUTH_PASSWORD_HASH']) {
+            $candHash = [string]$prevSettings.properties.ARMBACKUP_AUTH_PASSWORD_HASH
+            if ($candHash -like 'scrypt:*') {
+              $preservedSitePwHash = $candHash
+              Write-Host '    Preserved existing ARMBACKUP_AUTH_PASSWORD_HASH across plan migration.'
+            }
+          }
+          if (-not $PSBoundParameters.ContainsKey('AdminUsername') -and -not (Get-ConfigProp $cfg 'adminUsername') -and $prevSettings.properties.PSObject.Properties['ARMBACKUP_AUTH_USERNAME']) {
+            $candUser = [string]$prevSettings.properties.ARMBACKUP_AUTH_USERNAME
+            if ($candUser) { $AdminUsername = $candUser }
+          }
+        }
+      }
+      if (-not $WhatIfPreview) {
+        foreach ($stalePe in @(Invoke-AzJson network private-endpoint list -g $ResourceGroup -AllowFailure)) {
+          $pointsToWebApp = $false
+          foreach ($conn in (@($stalePe.privateLinkServiceConnections) + @($stalePe.manualPrivateLinkServiceConnections))) {
+            if ($conn -and $conn.privateLinkServiceId -and ($conn.privateLinkServiceId.ToLowerInvariant() -eq $webAppId.ToLowerInvariant())) {
+              $pointsToWebApp = $true
+              break
+            }
+          }
+          if ($pointsToWebApp -and (-not $PrivateEndpointSubnetId -or -not $stalePe.subnet -or ($stalePe.subnet.id -ine $PrivateEndpointSubnetId))) {
+            Write-Host "    Removing legacy Web App Private Endpoint '$($stalePe.name)' on old VNet before recreating '$Name'..."
+            Invoke-Az network private-endpoint delete --ids $stalePe.id -o none | Out-Null
+          }
+        }
+        Write-Host "    Deleting old Web App '$Name' on '$curPlanRg' plan (preserving RG & empty plan until migration completes)..."
+        Invoke-Az webapp delete -g $ResourceGroup -n $Name --keep-empty-plan -o none | Out-Null
+        Start-Sleep -Seconds 5
+      } else {
+        Write-Host "    [WhatIfPreview] Would delete existing Web App '$Name' on '$curPlanRg' so it can be recreated on shared plan '$existingPlanId'." -ForegroundColor Yellow
+      }
+      $existingSite = $null
+    }
+  }
   if ($existingSite) {
     Write-Host "    Existing Web App '$Name' detected (state=$($existingSite.properties.state)); resuming idempotently."
     if ($existingSite.identity -and $existingSite.identity.userAssignedIdentities) {
@@ -700,6 +830,7 @@ try {
     vault = ''
   }
   $targetVnetId = if ($PrivateEndpointSubnetId) { ($PrivateEndpointSubnetId -split '/subnets/')[0] } elseif ($VnetIntegrationSubnetId) { ($VnetIntegrationSubnetId -split '/subnets/')[0] } else { '' }
+  $targetVnetRg = if ($targetVnetId -match '^/subscriptions/[^/]+/resourceGroups/([^/]+)/') { $Matches[1] } else { '' }
   if ($targetVnetId -and $PrivateEndpointSubnetId) {
     $subZones = @(Invoke-AzJson network private-dns zone list -AllowFailure)
     $zoneMap = @{
@@ -709,11 +840,20 @@ try {
     }
     foreach ($key in $zoneMap.Keys) {
       $zName = $zoneMap[$key]
-      foreach ($z in @($subZones | Where-Object { $_.name -eq $zName })) {
+      $matchingZones = @($subZones | Where-Object { $_.name -eq $zName })
+      foreach ($z in $matchingZones) {
         $links = @(Invoke-AzJson network private-dns link vnet list -g $z.resourceGroup -z $zName -AllowFailure)
         if ($links | Where-Object { $_.virtualNetwork.id -and ($_.virtualNetwork.id.ToLowerInvariant() -eq $targetVnetId.ToLowerInvariant()) }) {
           $dnsZoneIds[$key] = $z.id
           break
+        }
+      }
+      if (-not $dnsZoneIds[$key] -and $matchingZones.Count -gt 0) {
+        $sameRgZone = if ($targetVnetRg) { @($matchingZones | Where-Object { $_.resourceGroup -ieq $targetVnetRg }) | Select-Object -First 1 } else { $null }
+        if ($sameRgZone) {
+          $dnsZoneIds[$key] = [string]$sameRgZone.id
+        } elseif ($matchingZones.Count -eq 1) {
+          $dnsZoneIds[$key] = [string]$matchingZones[0].id
         }
       }
     }
@@ -724,6 +864,9 @@ try {
   $preExistingWebAppPeId = ''
   $existingWebPeObj = $null
   foreach ($pe in $allPes) {
+    if ($PrivateEndpointSubnetId -and $pe.subnet -and $pe.subnet.id -and ($pe.subnet.id.ToLowerInvariant() -ne $PrivateEndpointSubnetId.ToLowerInvariant())) {
+      continue
+    }
     foreach ($conn in (@($pe.privateLinkServiceConnections) + @($pe.manualPrivateLinkServiceConnections))) {
       if ($conn -and $conn.privateLinkServiceId -and ($conn.privateLinkServiceId.ToLowerInvariant() -eq $webAppId.ToLowerInvariant()) -and (@($conn.groupIds | ForEach-Object { ([string]$_).ToLowerInvariant() }) -contains 'sites')) {
         $existingWebPeObj = $pe
@@ -851,8 +994,12 @@ try {
     } else {
       if ($AdminPassword) {
         $bicepPw = [Net.NetworkCredential]::new('', $AdminPassword).Password
+      } elseif ($AdminPasswordHash) {
+        $effectivePwHash = $AdminPasswordHash
+      } elseif ($preservedSitePwHash) {
+        $effectivePwHash = $preservedSitePwHash
       } else {
-        $effectivePwHash = if ($AdminPasswordHash) { $AdminPasswordHash } else { $defaultAdminPwHash }
+        $effectivePwHash = $defaultAdminPwHash
       }
       Write-Host "    Sign-in configured via App Settings directly (user='$AdminUsername', Key Vault secret disabled)."
     }
@@ -955,6 +1102,10 @@ try {
       logRuleId                       = @{ value = $LogRuleId }
       logEndpoint                     = @{ value = $LogEndpoint }
       logStream                       = @{ value = $LogStream }
+      foundryProjectEndpoint          = @{ value = $FoundryProjectEndpoint }
+      foundryModel                    = @{ value = $(if ($FoundryModel) { $FoundryModel } else { 'gpt-4.1' }) }
+      foundryAgentName                = @{ value = $(if ($FoundryAgentName) { $FoundryAgentName } else { 'armbackup-restore-agent' }) }
+      foundryMemoryStore              = @{ value = $FoundryMemoryStore }
       vnetIntegrationSubnetId         = @{ value = $(if ($VnetIntegrationSubnetId) { $VnetIntegrationSubnetId } else { '' }) }
       vnetRouteAllEnabled             = @{ value = $VnetRouteAllEnabled }
       privateEndpointSubnetId         = @{ value = $(if ($PrivateEndpointSubnetId) { $PrivateEndpointSubnetId } else { '' }) }
@@ -1054,6 +1205,23 @@ try {
       throw "App Service '$Name' did not confirm Allowed IPs ($($normalizedAllowedCidrs -join ', ')) with Unmatched=Deny within 60 seconds; aborting before code deployment."
     }
     Write-Host "    Verified App Service network rules: PublicNetworkAccess=Enabled (select networks & IPs), Allowed=$($normalizedAllowedCidrs -join ', '), Unmatched=Deny. Proceeding to deployment." -ForegroundColor Green
+  } elseif ($finalPublicNetworkAccess -eq 'Enabled' -and $armPublicNetworkAccess -eq 'Disabled') {
+    Write-Step "Configuring App Service Public Network Access -> 'Enabled' (Unmatched=Allow for developer/CI access)"
+    $openDevSiteBody = New-TempFile (@{
+      location   = $Location
+      properties = @{
+        publicNetworkAccess = 'Enabled'
+        siteConfig          = @{
+          publicNetworkAccess                    = 'Enabled'
+          ipSecurityRestrictions                 = @()
+          ipSecurityRestrictionsDefaultAction    = 'Allow'
+          scmIpSecurityRestrictions              = @()
+          scmIpSecurityRestrictionsDefaultAction = 'Allow'
+          scmIpSecurityRestrictionsUseMain       = $false
+        }
+      }
+    } | ConvertTo-Json -Depth 8 -Compress)
+    Invoke-Az rest --method patch --url "https://management.azure.com$webAppId`?api-version=2023-12-01" --body "@$openDevSiteBody" -o none | Out-Null
   }
 
   if ($generatedBicepPw) {
@@ -1064,17 +1232,55 @@ try {
     }
   }
 
-  # Optional RBAC assignment (excluded by default so Contributor operators never trigger Microsoft.Authorization/*/write)
+  # Optional RBAC assignment & Foundry model deployment (excluded by default so Contributor operators never trigger Microsoft.Authorization/*/write)
   if ($UseKeyVaultSecret -and $doRoleAssignments -and $existingKvId -and -not $kvUsesRbac -and $AuthProvider -eq 'password') {
     Write-Step "Granting Key Vault access policy (get, list) on non-RBAC vault '$KeyVaultName'"
     Invoke-Az keyvault set-policy -n $KeyVaultName --object-id $principalId --secret-permissions get list -o none | Out-Null
   }
 
+  if ($doRoleAssignments -and $existingFoundryId -and $EnsureFoundryModelDeployment -and $FoundryModel) {
+    $fParts = $existingFoundryId -split '/'
+    $fRg = $fParts[4]
+    $fName = $fParts[-1]
+    $existingDeployments = @(Invoke-AzJson cognitiveservices account deployment list -g $fRg -n $fName -AllowFailure)
+    $hasModel = @($existingDeployments | Where-Object { $_.name -ieq $FoundryModel }).Count -gt 0
+    if ($hasModel) {
+      Write-Host "    Microsoft Foundry model deployment '$FoundryModel' already present on '$fName'."
+    } else {
+      Write-Step "Deploying model '$FoundryModel' onto shared Microsoft Foundry account '$fName'"
+      $modelVers = @('2025-04-14', '2024-11-20', '2024-08-06')
+      $deployedModelOk = $false
+      foreach ($skuTry in @('GlobalStandard', 'DataZoneStandard', 'Standard')) {
+        foreach ($verTry in $modelVers) {
+          $depOut = Invoke-Az cognitiveservices account deployment create -g $fRg -n $fName `
+            --deployment-name $FoundryModel --model-name $FoundryModel --model-version $verTry `
+            --model-format OpenAI --sku-capacity 50 --sku-name $skuTry -o none -AllowFailure
+          if ($null -ne $depOut) {
+            Write-Host "    Deployed '$FoundryModel' ($verTry, $skuTry) on '$fName'." -ForegroundColor Green
+            $deployedModelOk = $true
+            break
+          }
+        }
+        if ($deployedModelOk) { break }
+      }
+      if (-not $deployedModelOk) {
+        Write-Warning "Could not auto-deploy model '$FoundryModel' on '$fName' (check regional quota/version); RestoreAgentOrchestrator will remain fail-open until deployed."
+      }
+    }
+  }
+
   if ($doRoleAssignments) {
-    Write-Step 'Assigning Subscription Reader (+ optional Restore / Log Analytics RBAC)'
+    Write-Step 'Assigning Subscription, Storage, and Microsoft Foundry RBAC to User Assigned Managed Identity'
     Grant-Role $principalId $roles.Reader "/subscriptions/$TargetSubscriptionId" "Reader on subscription $TargetSubscriptionId"
     if ($RestoreEnabled) {
       Grant-Role $principalId $roles.Contributor "/subscriptions/$TargetSubscriptionId" "Contributor on subscription $TargetSubscriptionId (restoreEnabled=true)"
+    }
+    if ($existingFoundryId) {
+      Grant-Role $principalId $roles.AzureAiUser $existingFoundryId "Azure AI User on Foundry '$($existingFoundryId.Split('/')[-1])'"
+      Grant-Role $principalId $roles.OpenAiUser $existingFoundryId "Cognitive Services OpenAI User on Foundry '$($existingFoundryId.Split('/')[-1])'"
+    }
+    if ($existingOpenAiId) {
+      Grant-Role $principalId $roles.OpenAiUser $existingOpenAiId "Cognitive Services OpenAI User on OpenAI '$($existingOpenAiId.Split('/')[-1])'"
     }
     if ($existingLawId -and $LogDcrId) {
       Invoke-Az role assignment create --assignee-object-id $principalId --assignee-principal-type ServicePrincipal --role $roles.LogReader --scope $existingLawId -o none -AllowFailure | Out-Null
@@ -1528,23 +1734,72 @@ try {
   Write-Host "  UAMI Client ID:  $miClientId (used for all ARM, Storage & Monitor API calls)"
   Write-Host "  UAMI Object ID:  $principalId"
   Write-Host "  Storage:         $StorageAccountName (PublicNetworkAccess=Disabled; container='$storageContainerOut' initialized by App Service Startup code)"
+  if ($FoundryProjectEndpoint) {
+    Write-Host "  Foundry Agent:   $FoundryProjectEndpoint (model='$FoundryModel', agent='$FoundryAgentName')"
+  }
   if ($UseKeyVaultSecret) {
     Write-Host "  Sign-in:         $AdminUsername / Key Vault secret '$secretName' in '$KeyVaultName'"
   } else {
     Write-Host "  Sign-in:         $AdminUsername (App Settings scrypt hash configured directly — no Key Vault secret used)"
   }
+  if ($CleanupLegacyStandaloneResources -and $existingPlanId -and $PrivateEndpointSubnetId) {
+    Write-Step "Cleaning up obsolete standalone resources in '$ResourceGroup' after shared-hosting migration"
+    foreach ($peItem in @(Invoke-AzJson network private-endpoint list -g $ResourceGroup -AllowFailure)) {
+      if (-not $peItem.subnet -or ($peItem.subnet.id -ine $PrivateEndpointSubnetId)) {
+        Write-Host "    Deleting legacy Private Endpoint: $($peItem.name)"
+        Invoke-Az network private-endpoint delete --ids $peItem.id -o none -AllowFailure | Out-Null
+      }
+    }
+    foreach ($kvItem in @(Invoke-AzJson keyvault list -g $ResourceGroup -AllowFailure)) {
+      if (-not $existingKvId -or ($kvItem.id -ine $existingKvId)) {
+        Write-Host "    Deleting legacy standalone Key Vault: $($kvItem.name)"
+        Invoke-Az keyvault delete -g $ResourceGroup -n $kvItem.name -o none -AllowFailure | Out-Null
+      }
+    }
+    foreach ($aspItem in @(Invoke-AzJson appservice plan list -g $ResourceGroup -AllowFailure)) {
+      if ($aspItem.id -ine $existingPlanId -and [int]$aspItem.numberOfSites -eq 0) {
+        Write-Host "    Deleting empty legacy App Service Plan: $($aspItem.name)"
+        Invoke-Az appservice plan delete --ids $aspItem.id --yes -o none -AllowFailure | Out-Null
+      }
+    }
+    foreach ($zoneItem in @(Invoke-AzJson network private-dns zone list -g $ResourceGroup -AllowFailure)) {
+      foreach ($lnk in @(Invoke-AzJson network private-dns link vnet list -g $ResourceGroup -z $zoneItem.name -AllowFailure)) {
+        Invoke-Az network private-dns link vnet delete -g $ResourceGroup -z $zoneItem.name -n $lnk.name --yes -o none -AllowFailure | Out-Null
+      }
+      Write-Host "    Deleting legacy Private DNS Zone in app RG: $($zoneItem.name)"
+      Invoke-Az network private-dns zone delete -g $ResourceGroup -n $zoneItem.name --yes -o none -AllowFailure | Out-Null
+    }
+    $sharedVnetId = ($PrivateEndpointSubnetId -split '/subnets/')[0]
+    foreach ($vnetItem in @(Invoke-AzJson network vnet list -g $ResourceGroup -AllowFailure)) {
+      if ($vnetItem.id -ine $sharedVnetId) {
+        Write-Host "    Deleting legacy standalone VNet: $($vnetItem.name)"
+        Invoke-Az network vnet delete --ids $vnetItem.id -o none -AllowFailure | Out-Null
+      }
+    }
+    foreach ($nsgItem in @(Invoke-AzJson network nsg list -g $ResourceGroup -AllowFailure)) {
+      if (@($nsgItem.subnets).Count -eq 0 -and @($nsgItem.networkInterfaces).Count -eq 0) {
+        Write-Host "    Deleting unattached legacy NSG: $($nsgItem.name)"
+        Invoke-Az network nsg delete --ids $nsgItem.id -o none -AllowFailure | Out-Null
+      }
+    }
+  }
   if (-not $doRoleAssignments) {
     $targetIdLabel = if ($principalId) { "User Assigned Managed Identity (Object/Principal ID '$principalId', Client ID '$miClientId')" } else { 'your User Assigned Managed Identity' }
     Write-Host "`n[Next Step for RBAC Administrator] Grant roles to $targetIdLabel then restart '$Name':" -ForegroundColor Yellow
     Write-Host "  1. Storage '$StorageAccountName': Storage Blob Data Contributor (App Service Startup code auto-creates isolated container '$storageContainerOut' & seeds state via VNet Integration -> Blob PE)"
+    $stepIdx = 2
     if ($UseKeyVaultSecret) {
-      Write-Host "  2. Key Vault '$KeyVaultName': Key Vault Secrets User (scoped to secret '$secretName')"
-      Write-Host "  3. Target Subscription '$TargetSubscriptionId': Reader$(if ($RestoreEnabled) { ' + Contributor' } else { ' (add Contributor only when restoreEnabled=true)' })"
-      Write-Host "  4. Restart after RBAC propagation: az webapp restart -g $ResourceGroup -n $Name"
-    } else {
-      Write-Host "  2. Target Subscription '$TargetSubscriptionId': Reader$(if ($RestoreEnabled) { ' + Contributor' } else { ' (add Contributor only when restoreEnabled=true)' })"
-      Write-Host "  3. Restart after RBAC propagation: az webapp restart -g $ResourceGroup -n $Name"
+      Write-Host "  ${stepIdx}. Key Vault '$KeyVaultName': Key Vault Secrets User (scoped to secret '$secretName')"
+      $stepIdx++
     }
+    if ($FoundryProjectEndpoint) {
+      $fTargetLabel = if ($existingFoundryId) { $existingFoundryId.Split('/')[-1] } else { 'Foundry Account' }
+      Write-Host "  ${stepIdx}. Microsoft Foundry '$fTargetLabel': Azure AI User + Cognitive Services OpenAI User"
+      $stepIdx++
+    }
+    Write-Host "  ${stepIdx}. Target Subscription '$TargetSubscriptionId': Reader$(if ($RestoreEnabled) { ' + Contributor' } else { ' (add Contributor only when restoreEnabled=true)' })"
+    $stepIdx++
+    Write-Host "  ${stepIdx}. Restart after RBAC propagation: az webapp restart -g $ResourceGroup -n $Name"
   }
 } finally {
   foreach ($file in $tempFiles) { Remove-Item $file -ErrorAction SilentlyContinue }

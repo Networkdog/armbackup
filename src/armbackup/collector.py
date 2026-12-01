@@ -9,7 +9,13 @@ from pathlib import Path
 from azure.core.exceptions import AzureError
 
 from armbackup.console import ConsoleConfig, LiveConsole
-from armbackup.contracts import BackupError, JsonObject, encode_json, utc_now
+from armbackup.contracts import (
+    BackupError,
+    JsonObject,
+    encode_json,
+    safe_error_diagnostics,
+    utc_now,
+)
 from armbackup.state_view import FRESH_SECONDS
 
 LOGGER = logging.getLogger(__name__)
@@ -35,6 +41,7 @@ def collect_once(console: LiveConsole) -> JsonObject:
         view.record_collection({
             **record, "status": "Failed", "finishedAt": utc_now(),
             "error": message, "errorCode": type(exc).__name__,
+            "diagnostics": safe_error_diagnostics(exc, operation="scheduled-collection"),
         })
         raise
     view.record_collection({

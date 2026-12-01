@@ -66,11 +66,20 @@ class BlobArchive:
             self._ensure_ready()
 
     @staticmethod
-    def _preflight_error(exc: AzureError) -> BackupError:
+    def _storage_error(prefix: str, exc: AzureError) -> BackupError:
         status = getattr(exc, "status_code", None)
-        code = getattr(exc, "error_code", None)
-        detail = f" (HTTP {status}{f' {code}' if code else ''})" if status else ""
-        return BackupError(f"Blob container preflight failed: {type(exc).__name__}{detail}")
+        raw_code = getattr(exc, "error_code", None)
+        code = raw_code if isinstance(raw_code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", raw_code) else ""
+        detail = (
+            f" (HTTP {status}{f' {code}' if code else ''})"
+            if isinstance(status, int)
+            else (f" ({code})" if code else "")
+        )
+        return BackupError(f"{prefix}: {type(exc).__name__}{detail}")
+
+    @classmethod
+    def _preflight_error(cls, exc: AzureError) -> BackupError:
+        return cls._storage_error("Blob container preflight failed", exc)
 
     def _ensure_ready(self) -> None:
         if self._ready:
@@ -106,7 +115,7 @@ class BlobArchive:
         except AzureError as exc:
             if getattr(exc, "status_code", None) == 409:
                 return False
-            raise BackupError(f"Blob write failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob write failed", exc) from exc
 
     def bootstrap(self, *, metadata: bytes | None = None, seed_dir: Path | None = None) -> int:
         """Initializes the isolated container and seeds write-once blobs from App Service startup."""
@@ -133,14 +142,14 @@ class BlobArchive:
         try:
             self.container.upload_blob(self._name(name), content, overwrite=False)
         except AzureError as exc:
-            raise BackupError(f"Blob write failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob write failed", exc) from exc
 
     def get(self, name: str) -> bytes:
         self._ensure_ready()
         try:
             return self.container.download_blob(self._name(name)).readall()
         except AzureError as exc:
-            raise BackupError(f"Blob read failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob read failed", exc) from exc
 
     def names(self, prefix: str, *, limit: int = 1000) -> list[str]:
         if not 1 <= limit <= 10000:
@@ -155,7 +164,7 @@ class BlobArchive:
                     raise BackupError("Archive listing exceeds configured limit; narrow the prefix")
             return sorted(result)
         except AzureError as exc:
-            raise BackupError(f"Blob listing failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob listing failed", exc) from exc
 
     def explore(self, prefix: str = "", *, limit: int = 10000) -> JsonObject:
         if type(limit) is not int or not 1 <= limit <= 20000:
@@ -201,7 +210,7 @@ class BlobArchive:
                 "configuredPrefix": self.prefix,
             }
         except AzureError as exc:
-            raise BackupError(f"Blob listing failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob listing failed", exc) from exc
 
     def read_pointer(self, name: str) -> tuple[bytes, str] | None:
         self._ensure_ready()
@@ -211,7 +220,7 @@ class BlobArchive:
         except ResourceNotFoundError:
             return None
         except AzureError as exc:
-            raise BackupError(f"Blob pointer read failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob pointer read failed", exc) from exc
 
     def replace_pointer(self, name: str, content: bytes, etag: str | None) -> bool:
         self.assert_lock()
@@ -228,7 +237,7 @@ class BlobArchive:
         except (ResourceExistsError, ResourceModifiedError):
             return False
         except AzureError as exc:
-            raise BackupError(f"Blob pointer publication failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Blob pointer publication failed", exc) from exc
 
     def delete_view_artifact(self, name: str, etag: str) -> bool:
         self.assert_lock()
@@ -242,7 +251,7 @@ class BlobArchive:
         except ResourceModifiedError:
             return False
         except AzureError as exc:
-            raise BackupError(f"Cache artifact deletion failed: {type(exc).__name__}") from exc
+            raise self._storage_error("Cache artifact deletion failed", exc) from exc
 
     def purge(self, prefix: str) -> int:
         self.assert_lock()
@@ -256,7 +265,7 @@ class BlobArchive:
         except ResourceNotFoundError:
             pass
         except AzureError as exc:
-            raise BackupError(f"Backup purge failed after {deleted} blobs: {type(exc).__name__}") from exc
+            raise self._storage_error(f"Backup purge failed after {deleted} blobs", exc) from exc
         return deleted
 
     def assert_lock(self) -> None:
@@ -272,12 +281,12 @@ class BlobArchive:
         except ResourceExistsError:
             pass
         except AzureError as exc:
-            raise BackupError(f"Cannot initialize scope lock: {type(exc).__name__}") from exc
+            raise self._storage_error("Cannot initialize scope lock", exc) from exc
         lease = BlobLeaseClient(blob)
         try:
             lease.acquire(lease_duration=60)
         except AzureError as exc:
-            raise BackupError(f"Cannot acquire scope lock: {type(exc).__name__}") from exc
+            raise self._storage_error("Cannot acquire scope lock", exc) from exc
         stop = threading.Event()
 
         def renew() -> None:

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createNotifications } from "../src/armbackup/ui_static/notifications.mjs";
+import { analyzeIssue, renderIssueDialogHtml } from "../src/armbackup/ui_static/issue-diagnostics.mjs";
 
 class Element {
   constructor(tag) {
@@ -164,4 +165,122 @@ test("external notification action links open safely in a new browser tab", () =
   assert.equal(link.target, "_blank");
   assert.equal(link.rel, "noopener noreferrer");
 });
+
+test("issue notifications expose a 자세히 button in both popup and bell history that opens the detail modal without dismissing the notice", () => {
+  const h = harness();
+  const opened = [];
+  h.api.setDetailHandler((payload) => opened.push(payload));
+
+  // Plain success toast without details omits 자세히, while error/warning/details-carrying items include it.
+  h.api.notify({ level: "success", message: "저장 완료" });
+  assert.equal(h.region.children[0].find("notification-detail").length, 0);
+
+  const failedJob = {
+    id: "job-save-backup-1",
+    action: "backup",
+    savePolicy: true,
+    policySaved: true,
+    phase: "preparing-backup",
+    status: "Failed",
+    error: "No current workloads match the saved target policy; no empty backup was created",
+    selectionSummary: { inventoryCount: 14, selectedCount: 0, scopeCount: 1, typeCount: 2, tagCount: 1 },
+  };
+  h.api.show(
+    "대상 저장 완료 · 백업 실패",
+    [{ label: "상태 다시 확인", run() {} }],
+    { key: "job", details: { kind: "job-failed", job: failedJob } },
+  );
+
+  const errorPopup = h.region.children.at(-1);
+  const detailButtons = errorPopup.find("notification-detail");
+  assert.equal(detailButtons.length, 1);
+  assert.equal(detailButtons[0].textContent, "자세히");
+  assert.match(detailButtons[0].attrs["aria-label"], /^자세히/);
+
+  // Clicking 자세히 pauses auto-dismiss, keeps the notification open, and passes full structured context.
+  detailButtons[0].fire("click");
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].source, "popup");
+  assert.equal(opened[0].details.job.id, "job-save-backup-1");
+  assert.equal(h.api.open, true);
+
+  // Even after the popup is closed, the bell history panel retains 자세히 and closes the panel when clicked.
+  errorPopup.find("notification-close")[0].fire("click");
+  assert.equal(h.api.open, false);
+  h.ids["#notification-bell"].fire("click");
+  assert.equal(h.ids["#notification-panel"].hidden, false);
+  const historyDetailBtns = h.ids["#notification-list"].find("notification-detail");
+  assert.equal(historyDetailBtns.length, 1);
+  historyDetailBtns[0].fire("click");
+  assert.equal(h.ids["#notification-panel"].hidden, true);
+  assert.equal(opened.length, 2);
+  assert.equal(opened[1].source, "history");
+  assert.equal(opened[1].trigger, h.ids["#notification-bell"]);
+  assert.equal(opened[1].details.job.selectionSummary.inventoryCount, 14);
+});
+
+test("issue diagnostics translate save-and-backup failures, RBAC/network/policy errors, and partial jobs into escaped Korean modal content", () => {
+  const zeroMatchReport = analyzeIssue({
+    level: "error",
+    message: "대상 저장 완료 · 백업 실패",
+    details: {
+      kind: "job-failed",
+      job: {
+        id: "job-01",
+        action: "backup",
+        savePolicy: true,
+        policySaved: true,
+        phase: "preparing-backup",
+        error: "No current workloads match the saved target policy; no empty backup was created",
+        selectionSummary: { inventoryCount: 12, selectedCount: 0, scopeCount: 1, typeCount: 2, tagCount: 1 },
+      },
+    },
+  });
+  assert.match(zeroMatchReport.dialogTitle, /대상 설정은 저장됨/);
+  assert.match(zeroMatchReport.headline, /0개/);
+  assert.match(zeroMatchReport.safetyNote, /정상 저장/);
+  assert.equal(zeroMatchReport.breakdownItems[0].badge, "완료");
+  assert.equal(zeroMatchReport.breakdownItems[1].badge, "실패");
+  assert.equal(zeroMatchReport.quickAction?.hash, "#settings");
+
+  const captureFailReport = analyzeIssue({
+    level: "error",
+    message: "대상 저장 완료 · 백업 실패",
+    details: {
+      kind: "job-failed",
+      job: {
+        id: "job-02",
+        action: "backup",
+        savePolicy: true,
+        policySaved: true,
+        phase: "capturing",
+        error: "Backup is incomplete; no verified completion marker was produced (1 failed; first: agw-prod — ARM HTTP 403: AuthorizationFailed)",
+        captureFailures: [{ id: "/subscriptions/s/resourceGroups/rg/providers/Microsoft.Network/applicationGateways/agw-prod<script>", error: "ARM HTTP 403: AuthorizationFailed" }],
+        diagnostics: { httpStatus: 403, armCode: "AuthorizationFailed" },
+      },
+    },
+  });
+  const html = renderIssueDialogHtml(captureFailReport);
+  assert.doesNotMatch(html, /\sstyle=/);
+  assert.ok(!html.includes("<script>"));
+  assert.ok(html.includes("agw-prod&lt;script&gt;"));
+  assert.match(html, /Reader/);
+
+  const storageNetworkReport = analyzeIssue({
+    level: "error",
+    message: "HTTP 400 · Storage DNS must resolve only to private addresses; public path refused",
+    details: { kind: "api-error", httpStatus: 400, serverError: "Storage DNS must resolve only to private addresses; public path refused" },
+  });
+  assert.match(storageNetworkReport.categoryLabel, /사설 네트워크/);
+  assert.match(storageNetworkReport.steps.join(" "), /privatelink\.blob\.core\.windows\.net/);
+
+  const warningReport = analyzeIssue({
+    level: "warning",
+    message: "Log Analytics: DCR denied\nManagement Group: scope unavailable",
+    details: { kind: "state-warnings", warnings: ["Log Analytics: DCR denied", "Management Group: scope unavailable"] },
+  });
+  assert.equal(warningReport.breakdownItems.length, 2);
+  assert.match(warningReport.safetyNote, /정상 동작/);
+});
+
 

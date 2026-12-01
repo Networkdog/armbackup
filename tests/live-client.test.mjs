@@ -346,3 +346,38 @@ test("EasyAuth empty or HTML failures preserve 401/403 instead of reporting malf
   }));
   await assert.rejects(redirected.state(), (error) => error.status === 401 && /다시 로그인/.test(error.message));
 });
+
+test("API and job failures retain structured diagnostics and translate save-and-backup failure causes", async () => {
+  const apiClient = new LiveClient(async () => response({
+    error: "ARM HTTP 403: AuthorizationFailed",
+    code: "ArmHttpError",
+    diagnostics: { httpStatus: 403, armCode: "AuthorizationFailed", method: "GET" },
+  }, 400));
+  await assert.rejects(apiClient.state(), (error) => {
+    assert.equal(error.details?.kind, "api-error");
+    assert.equal(error.details?.diagnostics?.armCode, "AuthorizationFailed");
+    assert.equal(error.details?.operation, "GET /api/state");
+    return true;
+  });
+
+  const jobClient = new LiveClient(async (_path, options) => response(options.method === "POST"
+    ? { id: "job-zero", status: "Queued", savePolicy: true }
+    : {
+      id: "job-zero",
+      action: "backup",
+      status: "Failed",
+      phase: "preparing-backup",
+      savePolicy: true,
+      policySaved: true,
+      error: "No current workloads match the saved target policy; no empty backup was created",
+      selectionSummary: { inventoryCount: 8, selectedCount: 0, scopeCount: 1, typeCount: 1, tagCount: 1 },
+    }));
+  await assert.rejects(jobClient.operation("backup", { policy: {} }, () => {}, async () => {}), (error) => {
+    assert.match(error.message, /대상 저장 완료 · 백업 실패/);
+    assert.match(error.message, /일치하는 현재 Azure 리소스가 0개/);
+    assert.equal(error.details?.kind, "job-failed");
+    assert.equal(error.details?.job?.selectionSummary?.inventoryCount, 8);
+    return true;
+  });
+});
+

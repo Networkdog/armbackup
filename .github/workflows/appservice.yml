@@ -20,7 +20,7 @@ jobs:
           node-version: '22'
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest -q
-      - run: python -m ruff check src tests scripts webjob
+      - run: python -m ruff check src tests scripts
       - run: python -m mypy src
       - run: node --test tests/*.test.mjs
   deploy:
@@ -37,8 +37,8 @@ jobs:
           python-version: '3.12'
       - name: Package application without local state or credentials
         env:
-          ARMBACKUP_DEPLOY_CONFIG: ${{ vars.ARMBACKUP_DEPLOY_CONFIG }}
-        run: python scripts/package_appservice.py --output deploy.zip
+          GITHUB_SHA: ${{ github.sha }}
+        run: bash infra/appservice/build-package.sh --output deploy.zip --python-version 3.12
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}

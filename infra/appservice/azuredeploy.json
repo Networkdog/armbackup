@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "715137860208105161"
+      "templateHash": "4654621828357237226"
     }
   },
   "parameters": {
@@ -276,6 +276,34 @@
         "description": "Optional DCR stream name (e.g. Custom-ArmBackup_CL or Custom-ArmBackup)."
       }
     },
+    "foundryProjectEndpoint": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional Microsoft Foundry Project endpoint URL (https://<account>.services.ai.azure.com/api/projects/<project>) for RestoreAgentOrchestrator."
+      }
+    },
+    "foundryModel": {
+      "type": "string",
+      "defaultValue": "gpt-4.1",
+      "metadata": {
+        "description": "Model deployment name inside Microsoft Foundry for RestoreAgentOrchestrator."
+      }
+    },
+    "foundryAgentName": {
+      "type": "string",
+      "defaultValue": "armbackup-restore-agent",
+      "metadata": {
+        "description": "Prompt Agent name inside Microsoft Foundry Project for RestoreAgentOrchestrator."
+      }
+    },
+    "foundryMemoryStore": {
+      "type": "string",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional Microsoft Foundry memory store name for memory_search_preview."
+      }
+    },
     "vnetIntegrationSubnetId": {
       "type": "string",
       "defaultValue": "",
@@ -431,7 +459,7 @@
     "effectiveKeyVaultName": "[if(variables('createKeyVault'), variables('defaultKeyVaultName'), if(variables('hasExistingKv'), last(variables('kvParts')), ''))]",
     "hasExistingUami": "[not(empty(parameters('existingManagedIdentityId')))]",
     "createUami": "[not(variables('hasExistingUami'))]",
-    "defaultUamiName": "[take(if(startsWith(toLower(parameters('webAppName')), 'app-'), format('id-{0}', substring(parameters('webAppName'), 4)), if(startsWith(toLower(parameters('webAppName')), 'as-'), format('id-{0}', substring(parameters('webAppName'), 3)), format('id-{0}', parameters('webAppName')))), 128)]",
+    "defaultUamiName": "[take(if(startsWith(toLower(parameters('webAppName')), 'app-'), format('umi-{0}', substring(parameters('webAppName'), 4)), if(startsWith(toLower(parameters('webAppName')), 'as-'), format('umi-{0}', substring(parameters('webAppName'), 3)), format('umi-{0}', parameters('webAppName')))), 128)]",
     "effectiveUamiName": "[if(not(empty(parameters('managedIdentityName'))), parameters('managedIdentityName'), variables('defaultUamiName'))]",
     "createdUamiId": "[resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('effectiveUamiName'))]",
     "effectiveUamiId": "[if(variables('createUami'), variables('createdUamiId'), parameters('existingManagedIdentityId'))]",
@@ -546,6 +574,7 @@
     "authAppSettings": "[if(parameters('useKeyVaultSecret'), createArray(createObject('name', 'ARMBACKUP_AUTH_USERNAME', 'value', parameters('adminUsername')), createObject('name', 'ARMBACKUP_ADMIN_PASSWORD', 'value', format('@Microsoft.KeyVault(SecretUri={0})', variables('keyVaultSecretUri')))), if(not(empty(parameters('adminPassword'))), createArray(createObject('name', 'ARMBACKUP_AUTH_USERNAME', 'value', parameters('adminUsername')), createObject('name', 'ARMBACKUP_ADMIN_PASSWORD', 'value', parameters('adminPassword'))), createArray(createObject('name', 'ARMBACKUP_AUTH_USERNAME', 'value', parameters('adminUsername')), createObject('name', 'ARMBACKUP_AUTH_PASSWORD_HASH', 'value', parameters('adminPasswordHash')))))]",
     "hasCustomDcrLogging": "[and(and(not(empty(parameters('logDcrId'))), not(empty(parameters('logRuleId')))), not(empty(parameters('logEndpoint'))))]",
     "logAppSettings": "[if(not(variables('hasCustomDcrLogging')), createArray(), concat(if(empty(parameters('existingLogAnalyticsWorkspaceId')), createArray(), createArray(createObject('name', 'ARMBACKUP_LOG_WORKSPACE_ID', 'value', parameters('existingLogAnalyticsWorkspaceId')))), if(empty(parameters('logWorkspaceGuid')), createArray(), createArray(createObject('name', 'ARMBACKUP_LOG_WORKSPACE_GUID', 'value', parameters('logWorkspaceGuid')))), createArray(createObject('name', 'ARMBACKUP_LOG_DCR_ID', 'value', parameters('logDcrId')), createObject('name', 'ARMBACKUP_LOG_RULE_ID', 'value', parameters('logRuleId')), createObject('name', 'ARMBACKUP_LOG_ENDPOINT', 'value', parameters('logEndpoint'))), if(empty(parameters('logStream')), createArray(), createArray(createObject('name', 'ARMBACKUP_LOG_STREAM', 'value', parameters('logStream'))))))]",
+    "foundryAppSettings": "[if(empty(parameters('foundryProjectEndpoint')), createArray(), concat(createArray(createObject('name', 'ARMBACKUP_FOUNDRY_PROJECT_ENDPOINT', 'value', parameters('foundryProjectEndpoint')), createObject('name', 'ARMBACKUP_FOUNDRY_MODEL', 'value', if(empty(parameters('foundryModel')), 'gpt-4.1', parameters('foundryModel'))), createObject('name', 'ARMBACKUP_FOUNDRY_AGENT_NAME', 'value', if(empty(parameters('foundryAgentName')), 'armbackup-restore-agent', parameters('foundryAgentName')))), if(empty(parameters('foundryMemoryStore')), createArray(), createArray(createObject('name', 'ARMBACKUP_FOUNDRY_MEMORY_STORE', 'value', parameters('foundryMemoryStore'))))))]",
     "restrictInboundIps": "[or(equals(parameters('webAppPublicNetworkAccess'), 'Disabled'), not(empty(parameters('allowedIpCidrs'))))]",
     "webAppResourceTags": "[if(contains(parameters('tags'), 'Name'), union(parameters('tags'), createObject('Name', parameters('webAppName'))), parameters('tags'))]",
     "hasPeSubnet": "[or(not(empty(parameters('privateEndpointSubnetId'))), variables('needStandaloneVnet'))]",
@@ -667,7 +696,7 @@
           "scmIpSecurityRestrictionsDefaultAction": "[if(variables('restrictInboundIps'), 'Deny', 'Allow')]",
           "scmIpSecurityRestrictionsUseMain": false,
           "healthCheckPath": "/health",
-          "appSettings": "[concat(variables('baseAppSettings'), createArray(createObject('name', 'AZURE_CLIENT_ID', 'value', if(variables('createUami'), reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('effectiveUamiName')), '2023-01-31').clientId, if(not(empty(parameters('userAssignedIdentityClientId'))), parameters('userAssignedIdentityClientId'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', variables('uamiSubId'), variables('uamiRgName')), 'Microsoft.ManagedIdentity/userAssignedIdentities', variables('existingUamiName')), '2023-01-31').clientId)))), variables('authAppSettings'), variables('logAppSettings'))]"
+          "appSettings": "[concat(variables('baseAppSettings'), createArray(createObject('name', 'AZURE_CLIENT_ID', 'value', if(variables('createUami'), reference(resourceId('Microsoft.ManagedIdentity/userAssignedIdentities', variables('effectiveUamiName')), '2023-01-31').clientId, if(not(empty(parameters('userAssignedIdentityClientId'))), parameters('userAssignedIdentityClientId'), reference(extensionResourceId(format('/subscriptions/{0}/resourceGroups/{1}', variables('uamiSubId'), variables('uamiRgName')), 'Microsoft.ManagedIdentity/userAssignedIdentities', variables('existingUamiName')), '2023-01-31').clientId)))), variables('authAppSettings'), variables('logAppSettings'), variables('foundryAppSettings'))]"
         }
       },
       "dependsOn": [

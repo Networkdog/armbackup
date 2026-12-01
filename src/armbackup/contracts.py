@@ -18,6 +18,10 @@ from azure.core.credentials import AccessToken, TokenCredential
 JsonObject = dict[str, Any]
 
 
+_SAFE_DIAG_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_SAFE_DIAG_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+
+
 class BackupError(Exception):
     """An explicit capture, transport, configuration, or restore failure."""
 
@@ -30,11 +34,52 @@ class ArmHttpError(BackupError):
         *,
         target: str = "",
         supported_api_versions: tuple[str, ...] = (),
+        sub_codes: tuple[str, ...] = (),
+        method: str = "",
     ) -> None:
         self.status, self.code = status, code
         self.target = target
         self.supported_api_versions = supported_api_versions
+        self.sub_codes = sub_codes
+        self.method = method
         super().__init__(f"ARM HTTP {status}: {code}")
+
+
+def safe_error_diagnostics(
+    exc: BaseException,
+    *,
+    operation: str = "",
+    phase: str = "",
+    resource_id: str = "",
+) -> JsonObject:
+    info: JsonObject = {"errorType": type(exc).__name__}
+    if operation:
+        info["operation"] = operation
+    if phase:
+        info["phase"] = phase
+    if resource_id:
+        tail = resource_id.rstrip("/").rsplit("/", 1)[-1]
+        if _SAFE_DIAG_SEG_RE.fullmatch(tail):
+            info["resourceName"] = tail
+    if isinstance(exc, ArmHttpError):
+        info["httpStatus"] = exc.status
+        info["armCode"] = exc.code
+        if exc.method:
+            info["method"] = exc.method
+        if exc.target:
+            info["target"] = exc.target
+        if exc.sub_codes:
+            info["subCodes"] = list(exc.sub_codes)
+        if exc.supported_api_versions:
+            info["supportedApiVersions"] = list(exc.supported_api_versions)
+        return info
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and 100 <= status <= 599:
+        info["httpStatus"] = status
+    raw_code = getattr(exc, "error_code", None)
+    if isinstance(raw_code, str) and _SAFE_DIAG_CODE_RE.fullmatch(raw_code):
+        info["azureCode"] = raw_code
+    return info
 
 
 def utc_now() -> str:

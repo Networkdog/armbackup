@@ -110,40 +110,58 @@ MSP 업무 프리셋은 **당직·장애 대응 / 변경 검토 / 백업 운영 
 
 ### 승인된 RG에서만 실행하는 검증 도구
 
-- [provision_complex_lab.py](scripts/provision_complex_lab.py): 같은 소유 RG에 HTTP Gateway/WAF·Standard LB/독립 Pool·Front Door Standard와 사설 시험 백엔드를 구성한다. Gateway·Front Door·NAT·VM은 과금될 수 있다.
-- [exercise_complex_lab.py](scripts/exercise_complex_lab.py): 상세 WAF/LB 업데이트 또는 묶음 백업→삭제→재생성 후 경로·WAF·리다이렉트·LB 전달·Front Door 응답 규칙을 실제 HTTP로 검사한다. `--mode update|recreate`와 정확한 `--confirm-group`이 필요하다.
-- [cleanup_complex_lab.py](scripts/cleanup_complex_lab.py): 기록된 소유 `abx-` 시험 root와 사설 VM의 확인된 disk만 정리한다. RG·기존 LAB·비소유 자원은 삭제하지 않는다.
-- [provision_lab.py](scripts/provision_lab.py): 명시한 소유 RG에만 비연결 네트워크 자원·AAD Blob·Workspace/DCR을 준비한다. 기존 비소유 자원을 덮어쓰지 않는다.
-- [exercise_lab.py](scripts/exercise_lab.py): 실제 생성·변경·삭제·재생성·Update-only·정책 적용·감사 로그를 검증한다. **Azure를 변경하는 도구**다.
-- [verify_private_lab.py](scripts/verify_private_lab.py): 같은 RG의 일시 ACI·VNet/PE·관리 ID로 Blob·안전 백업·복원을 검증하고 임시 실행/네트워크 자원을 정리한다. 별도 조회 신원으로 감사 로그를 확인한다.
-- [cleanup_lab.py](scripts/cleanup_lab.py): RG 이름·소유 태그·비소유 자원·잔존 러너를 검사한 뒤 **확인한 RG 하나만** 삭제 요청한다. 로컬 기록은 보존한다.
+- [provision_complex_lab.py](scripts/lab/provision_complex_lab.py): 같은 소유 RG에 HTTP Gateway/WAF·Standard LB/독립 Pool·Front Door Standard와 사설 시험 백엔드를 구성한다. Gateway·Front Door·NAT·VM은 과금될 수 있다.
+- [exercise_complex_lab.py](scripts/lab/exercise_complex_lab.py): 상세 WAF/LB 업데이트 또는 묶음 백업→삭제→재생성 후 경로·WAF·리다이렉트·LB 전달·Front Door 응답 규칙을 실제 HTTP로 검사한다. `--mode update|recreate`와 정확한 `--confirm-group`이 필요하다.
+- [cleanup_complex_lab.py](scripts/lab/cleanup_complex_lab.py): 기록된 소유 `abx-` 시험 root와 사설 VM의 확인된 disk만 정리한다. RG·기존 LAB·비소유 자원은 삭제하지 않는다.
+- [provision_lab.py](scripts/lab/provision_lab.py): 명시한 소유 RG에만 비연결 네트워크 자원·AAD Blob·Workspace/DCR을 준비한다. 기존 비소유 자원을 덮어쓰지 않는다.
+- [exercise_lab.py](scripts/lab/exercise_lab.py): 실제 생성·변경·삭제·재생성·Update-only·정책 적용·감사 로그를 검증한다. **Azure를 변경하는 도구**다.
+- [verify_private_lab.py](scripts/lab/verify_private_lab.py): 같은 RG의 일시 ACI·VNet/PE·관리 ID로 Blob·안전 백업·복원을 검증하고 임시 실행/네트워크 자원을 정리한다. 별도 조회 신원으로 감사 로그를 확인한다.
+- [cleanup_lab.py](scripts/lab/cleanup_lab.py): RG 이름·소유 태그·비소유 자원·잔존 러너를 검사한 뒤 **확인한 RG 하나만** 삭제 요청한다. 로컬 기록은 보존한다.
 
 실험이 끝나고 보관한 백업·로그를 더 이상 사용하지 않을 때만 정리한다.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\cleanup_lab.py --config .armbackup-lab\console.local.json --confirm-resource-group rg-armbackup-msp-lab-20261031
+.\.venv\Scripts\python.exe scripts\lab\cleanup_lab.py --config .armbackup-lab\console.local.json --confirm-resource-group rg-armbackup-msp-lab-20261031
 ```
 
 Storage·Log Analytics 등 보관 자원의 사용량 과금은 남을 수 있다. 정리 명령을 실행하기 전 보고서를 저장하고, 삭제 후 Azure에서 RG 부재를 확인한다. 실제 설정·백업·실험 결과는 Git에 포함하지 않는 `.armbackup-lab`에 둔다.
 
-## WebJob 패키지
+## App Service 고객 배포 패키지
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\package_webjob.py --output dist\armbackup-webjob.zip --python-version 3.12 --config config.json
+.\infra\appservice\Build-Package.ps1 -PythonVersion 3.12 -IncludeDeployKit
 ```
 
-Linux용 의존성을 포함한다. `--config`를 생략하면 설정 예제만 들어간다. 프로덕션 파일은 자격증명을 포함하지 않지만 고객 리소스 ID·엔드포인트를 포함하므로 배포 산출물도 내부용으로 취급한다. `--without-dependencies`는 테스트용일 뿐 운영 배포물이 아니다. 기존 출력 파일은 덮어쓰지 않는다.
+Linux `manylinux` 의존성 wheel과 사전 컴파일된 `azuredeploy.json`, 무인자 배포 스크립트(`Deploy-AppService.ps1` / `deploy-appservice.sh`), 한국어 가이드를 포함한 `artifacts\appservice\armbackup-customer-kit.zip`을 생성한다. 상세 절차는 [공용 인프라 배포 키트 안내](infra/appservice/README.md)와 [고객사 배포 문서](docs/customer-deployment.md)를 따른다.
 
-예약 기본값은 **UTC 17:00, 즉 다음 날 KST 02:00**이다. Always On·VNet Integration·Blob PE·지정 Workspace용 DCR·최소권한 신원을 준비해야 한다. 구체적인 설정은 [배포 문서](docs/deployment.md)를 따른다.
+일일 예약 백업과 화면 수집은 웹 프로세스 내부 스케줄러(`BackupScheduler`·`SnapshotScheduler`)가 수행한다(Oryx 압축 배포에서 동작하지 않는 레거시 `webjob/` 패키저는 제거됨). 예약 기본값은 **KST 02:00**이다.
 
 ## 테스트
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m ruff check src tests scripts webjob
+.\.venv\Scripts\python.exe -m ruff check src tests scripts
 .\.venv\Scripts\python.exe -m mypy src
-node --test tests\ui-model.test.mjs tests\live-client.test.mjs tests\change-calendar.test.mjs tests\bundle-panel.test.mjs
-node --test tests\backup-view.test.mjs
+node --test tests/*.test.mjs
 ```
 
-Azure를 생성·변경하지 않는 테스트다. 마지막 명령은 UI 모델 개발 검증용이며 Node.js 22 이상을 사용한다. 프리뷰 실행이나 WebJob에는 Node.js가 필요하지 않다. 실제 KT PE·관리 ID·로그 수집·리소스 복구는 고객 환경에서 별도 검증해야 한다. 모든 기본 동작은 [소스](src/armbackup)와 [테스트](tests)에 정의한다.
+Azure를 생성·변경하지 않는 테스트다. 마지막 명령은 UI 모델 개발 검증용이며 Node.js 22 이상을 사용한다. 프리뷰 실행에는 Node.js가 필요하지 않다. 실제 KT PE·관리 ID·로그 수집·리소스 복구는 고객 환경에서 별도 검증해야 한다. 모든 기본 동작은 [소스](src/armbackup)와 [테스트](tests)에 정의한다.
+
+## 디렉터리 구조 및 신규 파일 배치 규칙
+
+앞으로 새로 만드는 파일은 역할에 따라 아래 위치에만 배치하며, 루트에 임시 폴더·산출물·고객별 설정 파일을 두지 않는다.
+
+| 경로 | 현재 역할 | 앞으로 생성할 파일 배치 규칙 |
+| --- | --- | --- |
+| `src/armbackup/` | Python 백엔드·도메인·수집·복원·인증·콘솔 서버 | 신규 백엔드/도메인 모듈(`.py`), 공식 리소스 스키마(`resource_profiles.json`) |
+| `src/armbackup/ui_static/` | 브라우저 정적 UI 모듈(`.mjs`, `.html`, `.css`, `.json`) | 신규 화면·컴포넌트 모듈 추가 시 반드시 `src/armbackup/webui.py`의 `ASSETS`에 함께 등록 (`style=""` 인라인 스타일 및 CSS `px` 금지) |
+| `tests/` | 자동화된 단위·통합·레이아웃 회귀 테스트 | Python 테스트는 `tests/test_<기능>.py`, 프론트엔드/UI 테스트는 `tests/<모듈명>.test.mjs`, 배포 스크립트 모의 하네스는 `tests/*_harness.ps1` |
+| `infra/appservice/` | KT 공용 인프라 및 고객 전달용 App Service 배포 키트 | 고객사 배포용 Bicep 모듈, 패키징/배포 스크립트, `deploy.config.example.json` (실제 고객 설정 `deploy.config.json`은 Git 제외) |
+| `infra/` (`main.bicep`, `modules/`) | 개발/테스트 구독 단독 호스팅 프로비저닝 Bicep | 개발 구독 인프라 모듈만 배치 |
+| `scripts/` | 운영·빌드·스키마 생성 유틸리티 | 배포 번들러(`package_appservice.py`, `build-package.cmd`, `deploy-customer.ps1`), ARM 스펙 프로필 생성기(`generate_resource_profiles.py`) 등 범용 CLI 도구 |
+| `scripts/lab/` | 승인된 테스트 RG 전용 프로비저닝·재현·정리 스크립트 | 실제 Azure 리소스를 생성·변경·삭제하는 실험/검증 스크립트(`provision_*.py`, `exercise_*.py`, `cleanup_*.py`) |
+| `examples/` | 비밀이 없는 설정·로그 스키마 템플릿 | 예시 설정(`.example.json`, `.annotated.jsonc`). 실제 구독/리소스 설정은 `*.local.json`으로 만들어 Git 추적에서 제외 |
+| `docs/` | 아키텍처·운영·복원·배포·검증 마크다운 문서 | 설계·운영 문서는 `docs/*.md`, 스크린샷·다이어그램은 `docs/images/`, 발표·설명용 HTML 슬라이드는 `docs/slides/` |
+| `.github/` | GitHub Actions 워크플로 및 프로젝트 UI 디자인 스킬 | CI/CD 워크플로는 `.github/workflows/`, 에이전트 스킬은 `.github/skills/<skill-name>/` |
+| `artifacts/` *(Git 제외)* | 빌드·패키징 산출물 단일 출력 경로 | 모든 ZIP/번들/스테이징 산출물(`artifacts/appservice/`, `artifacts/bundles/`). 루트나 `dist/`에 산출물 폴더를 흩뿌리지 않음 |
+| `.armbackup-lab/` *(Git 제외)* | 로컬 실환경 콘솔 설정·로컬 아카이브·실험 증거 | 로컬 실행용 `console.local.json`, 실험 결과 JSON, 로컬 백업 저장본 |

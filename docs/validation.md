@@ -155,7 +155,7 @@
 
 이 확장 후 전체 회귀는 Python **246개**, JS **52개**, Ruff/strict mypy **20개 모듈**을 통과했다. 생성된 복제 WAF/PIP/Gateway의 매핑된 관리 설정 일치, 원본 Gateway의 검증된 백업을 통한 재생성, UI의 복제 선택/접두사 거부/3개 연관 선택을 확인했다. 실패한 HTTP 단계를 성공으로 처리하지 않았다. 증거에 기록한 소유 대상은 `--cleanup-only`로 정리했고 마지막 목록에 잔류한 WAF 2개는 직접 ARM GET에서 모두 404 `NotFound`임을 확인했다. 원본 백업·안전 run·영속 실패 작업·기존 RG는 유지했다.
 
-[재현 시험기](../scripts/exercise_gateway_lab.py)는 기록된 증거에서 재개하고, 이전 provisioning/deletion이 완료되지 않으면 쓰지 않는다. 실패/중단한 실험을 성공으로 덮어쓰지 않으며 `--cleanup-only`는 같은 scope의 기록된 소유 대상만 정리한다. 독립 복제 UI의 접두사 가드와 원본/대상 매핑은 제공하지만 이는 서비스 독립 복구·TLS/Key Vault·RBAC·업무 데이터·교차 RG 복제 보증이 아니다.
+[재현 시험기](../scripts/lab/exercise_gateway_lab.py)는 기록된 증거에서 재개하고, 이전 provisioning/deletion이 완료되지 않으면 쓰지 않는다. 실패/중단한 실험을 성공으로 덮어쓰지 않으며 `--cleanup-only`는 같은 scope의 기록된 소유 대상만 정리한다. 독립 복제 UI의 접두사 가드와 원본/대상 매핑은 제공하지만 이는 서비스 독립 복구·TLS/Key Vault·RBAC·업무 데이터·교차 RG 복제 보증이 아니다.
 
 최종 범위는 **Python 242개 / JS 51개**, 전체 Ruff·strict mypy **20개 모듈**이다. 과거 표의 숫자와 합산하지 않는다.
 
@@ -213,7 +213,7 @@
 | JS | `node --test tests\ui-model.test.mjs tests\live-client.test.mjs` — **32 passed** |
 | Ruff·mypy | 전체 소스/테스트/스크립트/host lint 통과, strict **16개 모듈 오류 없음** |
 | wheel | 최종 wheel의 **Python 16개 모듈·정적 자산 9개**가 현재 소스와 바이트 일치 |
-| MSP 실험 | [exercise_lab.py](../scripts/exercise_lab.py) — **16개 시나리오 통과**, 실제 NSG/RT 변경·복원·신규 생성·삭제·재생성·정책 수집·감사/보고서 |
+| MSP 실험 | [exercise_lab.py](../scripts/lab/exercise_lab.py) — **16개 시나리오 통과**, 실제 NSG/RT 변경·복원·신규 생성·삭제·재생성·정책 수집·감사/보고서 |
 | 안전 백업 | MSP 루프에서 **5개** 완료 표식/원본 hash 검증. 브라우저 실제 복원 2건도 각각 별도 안전 백업 검증 |
 | 브라우저 실행 | 실제 지금 백업, 과거 시점 선택·Update-only 1건·Create-only 1건, 티켓/사유/대상명 승인, 결과·안전 백업·영속 작업 기록 확인 |
 | 삭제 추적 | 새 일반 백업에서 없어진 자원도 **리소스별 최신 검증된 일반 백업** 뷰에 유지됨. 실제 UI 백업 후 보호 행 6개와 삭제 행 유지 확인 |
@@ -231,7 +231,7 @@
 
 PC의 Blob GET이 403으로 실패했다. 실제 ARM 설정은 `publicNetworkAccess: Disabled`, Activity Log에는 정책 `modify/action`이 관측됐다. **구독 정책을 완화하거나 예외를 만들지 않았다.** PC 콘솔에는 로컬 디스크 원천을 명시했고, 아래 별도 경로로 실제 Blob을 검증했다.
 
-[verify_private_lab.py](../scripts/verify_private_lab.py)는 같은 RG의 일시 VNet/PE/DNS·ACI·관리 ID를 사용했다.
+[verify_private_lab.py](../scripts/lab/verify_private_lab.py)는 같은 RG의 일시 VNet/PE/DNS·ACI·관리 ID를 사용했다.
 
 - Private DNS만 허용하는 기존 검사와 실제 Blob container preflight 통과.
 - 관리 ID로 **4개 자원의 원본·명세·완료 표식** 저장·검증.
@@ -261,7 +261,7 @@ UI를 다시 검토할 수 있도록 **LAB에만** NSG 규칙 차이·RT 구성 
 
 임시 실행/PE/NAT 자원은 없다. Storage의 공용 접근과 shared key는 차단된 상태를 확인했다. **보관/수집 사용량 과금은 남을 수 있으며 실제 청구액을 조회한 것은 아니다.** `expiresOn` 태그는 자동 삭제 예약이 아니다.
 
-보고서를 보관한 뒤 [정리 도구](../scripts/cleanup_lab.py)에 정확한 RG 이름을 입력해 삭제 요청한다. 도구는 소유 변경·비소유 자원·잔존 러너를 확인하고 로컬 기록은 보존한다. 현재 작업에서는 대화형 검토를 위해 RG 전체를 삭제하지 않았다.
+보고서를 보관한 뒤 [정리 도구](../scripts/lab/cleanup_lab.py)에 정확한 RG 이름을 입력해 삭제 요청한다. 도구는 소유 변경·비소유 자원·잔존 러너를 확인하고 로컬 기록은 보존한다. 현재 작업에서는 대화형 검토를 위해 RG 전체를 삭제하지 않았다.
 
 ## 웹 디자인 프리뷰 추가 검증
 
@@ -320,7 +320,7 @@ Azure API·Blob·Logs Ingestion을 호출하는 테스트는 실제 고객 환�
 
 ## 생성한 배포물
 
-[armbackup-webjob.zip](../dist/armbackup-webjob.zip)은 7,119,686 bytes이며, 이번 생성본의 SHA-256은 다음과 같다. 재빌드하면 ZIP timestamp 등으로 hash가 달라질 수 있다.
+초기 구현 당시 생성한 `armbackup-webjob.zip`은 7,119,686 bytes이며, 당시 생성본의 SHA-256은 다음과 같다. 재빌드하면 ZIP timestamp 등으로 hash가 달라질 수 있다.
 
 ```text
 ec924925f7728c0a6a0a845183d0e644d1c58b358e90f28a1c3a7dac7f5c47a1

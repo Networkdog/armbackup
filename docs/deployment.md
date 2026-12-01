@@ -62,7 +62,7 @@ UI 앱도 Blob·ARG·ARM·DCR/DCE 접근에 필요한 VNet Integration·DNS·라
 
 사설 러너에서 Blob 원본/완료 표식과 안전 백업의 무결성, NSG 신규 생성·사후 형상 일치, 지정 DCR 로그 전송을 확인했다. **조회 신원은 수집·복원 신원과 분리**해 실제 Workspace의 해당 계획 이벤트를 읽었다. 임시 ACI·NAT·공용 IP·PE·DNS·러너 신원은 정리했다. 결과와 실패/수정 과정은 [검증 기록](validation.md)에 둔다.
 
-이 검증은 **App Service/WebJob 프로세스에서의 실행·KT VNet/PE 경로·운영 사용자 인가 검증이 아니다.** 운영 구성은 여전히 같은 App Service Plan 요구를 유지한다. 보관용 Storage·Workspace 등은 사용량 과금이 남을 수 있고 `expiresOn` 태그만으로 삭제되지 않는다. 보고서를 보관한 뒤 [소유 RG 정리 도구](../scripts/cleanup_lab.py)를 명시적으로 실행한다.
+이 검증은 **App Service/WebJob 프로세스에서의 실행·KT VNet/PE 경로·운영 사용자 인가 검증이 아니다.** 운영 구성은 여전히 같은 App Service Plan 요구를 유지한다. 보관용 Storage·Workspace 등은 사용량 과금이 남을 수 있고 `expiresOn` 태그만으로 삭제되지 않는다. 보고서를 보관한 뒤 [소유 RG 정리 도구](../scripts/lab/cleanup_lab.py)를 명시적으로 실행한다.
 
 ## 2. 네트워크
 
@@ -111,27 +111,7 @@ Workspace ID만으로 custom 로그를 전송할 수는 없다. Table/DCR/DCE는
 
 ## 5. 패키지·앱 설정·배포
 
-로컬 설치 후 실제 값으로 설정한 `config.json`을 사용한다.
-
-```powershell
-.\.venv\Scripts\python.exe -m armbackup --config config.json validate-config
-.\.venv\Scripts\python.exe scripts\package_webjob.py --output dist\armbackup-webjob.zip --python-version 3.12 --config config.json
-```
-
-ZIP root는 App Service 사이트 내용이다. `App_Data/jobs/triggered/armbackup/`에 Python 모듈·Linux용 의존성·실행 스크립트가 들어 있다. Windows native wheel을 재사용하지 않는다. 패키지에 기본적으로 자격증명은 없으며 사용자가 지정한 비밀 없는 구성만 포함한다.
-
-앱에 다음을 설정한다.
-
-| 설정 | 값 |
-| --- | --- |
-| OS·런타임 | Linux x86_64 / Python 3.12 |
-| Startup command | `python /home/site/wwwroot/site_health.py` |
-| `ARMBACKUP_CONFIG` | `/home/site/wwwroot/config.json` |
-| Always On | On |
-| 예약 | [settings.job](../webjob/settings.job): UTC 17:00 = 다음 날 KST 02:00 |
-| 외부 공개 | KT 승인 정책에 맞게 차단; SCM 배포 경로는 따로 확보 |
-
-ZIP을 사설망에 접근 가능한 배포 에이전트에서 App Service의 ZIP 배포 기능으로 올린다. 런타임에 인터넷으로 pip 설치하지 않는다. 배포 슬롯을 쓸 경우 staging의 예약은 `WEBJOBS_DISABLE_SCHEDULE=1`로 막고 swap 후 중복 실행을 점검한다. `WEBJOBS_IDLE_TIMEOUT`은 실제 장기 수집의 출력/idle 조건을 측정해 정하고 조용한 API 대기를 무제한으로 만들지 않는다. (근거: [WebJobs 실행](https://learn.microsoft.com/azure/app-service/webjobs-execution), [환경 설정](https://learn.microsoft.com/azure/app-service/reference-app-settings#webjobs))
+> **참고(레거시 WebJob 패키저 제거):** Oryx 압축 배포(`CompressDestinationDir=true`)에서 `App_Data/jobs`가 실행되지 않아 구 `webjob/` 디렉터리와 `scripts/package_webjob.py`는 저장소에서 제거되었다. 현재 호스팅 배포는 상단 절의 웹 프로세스 내부 스케줄러(`SnapshotScheduler`·`BackupScheduler`)와 [공용 인프라 배포 키트](../infra/appservice/README.md)(`infra/appservice/Build-Package.ps1`) 또는 [고객 배포 스크립트](customer-deployment.md)(`scripts/package_appservice.py`)를 사용한다.
 
 ## 6. 인수 시험
 

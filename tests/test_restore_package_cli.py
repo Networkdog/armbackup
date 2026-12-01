@@ -1,8 +1,5 @@
 import copy
-import importlib.util
 import json
-import stat
-import zipfile
 from unittest.mock import Mock
 
 import pytest
@@ -97,23 +94,3 @@ def test_validate_config_cli_no_azure(capsys):
 
 def test_invalid_config_cli_exit(tmp_path):
     assert main(["--config", str(tmp_path / "missing.json"), "validate-config"]) == 1
-
-
-def test_source_package_layout_and_shell_permissions(tmp_path):
-    spec = importlib.util.spec_from_file_location("packager", ROOT / "scripts" / "package_webjob.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    output = tmp_path / "package.zip"
-    module.build(output, dependencies=False)
-    with zipfile.ZipFile(output) as archive:
-        job = "App_Data/jobs/triggered/armbackup/"
-        assert job + "armbackup/cli.py" in archive.namelist()
-        assert job + "settings.job" in archive.namelist()
-        assert "site_health.py" in archive.namelist()
-        assert stat.S_IMODE(archive.getinfo(job + "run.sh").external_attr >> 16) == 0o755
-        schedule = json.loads(archive.read(job + "settings.job"))
-        assert schedule["schedule"] == "0 0 17 * * *"
-        assert "config.json" not in archive.namelist()
-        assert b"\r\n" not in archive.read(job + "run.sh")
-    with pytest.raises(FileExistsError):
-        module.build(output, dependencies=False)

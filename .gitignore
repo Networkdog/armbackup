@@ -1,19 +1,24 @@
+# Python & tooling caches
 .venv/
 __pycache__/
+*.py[cod]
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+
+# Build & deployment outputs (always write generated packages under artifacts/)
 build/
 dist/
 artifacts/
 /armbackup-*/
+src/armbackup/build-info.json
+
+# Local configs, secrets & transient session data
 config.json
 *.local.json
 infra/appservice/deploy.config.json
-src/armbackup/build-info.json
 .env
-.webjob-package/
 .playwright-mcp/
 .armbackup-lab/
 .copilot-azure/

@@ -800,8 +800,25 @@ def test_combined_backup_keeps_saved_policy_and_reports_partial_failure(console)
     assert outcome["policySaved"] is True
     assert outcome["savedPolicy"] == console.read_policy() == policy
     assert "No current workloads" in outcome["error"]
+    assert outcome["selectionSummary"]["inventoryCount"] >= 1
+    assert outcome["selectionSummary"]["selectedCount"] == 0
+    assert outcome["diagnostics"]["phase"] == "preparing-backup"
     assert len(console.archive.names("console/policies")) == 1
     assert len([name for name in console.archive.names("runs") if name.endswith("manifest.json")]) == 1
+
+    # Capture failure after policy save records captureFailures and failed resource summary on the job.
+    valid_policy = {"scopeIds": [RID], "types": [NSG], "tags": []}
+    console.arm.denied.add(RID.lower())
+    try:
+        cap_job = console.submit("backup", {"policy": valid_policy})
+        console.futures[cap_job["id"]].result(timeout=5)
+        cap_outcome = console.job(cap_job["id"])
+        assert cap_outcome["status"] == "Failed"
+        assert cap_outcome["policySaved"] is True
+        assert cap_outcome["captureFailures"][0]["id"] == RID
+        assert "nsg-unit" in cap_outcome["error"]
+    finally:
+        console.arm.denied.discard(RID.lower())
 
 
 def test_combined_backup_rejects_bad_label_before_saving_policy(console):

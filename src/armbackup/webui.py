@@ -26,7 +26,13 @@ from armbackup.auth import (
 from armbackup.collector import SnapshotScheduler
 from armbackup.config import keys
 from armbackup.console import ConsoleConfig, LiveConsole
-from armbackup.contracts import BackupError, JsonObject, encode_json, object_value
+from armbackup.contracts import (
+    BackupError,
+    JsonObject,
+    encode_json,
+    object_value,
+    safe_error_diagnostics,
+)
 from armbackup.schedule import BackupScheduler
 
 ASSETS = {
@@ -46,6 +52,7 @@ ASSETS = {
     "/admin-panel.mjs": ("admin-panel.mjs", "text/javascript; charset=utf-8"),
     "/storage-explorer.mjs": ("storage-explorer.mjs", "text/javascript; charset=utf-8"),
     "/notifications.mjs": ("notifications.mjs", "text/javascript; charset=utf-8"),
+    "/issue-diagnostics.mjs": ("issue-diagnostics.mjs", "text/javascript; charset=utf-8"),
     "/action-tooltip.mjs": ("action-tooltip.mjs", "text/javascript; charset=utf-8"),
     "/sidebar-collapse.mjs": ("sidebar-collapse.mjs", "text/javascript; charset=utf-8"),
     "/change-calendar.mjs": ("change-calendar.mjs", "text/javascript; charset=utf-8"),
@@ -376,8 +383,12 @@ class ConsoleHandler(PreviewHandler):
                 self._json({"error": "Not found"}, 404, body=body)
         except (BackupError, AzureError, OSError, ValueError) as exc:
             message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
-            self._json({"error": message, "code": type(exc).__name__,
-                        "message": "No successful result was assumed; inspect scope and operation state"}, 400)
+            self._json({
+                "error": message,
+                "code": type(exc).__name__,
+                "message": "No successful result was assumed; inspect scope and operation state",
+                "diagnostics": safe_error_diagnostics(exc, operation=f"{self.command} {url.path}"),
+            }, 400)
         except Exception as exc:
             print(encode_json({"Event": "http_get_unhandled", "ErrorCode": type(exc).__name__}).decode(), flush=True)
             self._json({"error": "Unexpected server error; inspect server logs",
@@ -469,7 +480,12 @@ class ConsoleHandler(PreviewHandler):
                 self._json({"error": "Unknown operation"}, 404)
         except (BackupError, AzureError, OSError, ValueError) as exc:
             message = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
-            self._json({"error": message, "code": type(exc).__name__}, 400)
+            req_path = urlsplit(self.path).path
+            self._json({
+                "error": message,
+                "code": type(exc).__name__,
+                "diagnostics": safe_error_diagnostics(exc, operation=f"POST {req_path}"),
+            }, 400)
         except Exception as exc:
             print(encode_json({"Event": "http_post_unhandled", "ErrorCode": type(exc).__name__}).decode(), flush=True)
             self._json({"error": "Unexpected server error; inspect server logs", "code": type(exc).__name__}, 500)
@@ -519,11 +535,17 @@ def main(argv: list[str] | None = None) -> None:
     scheduler: SnapshotScheduler | None = None
     backups: BackupScheduler | None = None
     try:
-        use_env_config = bool(args.hosted and not args.live_config and _has_hosted_env_config(os.environ))
-        if args.live_config or use_env_config:
+        force_env_config = bool(
+            args.hosted and os.environ.get("ARMBACKUP_HOSTED_ENV_CONFIG", "").strip().lower() == "true"
+        )
+        use_env_config = force_env_config or bool(
+            args.hosted and not args.live_config and _has_hosted_env_config(os.environ)
+        )
+        effective_live_config = None if force_env_config else args.live_config
+        if effective_live_config or use_env_config:
             build = (
-                read_build(args.live_config.parent / "build.json")
-                if args.live_config else read_packaged_build()
+                read_build(effective_live_config.parent / "build.json")
+                if effective_live_config else read_packaged_build()
             )
             if not build and args.hosted:
                 build = read_packaged_build()
@@ -532,9 +554,12 @@ def main(argv: list[str] | None = None) -> None:
                     "Event": "console_boot",
                     "Build": build[:12] if build else "untracked",
                     "CodePath": str(Path(__file__).resolve()),
-                    "ConfigPath": str(args.live_config.resolve()) if args.live_config else "environment",
+                    "ConfigPath": str(effective_live_config.resolve()) if effective_live_config else "environment",
                 }, ensure_ascii=False), flush=True)
-            settings = ConsoleConfig.load(args.live_config) if args.live_config else ConsoleConfig.from_environment(os.environ)
+            settings = (
+                ConsoleConfig.load(effective_live_config)
+                if effective_live_config else ConsoleConfig.from_environment(os.environ)
+            )
             if args.hosted and (not os.environ.get("WEBSITE_SITE_NAME")
                                 or not os.environ.get("WEBSITE_HOSTNAME") or settings.archive_mode != "blob"):
                 raise BackupError("Hosted mode requires App Service and explicit Blob archive")
@@ -552,8 +577,8 @@ def main(argv: list[str] | None = None) -> None:
             if args.hosted:
                 seed_env = os.environ.get("ARMBACKUP_STORAGE_SEED_DIR", "").strip()
                 default_seed = (
-                    args.live_config.parent / "storage_seed"
-                    if args.live_config else Path.cwd() / "storage_seed"
+                    effective_live_config.parent / "storage_seed"
+                    if effective_live_config else Path.cwd() / "storage_seed"
                 )
                 console.seed_dir = Path(seed_env) if seed_env else default_seed
                 console.bootstrap_storage()

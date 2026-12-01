@@ -16,6 +16,7 @@ import { BACKUP_STATUS, backupHealth, relativeTime, recentResourceDays, recentDa
 import { visibleTypeTree, resourceNodes } from "./view-model.mjs";
 import { createPaneState, buildPaneNodes, rowsInScope, renderTreePane, scopeBarHtml, bindTreePane, mountTreeArea } from "./tree-pane.mjs";
 import { createNotifications } from "./notifications.mjs";
+import { analyzeIssue, copyDiagnosticText, renderIssueDialogHtml } from "./issue-diagnostics.mjs";
 import { initActionTooltips, syncTooltipTarget } from "./action-tooltip.mjs";
 import { initSidebarCollapse } from "./sidebar-collapse.mjs";
 import { backupItems, restoreItem, restorePickerMetaHtml, restoreTargetHtml } from "./restore-target.mjs";
@@ -29,6 +30,8 @@ const icon = (name, classes = "") => `<svg class="icon ${classes}" aria-hidden="
 const clone = (value) => structuredClone(value);
 const notifier = createNotifications(document);
 const errors = notifier;
+let currentIssueCopyText = "";
+notifier.setDetailHandler((item) => showNotificationDetail(item));
 notifier.watch($("#main"));
 const PAGE_NAMES = { settings: "백업 대상", status: "백업 현황", restore: "복원·복제", logs: "로그", storage: "저장소" };
 const KIND_NAMES = { managementGroup: "Management Group", subscription: "Subscription", resourceGroup: "Resource Group", resourceType: "리소스 종류" };
@@ -75,10 +78,44 @@ function toast(message, level = "success") {
   notifier.notify({ level, message });
 }
 function showError(error) {
-  errors.show(errorText(error), [{ label: "새로고침", run: () => { allowUnload = true; location.reload(); } }]);
+  const baseDetails = error?.details && typeof error.details === "object"
+    ? error.details
+    : {
+      kind: error instanceof DemoError ? "demo-error" : "client-error",
+      errorCode: error instanceof Error ? error.name : "Error",
+      serverError: error instanceof Error ? error.message : String(error),
+    };
+  const displayMessage = error?.details && error instanceof Error ? error.message : errorText(error);
+  errors.show(
+    displayMessage,
+    [{ label: "새로고침", run: () => { allowUnload = true; location.reload(); } }],
+    { details: baseDetails },
+  );
+}
+function showNotificationDetail(item) {
+  const report = analyzeIssue({ ...item, timezone: "Asia/Seoul" });
+  currentIssueCopyText = report.copyText;
+  const preferredTrigger = item.trigger instanceof HTMLElement ? item.trigger
+    : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const modal = $("#app-dialog");
+  if (modal.open) modal.close();
+  dialogTrigger = preferredTrigger;
+  const shortcut = report.quickAction?.hash && location.hash !== report.quickAction.hash
+    ? `<a class="button" href="${esc(report.quickAction.hash)}">${esc(report.quickAction.label)}</a>`
+    : "";
+  dialog(
+    report.dialogTitle,
+    renderIssueDialogHtml(report, { esc, icon }),
+    `<button type="button" class="button" data-dialog="copy-issue">${icon("logs")}진단 정보 복사</button>${shortcut}<button type="button" class="button primary" data-dialog="close">확인</button>`,
+  );
+  if (modal.dataset) modal.dataset.modalKind = "issue-detail";
+  $("#dialog-actions [data-dialog='close']")?.focus({ preventScroll: true });
 }
 function dialog(title, content, actions = '<button class="button primary" data-dialog="close">확인</button>') {
-  if (!$("#app-dialog").open) dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (!$("#app-dialog").open && !dialogTrigger) {
+    dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  if ($("#app-dialog").dataset) delete $("#app-dialog").dataset.modalKind;
   $("#sidebar").classList.remove("mobile-open");
   syncNavigation();
   $("#dialog-title").textContent = title;
@@ -364,7 +401,7 @@ function updateStatusResults(reveal = false) {
   if (extras.length) notifier.notify({
     key: "current-only", level: "info", dedupe: true,
     message: `선택한 백업에 없는 현재 리소스가 ${extras.length}개 있습니다. 최종 백업 행과 구분하며, 삭제·복원 대상으로 자동 선택하지 않습니다.`,
-    actions: [{ label: "목록 보기", run: showCurrentOnly }],
+    details: { kind: "current-only", extras, runId: ui.runId },
   });
   else notifier.dismiss("current-only");
 }
@@ -1163,14 +1200,24 @@ $("#app-dialog").addEventListener("keydown", (event) => {
 });
 $("#app-dialog").addEventListener("close", () => {
   if ($("#app-dialog").open) return;
+  if ($("#app-dialog").dataset) delete $("#app-dialog").dataset.modalKind;
   const returnTarget = dialogTrigger && dialogTrigger.isConnected && dialogTrigger !== document.body
-    ? dialogTrigger : $("#main");
+    ? dialogTrigger : ($("#notification-bell") || $("#main"));
   dialogTrigger = null;
   returnTarget?.focus({ preventScroll: true });
 });
-$("#dialog-actions").addEventListener("click", (event) => {
-  const action = event.target.closest("[data-dialog]")?.dataset.dialog;
+$("#dialog-actions").addEventListener("click", async (event) => {
+  const buttonEl = event.target.closest("[data-dialog]");
+  const action = buttonEl?.dataset.dialog;
   if (action === "close") $("#app-dialog").close();
+  if (action === "copy-issue") {
+    try {
+      const ok = await copyDiagnosticText(currentIssueCopyText, document);
+      if (buttonEl) buttonEl.innerHTML = ok ? `${icon("check")}복사됨` : "원문 영역에서 직접 복사해 주세요";
+    } catch {
+      if (buttonEl) buttonEl.textContent = "원문 영역에서 직접 복사해 주세요";
+    }
+  }
   if (action === "reset") {
     try { window.localStorage.removeItem(STORAGE_KEY); allowUnload = true; $("#app-dialog").close(); location.reload(); }
     catch (error) { $("#app-dialog").close(); showError(error); }

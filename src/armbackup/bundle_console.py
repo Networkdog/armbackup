@@ -154,8 +154,24 @@ class BundleConsole:
                                                      "ownershipParent": inventory[resource.id.lower()].get("ownershipParent", "")}
                                for resource in selected},
         )
+        cap_failures = list(result.get("captureFailures") or [])
+        disc_failures = list(result.get("discoveryFailures") or [])
+        if cap_failures:
+            job["captureFailures"] = cap_failures[:25]
+        if disc_failures:
+            job["discoveryFailures"] = disc_failures[:20]
+        job["captureSummary"] = {
+            "discoveredCount": int(result.get("discoveredCount", len(selected))),
+            "capturedCount": int(result.get("capturedCount", 0)),
+            "failedCount": len(cap_failures),
+        }
         if result["status"] != "Captured":
-            raise BackupError("Bundle backup is incomplete; no complete restore source exists")
+            sample = ""
+            if cap_failures:
+                first_f = cap_failures[0]
+                fname = str(first_f.get("id", "")).rsplit("/", 1)[-1] or "resource"
+                sample = f" ({len(cap_failures)} failed; first: {fname} — {first_f.get('error', '')})"
+            raise BackupError(f"Bundle backup is incomplete; no complete restore source exists{sample}")
         return {"status": "Captured", "runId": run_id, "capturedCount": result["capturedCount"],
                 "bundle": definition}
 

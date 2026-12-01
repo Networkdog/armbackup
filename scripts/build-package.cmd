@@ -20,7 +20,7 @@ set "CONFIG=%~f1"
 
 pushd "%~dp0.." || exit /b 1
 set "ROOT=%CD%"
-if "%~2"=="" (set "OUTROOT=%ROOT%\dist") else (set "OUTROOT=%~f2")
+if "%~2"=="" (set "OUTROOT=%ROOT%\artifacts\bundles") else (set "OUTROOT=%~f2")
 
 set "PY=%ROOT%\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"

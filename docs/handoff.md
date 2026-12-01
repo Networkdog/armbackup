@@ -22,7 +22,7 @@
 - [resource_profiles.py](../src/armbackup/resource_profiles.py)와 [생성된 계약](../src/armbackup/resource_profiles.json)은 Network 2024-05-01/CDN 2024-02-01 **14 roots/265 field nodes**와 기존 NSG/RT 투영을 사용한다. AFD Endpoint처럼 자체 태그가 빈 child도 검증된 `ownershipParent` 메타데이터로 소유/고객 태그를 표시하고 원본은 바꾸지 않는다.
 - [resource_bundles.py](../src/armbackup/resource_bundles.py)/[bundle_console.py](../src/armbackup/bundle_console.py)는 포함·연관·공유/주소 경계, 최대 50개, 60분·일회 계획, 전체 안전 run, 부모가 만든 확인된 LB placeholder, 모든 child 적용 후 전체 비교와 부분 적용 ID를 관리한다.
 - [bundle-panel.mjs](../src/armbackup/ui_static/bundle-panel.mjs)는 전체 폭의 선택 목록/관계 검사기·픽토그램·짧은 절차·승인/로그 흐름이다. 신규 복합 유형은 기존 NSG/RT 마법사로 보내지 않는다. Gateway 아이콘은 ARM backendhealth LRO와 지정 Workspace WAF/접속 진단을 연결한다.
-- [provision_complex_lab.py](../scripts/provision_complex_lab.py), [exercise_complex_lab.py](../scripts/exercise_complex_lab.py), [cleanup_complex_lab.py](../scripts/cleanup_complex_lab.py)가 재현 도구다. 마지막 도구는 기록된 소유 `abx-` root와 검증한 사설 VM disk만 정리하며 RG 전체를 삭제하지 않는다. 실제 결과·실패/재개·정리 증거는 Git 제외 LAB 기록에 둔다.
+- [provision_complex_lab.py](../scripts/lab/provision_complex_lab.py), [exercise_complex_lab.py](../scripts/lab/exercise_complex_lab.py), [cleanup_complex_lab.py](../scripts/lab/cleanup_complex_lab.py)가 재현 도구다. 마지막 도구는 기록된 소유 `abx-` root와 검증한 사설 VM disk만 정리하며 RG 전체를 삭제하지 않는다. 실제 결과·실패/재개·정리 증거는 Git 제외 LAB 기록에 둔다.
 - 복합 **13개 삭제/재생성·전체 형상 일치·6개 HTTP 기능**, 실제 작업대의 NSG 백업/안전 복원/Workspace 7건, **42개 반응형 폭**을 확인했다. 과금 `abx-` 자원·disk를 정리했으며 기존 RG/백업/로그/비소유 topic은 유지했다. 마지막 전체 Python 242개/JS 51개·lint/strict 20개와 wheel 결과는 [validation.md](validation.md)를 따른다.
 
 아래의 초기 결정·운영 검토 기록은 위 LAB의 후속 구현/승인과 구분한다. 기존 NSG/RT CLI를 일반 대량 복구·교차 환경 복제로 확대한 것은 아니다.
@@ -153,8 +153,8 @@ Workspace GUID만 받는 방식이 아니라 Workspace ARM ID, DCR ARM ID, immut
 | 사설 DNS·Blob·lease | [archive.py](../src/armbackup/archive.py) |
 | DCR 확인·구조화 로그 수신 API | [events.py](../src/armbackup/events.py) |
 | NSG/Route Table 계획·적용·검증 | [restore.py](../src/armbackup/restore.py) |
-| Linux ZIP 빌더 | [package_webjob.py](../scripts/package_webjob.py) |
-| 실행·예약·최소 host | [webjob 폴더](../webjob) |
+| App Service 고객 배포 키트 | [infra/appservice 폴더](../infra/appservice) |
+| 단일 파일 패키저 | [package_appservice.py](../scripts/package_appservice.py) |
 | 설정과 로그 schema 예제 | [examples 폴더](../examples) |
 | 단위/통합 대체 테스트 | [tests 폴더](../tests) |
 | 의존성·개발 도구 | [pyproject.toml](../pyproject.toml), [requirements.txt](../requirements.txt) |
@@ -209,7 +209,7 @@ Pylance는 이전 세션의 활성 워크스페이스 밖에 있는 새 프로�
 Set-Location D:\Workspaces\armbackup
 .\.venv\Scripts\python.exe -m armbackup --config examples\config.example.json validate-config
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\python.exe -m ruff check src tests scripts webjob
+.\.venv\Scripts\python.exe -m ruff check src tests scripts
 .\.venv\Scripts\python.exe -m mypy src
 ```
 
@@ -217,13 +217,12 @@ Set-Location D:\Workspaces\armbackup
 
 ### 기존 산출물과 다음 빌드
 
-[WebJob ZIP](../dist/armbackup-webjob.zip)과 [wheel](../dist/armbackup-0.1.0-py3-none-any.whl)이 있다. 정확한 hash는 [기존 검증 기록](validation.md)의 스냅샷을 따른다. **ZIP에는 고객의 실제 `config.json`이 없고 예제만 있다.**
+초기 구현 당시 생성했던 WebJob ZIP(`armbackup-webjob.zip`)과 wheel(`armbackup-0.1.0-py3-none-any.whl`)의 해시는 [기존 검증 기록](validation.md)의 스냅샷을 따른다(레거시 `webjob/` 패키저는 이후 웹 프로세스 내부 스케줄러 전환에 따라 제거됨).
 
-실제 환경값을 준비한 후 새 이름으로 생성한다. 기존 출력 파일은 빌더가 덮어쓰지 않는다.
+현재 App Service 배포 패키지는 아래 명령으로 `artifacts/` 하위에 생성한다.
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\package_webjob.py `
-  --output dist\armbackup-webjob-configured.zip --python-version 3.12 --config config.json
+.\infra\appservice\Build-Package.ps1 -PythonVersion 3.12 -IncludeDeployKit
 ```
 
 `--without-dependencies`는 테스트/소스 확인용이며 그대로 운영 배포하지 않는다. Linux의 실행 경로·Startup command·`ARMBACKUP_CONFIG`는 [배포 문서](deployment.md)에 있다.

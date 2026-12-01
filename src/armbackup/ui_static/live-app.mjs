@@ -18,6 +18,7 @@ import {
 import { SUPPORTED_RESOURCES, officialPolicyTypes, legacyPolicyTypes, relatedPolicyResources, resourceBackupCompanions } from "./support-catalog.mjs";
 import { HISTORY_KINDS } from "./change-calendar.mjs";
 import { createNotifications } from "./notifications.mjs";
+import { analyzeIssue, copyDiagnosticText, renderIssueDialogHtml } from "./issue-diagnostics.mjs";
 import { initActionTooltips, syncTooltipTarget } from "./action-tooltip.mjs";
 import { initSidebarCollapse } from "./sidebar-collapse.mjs";
 import { backupItems, restoreItem, restorePickerMetaHtml, restoreTargetHtml } from "./restore-target.mjs";
@@ -36,6 +37,8 @@ const indent = (depth) => depth ? `<span class="scope-indent" aria-hidden="true"
 const clone = (value) => structuredClone(value);
 const notifier = createNotifications(document);
 const errors = notifier;
+let currentIssueCopyText = "";
+notifier.setDetailHandler((item) => showNotificationDetail(item));
 notifier.watch($("#main"));
 const api = new LiveClient();
 const narrowScreen = window.matchMedia("(max-width: 59.375em)");
@@ -111,8 +114,9 @@ function restoreHeading() {
 function toast(message, level = "success") {
   notifier.notify({ level, message });
 }
-function showError(error, options) {
+function showError(error, options = {}) {
   if (error !== viewError) viewError = null;
+  const failedJob = error?.details?.job;
   const authorization = error instanceof ConsoleError && [401, 403].includes(error.status);
   const loginHref = error instanceof ConsoleError && error.loginUrl
     ? error.loginUrl
@@ -120,12 +124,57 @@ function showError(error, options) {
   const recovery = authorization
     ? [...(loginHref ? [{ label: "다시 로그인", href: loginHref }] : []),
     { label: "페이지 새로고침", run: () => location.reload() }]
-    : [{ label: "상태 다시 확인", run: () => (session ? refresh() : bootstrap()).catch(showError) }];
-  errors.show(failure(error), recovery, options);
+    : [
+      ...(failedJob?.sourceRunId ? [{ label: "부분 적용 다시 검토", run: () => action("recover-bundle").catch(showError) }] : []),
+      { label: "상태 다시 확인", run: () => (session ? refresh() : bootstrap()).catch(showError) },
+    ];
+  const baseDetails = error?.details && typeof error.details === "object"
+    ? error.details
+    : {
+      kind: error instanceof ConsoleError ? "console-error" : "client-error",
+      httpStatus: error instanceof ConsoleError ? error.status : 0,
+      errorCode: error instanceof Error ? error.name : "Error",
+    };
+  const useJobKey = Boolean(failedJob?.id && ui.job?.id === failedJob.id);
+  errors.show(failure(error), recovery, {
+    ...options,
+    ...(useJobKey ? { key: "job" } : {}),
+    details: {
+      ...baseDetails,
+      workspace: baseDetails.workspace || state?.workspace || session?.workspace || null,
+      timezone: ui.timezone,
+    },
+  });
+}
+function showNotificationDetail(item) {
+  const report = analyzeIssue({
+    ...item,
+    workspace: item.details?.workspace || state?.workspace || session?.workspace || null,
+    timezone: ui.timezone,
+  });
+  currentIssueCopyText = report.copyText;
+  const preferredTrigger = item.trigger instanceof HTMLElement ? item.trigger
+    : (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const modal = $("#app-dialog");
+  if (modal.open) modal.close();
+  dialogTrigger = preferredTrigger;
+  const shortcut = report.quickAction?.hash && location.hash !== report.quickAction.hash
+    ? `<a class="button" href="${esc(report.quickAction.hash)}">${esc(report.quickAction.label)}</a>`
+    : "";
+  dialog(
+    report.dialogTitle,
+    renderIssueDialogHtml(report, { esc, icon }),
+    `<button type="button" class="button" data-action="copy-issue-detail">${icon("logs")}진단 정보 복사</button>${shortcut}<button type="button" class="button primary" data-action="close-dialog">확인</button>`,
+  );
+  if (modal.dataset) modal.dataset.modalKind = "issue-detail";
+  $("#dialog-actions [data-action='close-dialog']")?.focus({ preventScroll: true });
 }
 function dialog(title, body, actions = '<button class="button primary" data-action="close-dialog">확인</button>') {
   ui.recentGeneration++;
-  if (!$("#app-dialog").open) dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  if (!$("#app-dialog").open && !dialogTrigger) {
+    dialogTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  if ($("#app-dialog").dataset) delete $("#app-dialog").dataset.modalKind;
   $("#sidebar").classList.remove("mobile-open");
   syncNavigation();
   $("#dialog-title").textContent = title;
@@ -221,8 +270,22 @@ function syncViewStatus() {
   badge.title = state
     ? `${date(state.observedAt)} ${timezone()} 관측${ui.viewRefreshing ? " · 백그라운드 갱신 중" : ""}${viewNeedsRender ? " · 편집/상세 종료 후 화면 반영" : ""}${ui.stale ? " · 최신 ARM 상태 미확인 · 쓰기 잠금" : ""}`
     : "검증된 저장본을 읽고 있습니다.";
-  if (health?.message) notifier.notify({ key: "collection", level: health.stale ? "warning" : "info", message: health.message, dedupe: true });
-  else notifier.dismiss("collection");
+  if (health?.message) {
+    notifier.notify({
+      key: "collection",
+      level: health.stale ? "warning" : "info",
+      message: health.message,
+      dedupe: true,
+      details: health.stale ? {
+        kind: "collection",
+        collection: state.collection || null,
+        diagnostics: state.collection?.diagnostics || null,
+        observedAt: state.observedAt,
+        startedAt: state.startedAt,
+        workspace: state.workspace || null,
+      } : null,
+    });
+  } else notifier.dismiss("collection");
   $$("[data-action='save-policy'], [data-action='save-backup'], [data-action='backup-now']").forEach((control) => {
     const policy = control.dataset.action === "backup-now" ? state?.policy : ui.policy;
     control.disabled = ui.busy || ui.stale || !!policy && legacyPolicyTypes(policy.types).length > 0;
@@ -360,6 +423,13 @@ function notifyBundleJobCompleted(job) {
       level: portalTodos.length ? "info" : "warning",
       message: `${headline}\n${sampleLines.join("\n")}`,
       actions: notifyActions,
+      details: {
+        kind: "bundle-partial",
+        portalTodos,
+        omittedOrKept: skipped,
+        job,
+        workspace: state?.workspace || null,
+      },
     });
   } else {
     const targetLabel = portalPrimary?.name || "선택 리소스";
@@ -639,7 +709,8 @@ function renderOperation() {
   const failed = ui.job?.status === "Failed";
   if (!ui.job || !(running || failed)) { notifier.dismiss("job"); return; }
   const safetyHint = running ? " · 서버 백그라운드 수행 중 (메뉴 이동·브라우저 종료 안전)" : "";
-  const detail = `작업 ${ui.job.id}${ui.job.safetyRunId ? ` · 안전 백업 ${ui.job.safetyRunId}` : ""}${ui.job.appliedResources ? ` · 적용 ${ui.job.appliedResources.length}/${ui.job.totalCount || ui.job.plannedResources?.length || ui.job.appliedResources.length}개${failed ? " · 전체 검증 미완료 · 롤백 아님" : ""}` : ""}${safetyHint}`;
+  const errorHint = failed && ui.job.error ? ` · ${ui.job.error}` : "";
+  const detail = `작업 ${ui.job.id}${ui.job.safetyRunId ? ` · 안전 백업 ${ui.job.safetyRunId}` : ""}${ui.job.appliedResources ? ` · 적용 ${ui.job.appliedResources.length}/${ui.job.totalCount || ui.job.plannedResources?.length || ui.job.appliedResources.length}개${failed ? " · 전체 검증 미완료 · 롤백 아님" : ""}` : ""}${safetyHint}${errorHint}`;
   const isRestoreJob = ["bundle-restore", "restore", "bundle-backup"].includes(ui.job.action);
   const actions = running && isRestoreJob && ui.page !== "restore"
     ? [{ label: "복원·복제 진행 보기", run: () => { location.hash = "restore"; } }]
@@ -648,6 +719,7 @@ function renderOperation() {
     key: "job", level: running ? "progress" : "error", dedupe: true,
     message: `${readableJob(ui.job)}\n${JOB_STATES[ui.job.status] || ui.job.status} · ${detail}`,
     actions,
+    details: failed ? { kind: "job-failed", job: ui.job, diagnostics: ui.job.diagnostics || null } : null,
   });
 }
 async function refresh(preferred = ui.runId, fresh = true, force = fresh, background = false) {
@@ -673,7 +745,20 @@ async function refresh(preferred = ui.runId, fresh = true, force = fresh, backgr
               : "아직 수집된 데이터가 없습니다. 백그라운드 수집기가 곧 시작합니다. 계속되면 App Service 로그의 snapshot_ 이벤트를 확인해 주세요.";
         if (state) throw new ConsoleError(detail);
         notifier.dismiss("read");
-        notifier.notify({ key: "collection", level: next.collection?.status === "Failed" || next.cacheRecovery ? "error" : "info", message: detail, dedupe: true });
+        const pendingFailed = Boolean(next.collection?.status === "Failed" || next.cacheRecovery);
+        notifier.notify({
+          key: "collection",
+          level: pendingFailed ? "error" : "info",
+          message: detail,
+          dedupe: true,
+          details: pendingFailed ? {
+            kind: "collection",
+            collection: next.collection || null,
+            diagnostics: next.collection?.diagnostics || null,
+            cacheRecovery: next.cacheRecovery || null,
+            workspace: next.workspace || null,
+          } : null,
+        });
         $("#main").innerHTML = `<section class="panel"><div class="panel-body">${button("refresh", "저장 결과 다시 확인", "refresh")}</div></section>`;
         return;
       }
@@ -801,6 +886,13 @@ async function loadStorage(prefix = ui.storage.requestPrefix, manual = false) {
       notifier.notify({
         key: "storage-truncated", level: "warning", dedupe: true,
         message: `컨테이너의 Blob이 많아 처음 ${data.scanLimit.toLocaleString("en-US")}개까지만 집계했습니다(최소 ${formatBytes(data.totalBytes)}). 하위 디렉터리를 선택해 정밀 조회할 수 있습니다.`,
+        details: {
+          kind: "storage-truncated",
+          scanLimit: data.scanLimit,
+          totalBytes: data.totalBytes,
+          prefix: data.prefix,
+          workspace: state?.workspace || null,
+        },
       });
     } else {
       notifier.dismiss("storage-truncated");
@@ -861,7 +953,15 @@ function renderStatus() {
   const all = rowsFor(state, ui.runId);
   $("#topbar-slot").innerHTML = statusHeadingHtml();
   ui.shownHealth = healthSignature();
-  if (state.warnings.length) notifier.notify({ key: "state-warnings", level: "warning", message: state.warnings.join("\n"), dedupe: true });
+  if (state.warnings.length) {
+    notifier.notify({
+      key: "state-warnings",
+      level: "warning",
+      message: state.warnings.join("\n"),
+      dedupe: true,
+      details: { kind: "state-warnings", warnings: state.warnings, workspace: state.workspace },
+    });
+  }
   target.innerHTML = `
     <h1 class="sr-only">백업 현황</h1>
     ${!state.runs.length && !all.length ? `<section class="panel">${empty("아직 보관한 백업이 없습니다", "백업 대상 설정의 종류·범위에 해당하는 리소스가 없거나 아직 백업하지 않았습니다.", button("backup-now", "첫 백업 만들기", "plus", true, ui.busy))}</section>` : `
@@ -898,7 +998,14 @@ function loadRecentHistory() {
   }).finally(() => {
     recentHistoryPromise = null;
     if (ui.page === "status" && $("#tree-container")) {
-      if (ui.recentHistoryError) notifier.notify({ key: "recent-history", level: "error", message: `변경 이력 조회 실패 · ${ui.recentHistoryError}` });
+      if (ui.recentHistoryError) {
+        notifier.notify({
+          key: "recent-history",
+          level: "error",
+          message: `변경 이력 조회 실패 · ${ui.recentHistoryError}`,
+          details: { kind: "recent-history", serverError: ui.recentHistoryError, workspace: state?.workspace || null },
+        });
+      }
       updateTree();
       if (!historyCache && !ui.recentHistoryError) loadRecentHistory();
     }
@@ -992,7 +1099,7 @@ function updateTree(reveal = false) {
   if (extras.length) notifier.notify({
     key: "current-only", level: "warning", dedupe: true,
     message: `이 기준 백업에 없는 현재 자원이 ${extras.length}개 있습니다. 백업 범위 차이일 수 있으며 자동 삭제하지 않습니다.`,
-    actions: [{ label: "기준에 없는 목록 확인", run: showCurrentOnly }],
+    details: { kind: "current-only", extras, runId: ui.runId, workspace: state.workspace },
   });
   else notifier.dismiss("current-only");
   const row = selectedRow();
@@ -1282,6 +1389,15 @@ function treeKey(event) {
 
 async function action(name, target) {
   if (name === "close-dialog") { closeDialog(); return; }
+  if (name === "copy-issue-detail") {
+    try {
+      const ok = await copyDiagnosticText(currentIssueCopyText, document);
+      if (target) target.innerHTML = ok ? `${icon("check")}복사됨` : "원문 영역에서 직접 복사해 주세요";
+    } catch {
+      if (target) target.textContent = "원문 영역에서 직접 복사해 주세요";
+    }
+    return;
+  }
   if (name === "recover-bundle") {
     const job = ui.job;
     await refresh();
@@ -1603,9 +1719,10 @@ $("#app-dialog").addEventListener("keydown", (event) => {
 });
 $("#app-dialog").addEventListener("close", () => {
   if ($("#app-dialog").open) return;
+  if ($("#app-dialog").dataset) delete $("#app-dialog").dataset.modalKind;
   ui.recentGeneration++;
   const returnTarget = dialogTrigger && dialogTrigger.isConnected && dialogTrigger !== document.body
-    ? dialogTrigger : $("#main");
+    ? dialogTrigger : ($("#notification-bell") || $("#main"));
   dialogTrigger = null;
   returnTarget?.focus({ preventScroll: true });
   flushRefreshedView();

@@ -144,22 +144,28 @@ if (-not $OryxBuild) {
   } finally {
     $ErrorActionPreference = $previous
   }
-  $cachedLinuxZip = Join-Path $repoRoot 'dist\armbackup-webjob.zip'
-  if ($pipExit -ne 0 -and $PythonVersion -eq '3.12' -and (Test-Path $cachedLinuxZip)) {
-    Write-Host '    PyPI unreachable; reusing verified offline Linux cp312 manylinux wheels from dist\armbackup-webjob.zip...' -ForegroundColor Yellow
-    if (Test-Path $targetPackages) { Remove-Item $targetPackages -Recurse -Force }
+  if ($pipExit -ne 0 -and (Test-Path $OutputPath)) {
     & $PythonExecutable -c "
-import pathlib, zipfile
-src = pathlib.Path(r'$cachedLinuxZip')
+import pathlib, sys, zipfile
+src = pathlib.Path(r'$OutputPath')
 dst = pathlib.Path(r'$targetPackages')
-prefix = 'App_Data/jobs/triggered/armbackup/.python_packages/lib/site-packages/'
+prefix = '.python_packages/lib/site-packages/'
+expected_tag = 'cpython-' + '$PythonVersion'.replace('.', '')
+count = 0
 with zipfile.ZipFile(src) as zf:
-    for entry in zf.infolist():
-        if entry.filename.startswith(prefix) and not entry.is_dir():
-            rel = entry.filename[len(prefix):]
-            out_file = dst / rel
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            out_file.write_bytes(zf.read(entry.filename))
+    names = [e.filename for e in zf.infolist() if e.filename.startswith(prefix) and not e.is_dir()]
+    so_files = [n for n in names if '.cpython-' in n]
+    if not names or (so_files and not any(expected_tag in n for n in so_files)):
+        sys.exit(1)
+    if dst.exists():
+        import shutil
+        shutil.rmtree(dst)
+    for name in names:
+        out_file = dst / name[len(prefix):]
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(zf.read(name))
+        count += 1
+print(f'    PyPI unreachable; reused {count} verified offline Linux cp{\"$PythonVersion\".replace(\".\", \"\")} wheel files from existing package.')
 "
     $pipExit = $LASTEXITCODE
   }

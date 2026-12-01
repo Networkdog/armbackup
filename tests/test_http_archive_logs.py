@@ -60,13 +60,25 @@ def test_arm_sdk_provider_caches_valid_tokens_and_refreshes_expiring_tokens():
 
 
 def test_403_no_retry_and_no_secret_error_text():
+    from armbackup.contracts import safe_error_diagnostics
+
     client, session = client_with([response(403, {"error": {
-        "code": "AuthorizationFailed", "message": "password=secret",
+        "code": "AuthorizationFailed",
+        "target": "properties.subnet",
+        "message": "password=secret",
+        "details": [{"code": "LinkedAuthorizationFailed", "target": "subnets/app", "message": "token=secret2"}],
     }})])
     with pytest.raises(ArmHttpError) as error:
-        client.request("GET", "/x", "2024-01-01")
+        client.request("PUT", "/x", "2024-01-01", {})
     assert error.value.status == 403
+    assert error.value.method == "PUT"
+    assert error.value.sub_codes == ("LinkedAuthorizationFailed (app)",)
+    diag = safe_error_diagnostics(error.value, operation="restore", phase="applying")
+    assert diag["armCode"] == "AuthorizationFailed"
+    assert diag["target"] == "properties.subnet"
+    assert diag["subCodes"] == ["LinkedAuthorizationFailed (app)"]
     assert "secret" not in str(error.value)
+    assert "secret" not in json.dumps(diag)
     assert session.request.call_count == 1
 
 

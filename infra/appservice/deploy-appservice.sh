@@ -57,6 +57,15 @@ LOG_DCR_ID=""
 LOG_RULE_ID=""
 LOG_ENDPOINT=""
 LOG_STREAM=""
+FOUNDRY_ACCOUNT=""
+OPENAI_ACCOUNT=""
+FOUNDRY_PROJECT_ENDPOINT=""
+FOUNDRY_MODEL="gpt-4.1"
+FOUNDRY_AGENT_NAME="armbackup-restore-agent"
+FOUNDRY_MEMORY_STORE=""
+ENSURE_FOUNDRY_DEPLOYMENT="true"
+RECREATE_ON_PLAN_CHANGE=0
+CLEANUP_LEGACY_STANDALONE=0
 ORYX_BUILD=0
 ROTATE_PASSWORD=0
 SKIP_BUILD=0
@@ -113,6 +122,15 @@ while [ $# -gt 0 ]; do
     --log-rule-id) LOG_RULE_ID="$2"; shift 2 ;;
     --log-endpoint) LOG_ENDPOINT="$2"; shift 2 ;;
     --log-stream) LOG_STREAM="$2"; shift 2 ;;
+    --foundry-account|--foundry-account-id) FOUNDRY_ACCOUNT="$2"; shift 2 ;;
+    --openai-account|--openai-account-id) OPENAI_ACCOUNT="$2"; shift 2 ;;
+    --foundry-project-endpoint|--foundry-endpoint) FOUNDRY_PROJECT_ENDPOINT="$2"; shift 2 ;;
+    --foundry-model) FOUNDRY_MODEL="$2"; shift 2 ;;
+    --foundry-agent-name) FOUNDRY_AGENT_NAME="$2"; shift 2 ;;
+    --foundry-memory-store) FOUNDRY_MEMORY_STORE="$2"; shift 2 ;;
+    --no-foundry-model-deploy) ENSURE_FOUNDRY_DEPLOYMENT="false"; shift ;;
+    --recreate-on-plan-change) RECREATE_ON_PLAN_CHANGE=1; shift ;;
+    --cleanup-legacy-standalone) CLEANUP_LEGACY_STANDALONE=1; shift ;;
     --oryx-build) ORYX_BUILD=1; shift ;;
     --skip-build) SKIP_BUILD=1; shift ;;
     --assign-rbac) ASSIGN_RBAC=1; shift ;;
@@ -172,6 +190,7 @@ pairs = {
     "CFG_ALLOWED_IPS": s("allowedIpCidrs"),
     "CFG_PY": s("pythonVersion"),
     "CFG_SKU": s("appServicePlanSku"),
+    "CFG_AUTO_DISC": s("autoDiscoverShared"),
     "CFG_PLAN": s("appServicePlan", "appServicePlanId"),
     "CFG_ST": s("storageAccount", "storageAccountName"),
     "CFG_KV": s("keyVault", "keyVaultName"),
@@ -181,6 +200,7 @@ pairs = {
     "CFG_PFX": s("storageBlobPrefix"),
     "CFG_WS_LABEL": s("workspaceDisplayName"),
     "CFG_TSUB": s("targetSubscriptionId"),
+    "CFG_TSUBS": s("targetSubscriptionIds"),
     "CFG_TSUB_NAME": s("targetSubscriptionName"),
     "CFG_RESTORE": s("restoreEnabled"),
     "CFG_DAYS": s("activityDays"),
@@ -205,6 +225,15 @@ pairs = {
     "CFG_LOG_RULE": s("logRuleId"),
     "CFG_LOG_EP": s("logEndpoint"),
     "CFG_LOG_STREAM": s("logStream"),
+    "CFG_FOUNDRY_ACCT": s("foundryAccount", "foundryAccountId"),
+    "CFG_OPENAI_ACCT": s("openAiAccount", "openAiAccountId"),
+    "CFG_FOUNDRY_EP": s("foundryProjectEndpoint", "foundryEndpoint"),
+    "CFG_FOUNDRY_MODEL": s("foundryModel"),
+    "CFG_FOUNDRY_AGENT": s("foundryAgentName"),
+    "CFG_FOUNDRY_MEM": s("foundryMemoryStore"),
+    "CFG_ENSURE_FOUNDRY": s("ensureFoundryModelDeployment"),
+    "CFG_RECREATE_PLAN": s("recreateOnPlanChange"),
+    "CFG_CLEANUP_LEGACY": s("cleanupLegacyStandaloneResources"),
     "CFG_ASSIGN_RBAC": s("assignRoleAssignments"),
     "CFG_SKIP_RBAC": s("skipRoleAssignments"),
     "CFG_PKG": s("packagePath"),
@@ -232,6 +261,7 @@ PY
   [ -n "$CFG_PFX" ] && STORAGE_BLOB_PREFIX="$CFG_PFX"
   [ -n "$CFG_WS_LABEL" ] && WORKSPACE_DISPLAY_NAME="$CFG_WS_LABEL"
   [ -z "$TARGET_SUBSCRIPTION_ID" ] && TARGET_SUBSCRIPTION_ID="$CFG_TSUB"
+  [ -z "$TARGET_SUBSCRIPTION_ID" ] && [ -n "$CFG_TSUBS" ] && TARGET_SUBSCRIPTION_ID="${CFG_TSUBS%%,*}"
   [ -z "$TARGET_SUBSCRIPTION_NAME" ] && TARGET_SUBSCRIPTION_NAME="$CFG_TSUB_NAME"
   [ -n "$CFG_RESTORE" ] && RESTORE_ENABLED="$CFG_RESTORE"
   [ -n "$CFG_DAYS" ] && ACTIVITY_DAYS="$CFG_DAYS"
@@ -256,6 +286,15 @@ PY
   [ -z "$LOG_RULE_ID" ] && LOG_RULE_ID="$CFG_LOG_RULE"
   [ -z "$LOG_ENDPOINT" ] && LOG_ENDPOINT="$CFG_LOG_EP"
   [ -z "$LOG_STREAM" ] && LOG_STREAM="$CFG_LOG_STREAM"
+  [ -z "$FOUNDRY_ACCOUNT" ] && FOUNDRY_ACCOUNT="$CFG_FOUNDRY_ACCT"
+  [ -z "$OPENAI_ACCOUNT" ] && OPENAI_ACCOUNT="$CFG_OPENAI_ACCT"
+  [ -z "$FOUNDRY_PROJECT_ENDPOINT" ] && FOUNDRY_PROJECT_ENDPOINT="$CFG_FOUNDRY_EP"
+  [ -n "$CFG_FOUNDRY_MODEL" ] && FOUNDRY_MODEL="$CFG_FOUNDRY_MODEL"
+  [ -n "$CFG_FOUNDRY_AGENT" ] && FOUNDRY_AGENT_NAME="$CFG_FOUNDRY_AGENT"
+  [ -z "$FOUNDRY_MEMORY_STORE" ] && FOUNDRY_MEMORY_STORE="$CFG_FOUNDRY_MEM"
+  [ -n "$CFG_ENSURE_FOUNDRY" ] && ENSURE_FOUNDRY_DEPLOYMENT="$CFG_ENSURE_FOUNDRY"
+  [ "$CFG_RECREATE_PLAN" = "true" ] && RECREATE_ON_PLAN_CHANGE=1
+  [ "$CFG_CLEANUP_LEGACY" = "true" ] && CLEANUP_LEGACY_STANDALONE=1
   [ "$CFG_ASSIGN_RBAC" = "true" ] && ASSIGN_RBAC=1
   [ "$CFG_SKIP_RBAC" = "true" ] && SKIP_RBAC=1
   [ -z "$PACKAGE_PATH" ] && PACKAGE_PATH="$CFG_PKG"
@@ -293,6 +332,13 @@ EXISTING_PLAN_ID="$(resolve_id "$EXISTING_PLAN_ID" "Microsoft.Web/serverfarms")"
 EXISTING_STORAGE_ID="$(resolve_id "$EXISTING_STORAGE_ID" "Microsoft.Storage/storageAccounts")"
 EXISTING_KV_ID="$(resolve_id "$EXISTING_KV_ID" "Microsoft.KeyVault/vaults")"
 EXISTING_LAW_ID="$(resolve_id "$EXISTING_LAW_ID" "Microsoft.OperationalInsights/workspaces")"
+EXISTING_FOUNDRY_ID="$(resolve_id "$FOUNDRY_ACCOUNT" "Microsoft.CognitiveServices/accounts")"
+if [ -z "$EXISTING_FOUNDRY_ID" ] && [[ "$FOUNDRY_PROJECT_ENDPOINT" =~ ^https://([a-zA-Z0-9-]+)\.services\.ai\.azure\.com/ ]]; then
+  INFERRED_F_NAME="${BASH_REMATCH[1]}"
+  EXISTING_FOUNDRY_ID="$(az resource list --name "$INFERRED_F_NAME" --resource-type "Microsoft.CognitiveServices/accounts" --query "[?name=='$INFERRED_F_NAME'].id | [0]" -o tsv 2>/dev/null | tr -d '\r' || true)"
+fi
+EXISTING_OPENAI_ID="$(resolve_id "$OPENAI_ACCOUNT" "Microsoft.CognitiveServices/accounts")"
+PRESERVED_SITE_PW_HASH=""
 EXISTING_UAMI_ID=""
 if [ -n "$USER_ASSIGNED_IDENTITY" ]; then
   if [[ "$USER_ASSIGNED_IDENTITY" == /subscriptions/* ]]; then
@@ -329,6 +375,39 @@ RG_EXISTS="$(az group exists -n "$RESOURCE_GROUP" 2>/dev/null | tr -d '\r' || ec
 EXISTING_SITE_JSON=""
 if [ "$RG_EXISTS" = "true" ]; then
   EXISTING_SITE_JSON="$(az resource show --ids "$WEBAPP_ARM_ID" --api-version 2023-12-01 -o json 2>/dev/null || echo "")"
+fi
+if [ -n "$EXISTING_SITE_JSON" ] && [ -n "$EXISTING_PLAN_ID" ]; then
+  CUR_SITE_PLAN="$(az resource show --ids "$WEBAPP_ARM_ID" --api-version 2023-12-01 --query properties.serverFarmId -o tsv 2>/dev/null | tr -d '\r' || true)"
+  if [ -n "$CUR_SITE_PLAN" ] && [ "${CUR_SITE_PLAN,,}" != "${EXISTING_PLAN_ID,,}" ]; then
+    CUR_PLAN_RG="$(printf '%s' "$CUR_SITE_PLAN" | cut -d'/' -f5)"
+    NEW_PLAN_RG="$(printf '%s' "$EXISTING_PLAN_ID" | cut -d'/' -f5)"
+    if [ "${CUR_PLAN_RG,,}" != "${NEW_PLAN_RG,,}" ]; then
+      if [ "$RECREATE_ON_PLAN_CHANGE" -ne 1 ]; then
+        echo "[ERROR] Existing Web App '$NAME' is hosted on '$CUR_SITE_PLAN' (RG '$CUR_PLAN_RG'), which is in a different webspace than target shared plan '$EXISTING_PLAN_ID' (RG '$NEW_PLAN_RG'). Re-run with --recreate-on-plan-change (or set recreateOnPlanChange=true in deploy.config.json)." >&2
+        exit 1
+      fi
+      echo "==> Migrating Web App '$NAME' across webspaces ('$CUR_PLAN_RG' -> '$NEW_PLAN_RG' shared plan)..."
+      if [ "$ROTATE_PASSWORD" -eq 0 ] && [ -z "$ADMIN_PASSWORD" ] && [ -z "$ADMIN_PASSWORD_HASH" ]; then
+        CAND_HASH="$(az rest --method post --url "https://management.azure.com${WEBAPP_ARM_ID}/config/appsettings/list?api-version=2023-12-01" --query "properties.ARMBACKUP_AUTH_PASSWORD_HASH" -o tsv 2>/dev/null | tr -d '\r' || true)"
+        if [[ "$CAND_HASH" == scrypt:* ]]; then
+          PRESERVED_SITE_PW_HASH="$CAND_HASH"
+          echo "    Preserved existing ARMBACKUP_AUTH_PASSWORD_HASH across plan migration."
+        fi
+      fi
+      if [ "$WHAT_IF_ONLY" -eq 0 ]; then
+        while IFS= read -r stale_pe_id; do
+          [ -z "$stale_pe_id" ] && continue
+          echo "    Removing legacy Web App Private Endpoint '$stale_pe_id' before recreating '$NAME'..."
+          az network private-endpoint delete --ids "$stale_pe_id" -o none 2>/dev/null || true
+        done < <(az network private-endpoint list -g "$RESOURCE_GROUP" --query "[?privateLinkServiceConnections[?to_lower(privateLinkServiceId)=='${WEBAPP_ARM_ID,,}']].id" -o tsv 2>/dev/null | tr -d '\r' || true)
+        az webapp delete -g "$RESOURCE_GROUP" -n "$NAME" --keep-empty-plan -o none
+        sleep 5
+      else
+        echo "    [--what-if] Would delete existing Web App '$NAME' on '$CUR_PLAN_RG' so it can be recreated on shared plan '$EXISTING_PLAN_ID'."
+      fi
+      EXISTING_SITE_JSON=""
+    fi
+  fi
 fi
 if [ -n "$EXISTING_SITE_JSON" ]; then
   echo "==> Existing Web App '$NAME' detected; resuming idempotently."
@@ -501,7 +580,13 @@ if [ "$AUTH_PROVIDER" = "password" ]; then
     fi
   else
     if [ -z "$ADMIN_PASSWORD" ]; then
-      EFFECTIVE_PW_HASH="${ADMIN_PASSWORD_HASH:-$DEFAULT_ADMIN_PW_HASH}"
+      if [ -n "$ADMIN_PASSWORD_HASH" ]; then
+        EFFECTIVE_PW_HASH="$ADMIN_PASSWORD_HASH"
+      elif [ -n "$PRESERVED_SITE_PW_HASH" ]; then
+        EFFECTIVE_PW_HASH="$PRESERVED_SITE_PW_HASH"
+      else
+        EFFECTIVE_PW_HASH="$DEFAULT_ADMIN_PW_HASH"
+      fi
     fi
     echo "==> Sign-in configured via App Settings directly (user='$ADMIN_USERNAME', Key Vault secret disabled)."
   fi
@@ -586,9 +671,13 @@ if [ -n "$PE_SUBNET_ID" ] && [ -n "$PY_HELPER" ]; then
   eval "$(printf '%s' "$ALL_PES_JSON" | "$PY_HELPER" -c '
 import json, shlex, sys
 target = sys.argv[1].lower()
+pe_subnet = sys.argv[2].lower()
 pes = json.load(sys.stdin) or []
 found_id, found_rg, found_name = "", "", ""
 for pe in pes:
+    sbn = str((pe.get("subnet") or {}).get("id") or "").lower()
+    if pe_subnet and sbn and sbn != pe_subnet:
+        continue
     if pe.get("provisioningState") == "Succeeded":
         for c in (pe.get("privateLinkServiceConnections") or []) + (pe.get("manualPrivateLinkServiceConnections") or []):
             if str(c.get("privateLinkServiceId") or "").lower() == target and "sites" in [str(g).lower() for g in (c.get("groupIds") or [])]:
@@ -599,7 +688,7 @@ for pe in pes:
 print(f"PRE_EXISTING_WEBAPP_PE_ID={shlex.quote(found_id)}")
 print(f"PRE_EXISTING_WEBAPP_PE_RG={shlex.quote(found_rg)}")
 print(f"PRE_EXISTING_WEBAPP_PE_NAME={shlex.quote(found_name)}")
-' "$WEBAPP_ARM_ID")"
+' "$WEBAPP_ARM_ID" "$PE_SUBNET_ID")"
   if [ -n "$PRE_EXISTING_WEBAPP_PE_ID" ]; then
     DNS_GRP_CNT="$(az network private-endpoint dns-zone-group list -g "$PRE_EXISTING_WEBAPP_PE_RG" --endpoint-name "$PRE_EXISTING_WEBAPP_PE_NAME" --query "length(@)" -o tsv 2>/dev/null | tr -d '\r' || echo "0")"
     if [ "${DNS_GRP_CNT:-0}" != "0" ] || [ -z "$SITES_DNS_ID" ]; then
@@ -690,7 +779,8 @@ fi
   "$VNET_SUBNET_ID" "$VNET_ROUTE_ALL" "$PE_SUBNET_ID" "$PE_RESOURCE_GROUP" "$DEPLOY_WEBAPP_PE" "$CREATE_KV_PE" \
   "$SITES_DNS_ID" "$BLOB_DNS_ID" "$VAULT_DNS_ID" \
   "$DO_RBAC" "$RESOURCE_SCOPED_RBAC" "$SKIP_DIAG_SETTINGS" "$USE_KV_SECRET" "$EFFECTIVE_PW_HASH" \
-  "$MANAGED_IDENTITY_NAME" "$EXISTING_UAMI_ID" "$ADDITIONAL_UAMI_IDS_JSON" "$UAMI_CLIENT_ID" "$UAMI_PRINCIPAL_ID" <<'PY'
+  "$MANAGED_IDENTITY_NAME" "$EXISTING_UAMI_ID" "$ADDITIONAL_UAMI_IDS_JSON" "$UAMI_CLIENT_ID" "$UAMI_PRINCIPAL_ID" \
+  "$FOUNDRY_PROJECT_ENDPOINT" "$FOUNDRY_MODEL" "$FOUNDRY_AGENT_NAME" "$FOUNDRY_MEMORY_STORE" <<'PY'
 import json, sys
 a = sys.argv[1:]
 out_path = a[0]
@@ -748,6 +838,10 @@ params = {
         "logRuleId": {"value": a[30]},
         "logEndpoint": {"value": a[31]},
         "logStream": {"value": a[32]},
+        "foundryProjectEndpoint": {"value": a[52]},
+        "foundryModel": {"value": a[53] or "gpt-4.1"},
+        "foundryAgentName": {"value": a[54] or "armbackup-restore-agent"},
+        "foundryMemoryStore": {"value": a[55]},
         "vnetIntegrationSubnetId": {"value": a[33]},
         "vnetRouteAllEnabled": {"value": b(a[34])},
         "privateEndpointSubnetId": {"value": a[35]},
@@ -850,6 +944,14 @@ PY
     exit 1
   fi
   echo "    Verified App Service network rules: PublicNetworkAccess=Enabled (select networks & IPs), Allowed=$NORM_CIDRS_LIST, Unmatched=Deny. Proceeding to deployment."
+elif [ "$FINAL_PUBLIC_ACCESS" = "Enabled" ] && [ "$ARM_PUBLIC_ACCESS" = "Disabled" ]; then
+  echo "==> Configuring App Service Public Network Access -> 'Enabled' (Unmatched=Allow)..."
+  OPEN_DEV_JSON="$(mktemp)"
+  cat > "$OPEN_DEV_JSON" <<JSON
+{"location":"$LOCATION","properties":{"publicNetworkAccess":"Enabled","siteConfig":{"publicNetworkAccess":"Enabled","ipSecurityRestrictions":[],"ipSecurityRestrictionsDefaultAction":"Allow","scmIpSecurityRestrictions":[],"scmIpSecurityRestrictionsDefaultAction":"Allow","scmIpSecurityRestrictionsUseMain":false}}}
+JSON
+  az rest --method patch --url "https://management.azure.com${WEBAPP_ARM_ID}?api-version=2023-12-01" --body "@$OPEN_DEV_JSON" -o none
+  rm -f "$OPEN_DEV_JSON"
 fi
 
 SCM_HOST="${WEBAPP_HOST%%.*}.scm.${WEBAPP_HOST#*.}"
@@ -861,8 +963,29 @@ if [ "$GENERATED_PASSWORD" -eq 1 ]; then
   fi
 fi
 
+if [ "$DO_RBAC" = "true" ] && [ -n "$EXISTING_FOUNDRY_ID" ] && [ "$ENSURE_FOUNDRY_DEPLOYMENT" = "true" ] && [ -n "$FOUNDRY_MODEL" ]; then
+  F_RG="$(printf '%s' "$EXISTING_FOUNDRY_ID" | cut -d'/' -f5)"
+  F_NAME="$(printf '%s' "$EXISTING_FOUNDRY_ID" | awk -F'/' '{print $NF}')"
+  HAS_F_MODEL="$(az cognitiveservices account deployment list -g "$F_RG" -n "$F_NAME" --query "length([?to_lower(name)=='${FOUNDRY_MODEL,,}'])" -o tsv 2>/dev/null | tr -d '\r' || echo "0")"
+  if [ "${HAS_F_MODEL:-0}" = "0" ]; then
+    echo "==> Deploying model '$FOUNDRY_MODEL' onto shared Microsoft Foundry account '$F_NAME'..."
+    for sku_try in GlobalStandard DataZoneStandard Standard; do
+      for ver_try in 2025-04-14 2024-11-20 2024-08-06; do
+        if az cognitiveservices account deployment create -g "$F_RG" -n "$F_NAME" \
+          --deployment-name "$FOUNDRY_MODEL" --model-name "$FOUNDRY_MODEL" --model-version "$ver_try" \
+          --model-format OpenAI --sku-capacity 50 --sku-name "$sku_try" -o none 2>/dev/null; then
+          echo "    Deployed '$FOUNDRY_MODEL' ($ver_try, $sku_try) on '$F_NAME'."
+          HAS_F_MODEL="1"
+          break
+        fi
+      done
+      [ "${HAS_F_MODEL:-0}" != "0" ] && break
+    done
+  fi
+fi
+
 if [ "$DO_RBAC" = "true" ]; then
-  echo "==> Granting Subscription Reader (+ optional Contributor) RBAC..."
+  echo "==> Granting Subscription, Storage & Microsoft Foundry RBAC to User Assigned Managed Identity..."
   az role assignment create \
     --assignee-object-id "$PRINCIPAL_ID" \
     --assignee-principal-type ServicePrincipal \
@@ -874,6 +997,16 @@ if [ "$DO_RBAC" = "true" ]; then
       --assignee-principal-type ServicePrincipal \
       --role "b24988ac-6180-42a0-ab88-20f7382dd24c" \
       --scope "/subscriptions/$TARGET_SUBSCRIPTION_ID" -o none 2>/dev/null || true
+  fi
+  if [ -n "$EXISTING_FOUNDRY_ID" ]; then
+    az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal \
+      --role "53ca6127-db72-4b80-b1b0-d745d6d5456d" --scope "$EXISTING_FOUNDRY_ID" -o none 2>/dev/null || true
+    az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal \
+      --role "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd" --scope "$EXISTING_FOUNDRY_ID" -o none 2>/dev/null || true
+  fi
+  if [ -n "$EXISTING_OPENAI_ID" ]; then
+    az role assignment create --assignee-object-id "$PRINCIPAL_ID" --assignee-principal-type ServicePrincipal \
+      --role "5e0bd9bd-7b93-4f28-af87-19fc36ad61bd" --scope "$EXISTING_OPENAI_ID" -o none 2>/dev/null || true
   fi
 fi
 
@@ -1092,6 +1225,33 @@ echo "  UAMI Resource:   $MI_RESOURCE_ID"
 echo "  UAMI Client ID:  $MI_CLIENT_ID (used for all ARM, Storage & Monitor API calls)"
 echo "  UAMI Object ID:  $PRINCIPAL_ID"
 echo "  Storage:         $STORAGE_NAME (PublicNetworkAccess=Disabled; container='$STORAGE_CONTAINER' initialized by App Service Startup code)"
+[ -n "$FOUNDRY_PROJECT_ENDPOINT" ] && echo "  Foundry Agent:   $FOUNDRY_PROJECT_ENDPOINT (model='$FOUNDRY_MODEL', agent='$FOUNDRY_AGENT_NAME')"
+if [ "$CLEANUP_LEGACY_STANDALONE" -eq 1 ] && [ -n "$EXISTING_PLAN_ID" ] && [ -n "$PE_SUBNET_ID" ]; then
+  echo "==> Cleaning up obsolete standalone resources in '$RESOURCE_GROUP'..."
+  for old_pe in $(az network private-endpoint list -g "$RESOURCE_GROUP" --query "[?to_lower(subnet.id)!='${PE_SUBNET_ID,,}'].id" -o tsv 2>/dev/null | tr -d '\r' || true); do
+    [ -n "$old_pe" ] && az network private-endpoint delete --ids "$old_pe" -o none 2>/dev/null || true
+  done
+  for old_kv in $(az keyvault list -g "$RESOURCE_GROUP" --query "[].name" -o tsv 2>/dev/null | tr -d '\r' || true); do
+    [ -n "$old_kv" ] && az keyvault delete -g "$RESOURCE_GROUP" -n "$old_kv" -o none 2>/dev/null || true
+  done
+  for old_asp in $(az appservice plan list -g "$RESOURCE_GROUP" --query "[?to_lower(id)!='${EXISTING_PLAN_ID,,}' && numberOfSites==\`0\`].id" -o tsv 2>/dev/null | tr -d '\r' || true); do
+    [ -n "$old_asp" ] && az appservice plan delete --ids "$old_asp" --yes -o none 2>/dev/null || true
+  done
+  for old_zone in $(az network private-dns zone list -g "$RESOURCE_GROUP" --query "[].name" -o tsv 2>/dev/null | tr -d '\r' || true); do
+    [ -z "$old_zone" ] && continue
+    for old_lnk in $(az network private-dns link vnet list -g "$RESOURCE_GROUP" -z "$old_zone" --query "[].name" -o tsv 2>/dev/null | tr -d '\r' || true); do
+      [ -n "$old_lnk" ] && az network private-dns link vnet delete -g "$RESOURCE_GROUP" -z "$old_zone" -n "$old_lnk" --yes -o none 2>/dev/null || true
+    done
+    az network private-dns zone delete -g "$RESOURCE_GROUP" -n "$old_zone" --yes -o none 2>/dev/null || true
+  done
+  SHARED_VNET_ID="${PE_SUBNET_ID%%/subnets/*}"
+  for old_vnet in $(az network vnet list -g "$RESOURCE_GROUP" --query "[?to_lower(id)!='${SHARED_VNET_ID,,}'].id" -o tsv 2>/dev/null | tr -d '\r' || true); do
+    [ -n "$old_vnet" ] && az network vnet delete --ids "$old_vnet" -o none 2>/dev/null || true
+  done
+  for old_nsg in $(az network nsg list -g "$RESOURCE_GROUP" --query "[?length(subnets || \`[]\`)==\`0\` && length(networkInterfaces || \`[]\`)==\`0\`].id" -o tsv 2>/dev/null | tr -d '\r' || true); do
+    [ -n "$old_nsg" ] && az network nsg delete --ids "$old_nsg" -o none 2>/dev/null || true
+  done
+fi
 if [ "$USE_KV_SECRET" = "true" ]; then
   echo "  Sign-in:         $ADMIN_USERNAME / Key Vault secret '$KV_SECRET' in '$KV_NAME'"
 else

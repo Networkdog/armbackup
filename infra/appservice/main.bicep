@@ -142,6 +142,18 @@ param logEndpoint string = ''
 @description('Optional DCR stream name (e.g. Custom-ArmBackup_CL or Custom-ArmBackup).')
 param logStream string = ''
 
+@description('Optional Microsoft Foundry Project endpoint URL (https://<account>.services.ai.azure.com/api/projects/<project>) for RestoreAgentOrchestrator.')
+param foundryProjectEndpoint string = ''
+
+@description('Model deployment name inside Microsoft Foundry for RestoreAgentOrchestrator.')
+param foundryModel string = 'gpt-4.1'
+
+@description('Prompt Agent name inside Microsoft Foundry Project for RestoreAgentOrchestrator.')
+param foundryAgentName string = 'armbackup-restore-agent'
+
+@description('Optional Microsoft Foundry memory store name for memory_search_preview.')
+param foundryMemoryStore string = ''
+
 @description('Optional VNet subnet resource ID for regional VNet integration (required when Storage or Key Vault is private).')
 param vnetIntegrationSubnetId string = ''
 
@@ -221,8 +233,8 @@ var hasExistingUami = !empty(existingManagedIdentityId)
 var createUami = !hasExistingUami
 var defaultUamiName = take(
   startsWith(toLower(webAppName), 'app-')
-    ? 'id-${substring(webAppName, 4)}'
-    : (startsWith(toLower(webAppName), 'as-') ? 'id-${substring(webAppName, 3)}' : 'id-${webAppName}'),
+    ? 'umi-${substring(webAppName, 4)}'
+    : (startsWith(toLower(webAppName), 'as-') ? 'umi-${substring(webAppName, 3)}' : 'umi-${webAppName}'),
   128
 )
 var effectiveUamiName = !empty(managedIdentityName) ? managedIdentityName : defaultUamiName
@@ -407,6 +419,15 @@ var logAppSettings = !hasCustomDcrLogging ? [] : concat(
   empty(logStream) ? [] : [ { name: 'ARMBACKUP_LOG_STREAM', value: logStream } ]
 )
 
+var foundryAppSettings = empty(foundryProjectEndpoint) ? [] : concat(
+  [
+    { name: 'ARMBACKUP_FOUNDRY_PROJECT_ENDPOINT', value: foundryProjectEndpoint }
+    { name: 'ARMBACKUP_FOUNDRY_MODEL', value: empty(foundryModel) ? 'gpt-4.1' : foundryModel }
+    { name: 'ARMBACKUP_FOUNDRY_AGENT_NAME', value: empty(foundryAgentName) ? 'armbackup-restore-agent' : foundryAgentName }
+  ],
+  empty(foundryMemoryStore) ? [] : [ { name: 'ARMBACKUP_FOUNDRY_MEMORY_STORE', value: foundryMemoryStore } ]
+)
+
 var restrictInboundIps = webAppPublicNetworkAccess == 'Disabled' || !empty(allowedIpCidrs)
 var inboundIpRules = [for (cidr, idx) in allowedIpCidrs: {
   name: 'allow-client-${idx + 1}'
@@ -461,7 +482,8 @@ resource webApp 'Microsoft.Web/sites@2023-12-01' = {
           }
         ],
         authAppSettings,
-        logAppSettings
+        logAppSettings,
+        foundryAppSettings
       )
     }
   }

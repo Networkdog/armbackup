@@ -66,6 +66,44 @@ def error_code(response: requests.Response) -> str:
     return error_meta(response)[0]
 
 
+def error_sub_codes(response: requests.Response) -> tuple[str, ...]:
+    try:
+        data = response.json()
+    except ValueError:
+        return ()
+    err = data.get("error") if isinstance(data, dict) else None
+    if not isinstance(err, dict):
+        return ()
+    collected: list[str] = []
+    details = err.get("details")
+    if isinstance(details, list):
+        for item in details[:8]:
+            if not isinstance(item, dict):
+                continue
+            sub_code = item.get("code")
+            if not (isinstance(sub_code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", sub_code)):
+                continue
+            sub_target = item.get("target")
+            clean_target = ""
+            if isinstance(sub_target, str) and sub_target:
+                candidate = sub_target.rstrip("/").rsplit("/", 1)[-1] if "/" in sub_target else sub_target
+                if _SAFE_TARGET_RE.fullmatch(candidate):
+                    clean_target = candidate
+            entry = f"{sub_code} ({clean_target})" if clean_target else sub_code
+            if entry not in collected:
+                collected.append(entry)
+    inner = err.get("innererror")
+    if isinstance(inner, dict):
+        inner_code = inner.get("code")
+        if (
+            isinstance(inner_code, str)
+            and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", inner_code)
+            and inner_code not in collected
+        ):
+            collected.append(inner_code)
+    return tuple(collected[:5])
+
+
 def retry_delay(value: str | None, attempt: int) -> float:
     if value:
         try:
@@ -127,6 +165,8 @@ class ArmClient:
                     code,
                     target=target,
                     supported_api_versions=supported_vers,
+                    sub_codes=error_sub_codes(response),
+                    method=method,
                 )
             return response
         raise BackupError("ARM retry loop exhausted")
@@ -168,7 +208,15 @@ class ArmClient:
                 data = self._object(response)
                 status = data.get("status")
                 if status in {"Failed", "Canceled", "Cancelled"}:
-                    raise BackupError(f"ARM operation ended with status: {status}")
+                    err_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
+                    raw_code = err_obj.get("code", "")
+                    safe_code = (
+                        raw_code
+                        if isinstance(raw_code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", raw_code)
+                        else ""
+                    )
+                    suffix = f" ({safe_code})" if safe_code else ""
+                    raise BackupError(f"ARM operation ended with status: {status}{suffix}")
                 if status == "Succeeded":
                     if not result_url:
                         return data

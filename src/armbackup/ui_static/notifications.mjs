@@ -1,3 +1,5 @@
+import { openStandaloneIssueDialog } from "./issue-diagnostics.mjs";
+
 const LEVELS = {
   info: { icon: "info", label: "정보", ttl: 6000 },
   success: { icon: "check", label: "완료", ttl: 6000 },
@@ -15,7 +17,10 @@ const clock = (time) => new Date(time).toLocaleTimeString("en-GB");
 
 // Every message that is not part of the page content goes through one notifier:
 // popups in the top-right corner that expire after a few seconds, plus a bell list that keeps them.
-export function createNotifications(doc = document, { now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+export function createNotifications(
+  doc = document,
+  { now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout, onDetail = null } = {},
+) {
   const region = doc.querySelector("#notification-region");
   const bell = doc.querySelector("#notification-bell");
   const badge = doc.querySelector("#notification-count");
@@ -27,9 +32,51 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
   const dismissedErrors = new Set();
   const history = [];
   let unread = 0;
+  let detailHandler = onDetail;
+
+  function canShowDetail(item) {
+    if (!item || item.details === false || item.level === "progress") return false;
+    if (!detailHandler && !doc.querySelector?.("#app-dialog")) return false;
+    return Boolean(item.details || item.level === "error" || item.level === "warning");
+  }
+  function openDetail(item, source, triggerEl) {
+    if (panel && !panel.hidden && source === "history") {
+      panel.hidden = true;
+      bell?.setAttribute("aria-expanded", "false");
+    }
+    const payload = {
+      key: item.key || "",
+      level: item.level,
+      message: item.message,
+      at: item.at,
+      details: item.details && typeof item.details === "object" ? item.details : null,
+      actions: item.actions || [],
+      source,
+      trigger: source === "history" ? (bell || triggerEl) : triggerEl,
+    };
+    if (typeof detailHandler === "function") {
+      detailHandler(payload);
+      return;
+    }
+    openStandaloneIssueDialog(doc, payload);
+  }
+  function makeDetailButton(item, source, onBeforeOpen = null) {
+    const btn = doc.createElement("button");
+    btn.className = "button small notification-detail";
+    btn.type = "button";
+    btn.textContent = "자세히";
+    const headline = String(item.message || "").split("\n")[0].trim().slice(0, 48);
+    btn.setAttribute("aria-label", headline ? `자세히 · ${headline} 원인 및 트러블슈팅 안내` : "자세히 · 원인 및 트러블슈팅 안내 보기");
+    btn.addEventListener("click", () => {
+      onBeforeOpen?.();
+      openDetail(item, source, btn);
+    });
+    return btn;
+  }
 
   function lift() {
-    if (typeof region.showPopover !== "function" || !doc.querySelector("dialog[open]")) return;
+    const openDialog = doc.querySelector?.("dialog[open]");
+    if (typeof region.showPopover !== "function" || !openDialog || openDialog.dataset?.modalKind === "issue-detail") return;
     try { region.hidePopover(); region.showPopover(); } catch { /* the region is already on top */ }
   }
   function renderBadge() {
@@ -53,17 +100,30 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
       text.textContent = item.message;
       const time = doc.createElement("time");
       time.textContent = `${LEVELS[item.level].label} · ${clock(item.at)}`;
-      body.append(text, time);
+      if (canShowDetail(item)) {
+        const foot = doc.createElement("span");
+        foot.className = "notification-item-foot";
+        foot.append(time, makeDetailButton(item, "history"));
+        body.append(text, foot);
+      } else {
+        body.append(text, time);
+      }
       row.append(mark, body);
       return row;
     }) : [Object.assign(doc.createElement("li"), { className: "notification-empty", textContent: "새 알림이 없습니다." })]));
     if (clearButton) clearButton.disabled = history.length === 0;
   }
-  function record(level, message) {
+  function record(entry, skipUnread = false) {
+    const { key, level, message, at, details, actions } = entry;
     if (level === "progress") return;
-    history.unshift({ level, message, at: now() });
+    if (key && history[0]?.key === key && history[0]?.level === level) {
+      history[0] = { key, level, message, at, details, actions };
+      renderHistory();
+      return;
+    }
+    history.unshift({ key, level, message, at, details, actions });
     history.length = Math.min(history.length, HISTORY_LIMIT);
-    if (panel?.hidden !== false) unread++;
+    if (!skipUnread && panel?.hidden !== false) unread++;
     renderBadge();
     renderHistory();
   }
@@ -91,7 +151,8 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
     text.className = "notification-text";
     text.textContent = message;
     body.append(text);
-    if (actions.length) {
+    const showDetail = canShowDetail(entry);
+    if (actions.length || showDetail) {
       const row = doc.createElement("div");
       row.className = "notification-actions";
       row.append(...actions.map((action) => {
@@ -110,6 +171,9 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
         }
         return control;
       }));
+      if (showDetail) {
+        row.append(makeDetailButton(entry, "popup", () => clearTimer(entry.timer)));
+      }
       body.append(row);
     }
     const close = doc.createElement("button");
@@ -128,25 +192,44 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
     return element;
   }
 
-  function notify({ key, level = "info", message, actions = [], ttl, dedupe = false }) {
+  function notify({ key, level = "info", message, actions = [], details = null, ttl, dedupe = false }) {
     const text = String(message ?? "").trim();
     if (!text) return null;
+    const explicitKey = Boolean(key);
     const id = key || `${level}:${text}`;
     const current = shown.get(id);
     const sameActions = current
       && current.actions.length === actions.length
       && current.actions.every((item, idx) => item.label === actions[idx]?.label && item.href === actions[idx]?.href);
     if (current && current.message === text && current.level === level && sameActions) {
-        if (!dedupe && level !== "progress") arm(current);
+      if (details !== null) {
+        current.details = details;
+        if (explicitKey && history[0]?.key === id && history[0]?.level === level) {
+          history[0].details = details;
+          renderHistory();
+        }
+      }
+      if (!dedupe && level !== "progress") arm(current);
       return id;
     }
     const last = quiet.get(id);
     if (dedupe && !current && last && last.message === text && now() - last.at < QUIET_MS) return id;
+    const replacingSameKeyLevel = Boolean(explicitKey && current && current.level === level);
     if (current) remove(current);
-    const entry = { key: id, level, message: text, actions, ttl: ttl ?? LEVELS[level].ttl, timer: null };
+    const entry = {
+      key: id,
+      explicitKey,
+      level,
+      message: text,
+      actions,
+      details,
+      at: now(),
+      ttl: ttl ?? LEVELS[level].ttl,
+      timer: null,
+    };
     entry.element = build(entry);
     shown.set(id, entry);
-    quiet.set(id, { message: text, at: now() });
+    quiet.set(id, { message: text, at: entry.at });
     region.append(entry.element);
     while (shown.size > MAX_VISIBLE) {
       const oldest = [...shown.values()].find((item) => item.level !== "progress" && item !== entry);
@@ -154,7 +237,7 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
       remove(oldest);
     }
     arm(entry);
-    record(level, text);
+    record(entry, replacingSameKeyLevel);
     lift();
     return id;
   }
@@ -169,7 +252,12 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
       element.querySelectorAll("br").forEach((lineBreak) => lineBreak.replaceWith("\n"));
       const message = element.textContent.split("\n").map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
       element.remove();
-      notify({ level, message, dedupe: true });
+      notify({
+        level,
+        message,
+        dedupe: true,
+        ...(level === "error" || level === "warning" ? { details: { kind: "adopted-notice" } } : {}),
+      });
     }
   }
   function watch(root) {
@@ -207,11 +295,20 @@ export function createNotifications(doc = document, { now = () => Date.now(), se
 
   return {
     notify, dismiss, adopt, watch,
+    setDetailHandler(handler) {
+      detailHandler = handler;
+      for (const entry of shown.values()) {
+        const nextElement = build(entry);
+        entry.element.replaceWith?.(nextElement);
+        entry.element = nextElement;
+      }
+      renderHistory();
+    },
     get open() { return [...shown.values()].some((entry) => entry.level === "error"); },
     // The recovery API the error screens already use: literal text plus optional actions.
-    show(message, recovery = [], { background = false } = {}) {
+    show(message, recovery = [], { background = false, details = null, key } = {}) {
       if (background && dismissedErrors.has(message)) return;
-      notify({ level: "error", message, actions: recovery, dedupe: background });
+      notify({ key, level: "error", message, actions: recovery, details, dedupe: background });
     },
     clear() {
       dismissedErrors.clear();

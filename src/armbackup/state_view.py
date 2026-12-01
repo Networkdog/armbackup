@@ -17,6 +17,7 @@ from armbackup.contracts import (
     digest,
     encode_json,
     object_value,
+    safe_error_diagnostics,
     utc_now,
 )
 
@@ -336,10 +337,16 @@ class StateRefresher:
             raise BackupError(f"State view rebuild exhausted retries: {last_reason}")
         except Exception as exc:
             LOGGER.exception("State view background refresh failed")
+            safe_msg = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
             with self.lock:
                 self.failed_at = time.monotonic()
-                self.record.update({"status": "Failed", "finishedAt": utc_now(),
-                                    "error": str(exc), "errorCode": type(exc).__name__})
+                self.record.update({
+                    "status": "Failed",
+                    "finishedAt": utc_now(),
+                    "error": safe_msg,
+                    "errorCode": type(exc).__name__,
+                    "diagnostics": safe_error_diagnostics(exc, operation="state-refresh"),
+                })
             raise
 
     def status(self, identifier: str, *, include_state: bool = True) -> JsonObject:

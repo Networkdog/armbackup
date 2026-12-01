@@ -831,9 +831,9 @@ try {
     if ($LASTEXITCODE -eq 0 -and $git -match '^[0-9a-f]{40}$') { $sha = $git }
     $python = Join-Path $root '.venv\Scripts\python.exe'
     if (-not (Test-Path $python)) { $python = 'python' }
-    $zip = Join-Path $root ('dist\deploy-' + (Get-Date -Format 'yyyyMMddHHmmss') + '.zip')
+    $zip = Join-Path $root ('artifacts\bundles\deploy-' + (Get-Date -Format 'yyyyMMddHHmmss') + '.zip')
     Invoke-Change "Package and zip-deploy $zip" {
-      New-Item -ItemType Directory -Force -Path (Join-Path $root 'dist') | Out-Null
+      New-Item -ItemType Directory -Force -Path (Join-Path $root 'artifacts\bundles') | Out-Null
       $env:ARMBACKUP_DEPLOY_CONFIG = Get-Content -Raw -Path $deployConfig
       if ($sha) { $env:GITHUB_SHA = $sha } else { Remove-Item Env:GITHUB_SHA -ErrorAction SilentlyContinue }
       & $python (Join-Path $root 'scripts\package_appservice.py') --output $zip
