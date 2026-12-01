@@ -74,3 +74,43 @@ test("save-only remains one policy operation and never starts a backup", async (
   assert.equal(h.calls[0].action, "policy");
   assert.match(h.notifications[0], /대상 정책/);
 });
+
+test("partial backup success keeps captured resources and surfaces warning notice with failed item details", async () => {
+  const recorded = [];
+  const context = vm.createContext({
+    state: { policy: { ...policy }, workspace: { scope: "/subscriptions/sub-1" } },
+    ui: { policy: structuredClone(policy), busy: false, stale: false, page: "settings" },
+    ConsoleError, clone: structuredClone, historyCache: {}, JSON, Date,
+    render() {}, renderOperation() {}, renderSettings() {},
+    date: () => "now", archiveLabel: () => "Azure Blob",
+    toast: (text, level = "success", details = null) => recorded.push({ text, level, details }),
+    refresh: async () => {},
+    api: {
+      async operation(_action, _payload, onProgress) {
+        const job = {
+          id: "job-partial",
+          policySaved: true,
+          savedPolicy: structuredClone(policy),
+          result: {
+            status: "Captured",
+            partial: true,
+            capturedCount: 9,
+            failedCount: 1,
+            captureFailures: [{ id: "/subscriptions/sub-1/resourceGroups/rg-1/providers/Microsoft.Compute/virtualMachines/vm-denied", error: "ARM HTTP 403: AuthorizationFailed" }],
+          },
+        };
+        onProgress(job);
+        return job;
+      },
+    },
+  });
+  vm.runInContext(section("async function operation(", "function renderStatus()"), context);
+  vm.runInContext(section("async function action(", 'document.addEventListener("click"'), context);
+  await context.action("save-backup", {});
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].level, "warning");
+  assert.match(recorded[0].text, /9개 관리 형상을 Azure Blob에 백업했습니다 · 1개 항목은 오류로 제외/);
+  assert.equal(recorded[0].details?.kind, "backup-partial");
+  assert.equal(recorded[0].details?.failedCount, 1);
+});
+

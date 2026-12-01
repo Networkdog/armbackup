@@ -3,7 +3,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from armbackup.comparison import TYPE_LABELS, compare, configuration
-from armbackup.contracts import BackupError, JsonObject, digest, encode_json, object_value
+from armbackup.contracts import (
+    BackupError,
+    JsonObject,
+    digest,
+    encode_json,
+    is_in_progress_provisioning,
+    object_value,
+)
 from armbackup.resource_profiles import snapshot_tags
 
 
@@ -83,7 +90,7 @@ def history_records(runs: list[JsonObject]) -> JsonObject:
             valid_current = True
             try:
                 configuration(envelope["raw"], envelope["resourceType"])
-                if envelope["raw"].get("properties", {}).get("provisioningState") not in {None, "Succeeded"}:
+                if is_in_progress_provisioning(envelope["raw"].get("properties", {}).get("provisioningState")):
                     raise BackupError("History snapshot captured unstable provisioning")
             except BackupError as exc:
                 valid_current = False

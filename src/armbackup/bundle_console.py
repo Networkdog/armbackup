@@ -90,6 +90,8 @@ class BundleConsole:
             observed = self.console.observe(resource, self.config.api_version(resource.type),
                                             require_ownership=self.config.inventory_scope == "lab")
             if observed["status"] != "present":
+                if self._official():
+                    continue
                 raise BackupError(f"{raw['name']}: current inventory is unconfirmed")
             envelopes.append({"resourceId": resource.id, "resourceType": resource.type,
                               "captureApiVersion": observed["apiVersion"],
@@ -153,6 +155,8 @@ class BundleConsole:
             resource_metadata={resource.id.lower(): {"tags": inventory[resource.id.lower()].get("tags", {}),
                                                      "ownershipParent": inventory[resource.id.lower()].get("ownershipParent", "")}
                                for resource in selected},
+            allow_partial=True,
+            required_any_ids={r.lower() for r in resources},
         )
         cap_failures = list(result.get("captureFailures") or [])
         disc_failures = list(result.get("discoveryFailures") or [])
@@ -172,8 +176,15 @@ class BundleConsole:
                 fname = str(first_f.get("id", "")).rsplit("/", 1)[-1] or "resource"
                 sample = f" ({len(cap_failures)} failed; first: {fname} — {first_f.get('error', '')})"
             raise BackupError(f"Bundle backup is incomplete; no complete restore source exists{sample}")
-        return {"status": "Captured", "runId": run_id, "capturedCount": result["capturedCount"],
-                "bundle": definition}
+        return {
+            "status": "Captured",
+            "partial": bool(cap_failures),
+            "runId": run_id,
+            "capturedCount": result["capturedCount"],
+            "failedCount": len(cap_failures),
+            "captureFailures": cap_failures[:25],
+            "bundle": definition,
+        }
 
     def _subscriptions(self) -> dict[str, JsonObject]:
         found: dict[str, JsonObject] = {}

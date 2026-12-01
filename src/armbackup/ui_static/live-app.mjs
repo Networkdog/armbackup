@@ -111,8 +111,8 @@ function heading(title, actions = "") {
 function restoreHeading() {
   return '<h1 class="sr-only">복원·복제</h1>';
 }
-function toast(message, level = "success") {
-  notifier.notify({ level, message });
+function toast(message, level = "success", details = null) {
+  notifier.notify({ level, message, details });
 }
 function showError(error, options = {}) {
   if (error !== viewError) viewError = null;
@@ -394,10 +394,21 @@ function notifyBundleJobCompleted(job) {
   const result = job?.result;
   if (!result) return;
   if (job.action === "bundle-backup") {
+    const failedCount = Number(result.failedCount || 0);
     notifier.notify({
       key: "bundle-done",
-      level: "success",
-      message: `묶음 백업 완료 (${result.capturedCount || 0}개 리소스) · ${result.runId}`,
+      level: failedCount > 0 ? "warning" : "success",
+      message: failedCount > 0
+        ? `묶음 백업 부분 완료 (${result.capturedCount || 0}개 보관 · ${failedCount}개 제외) · ${result.runId}`
+        : `묶음 백업 완료 (${result.capturedCount || 0}개 리소스) · ${result.runId}`,
+      details: failedCount > 0 ? {
+        kind: "backup-partial",
+        job,
+        capturedCount: result.capturedCount || 0,
+        failedCount,
+        captureFailures: result.captureFailures || [],
+        workspace: state?.workspace || null,
+      } : null,
     });
     return;
   }
@@ -523,7 +534,22 @@ function trackBackgroundJob(initialJob) {
         if (current.status === "Succeeded") notifyBundleJobCompleted(current);
         else if (current.status === "Failed") showError(jobFailureError(current));
       } else if (current.status === "Succeeded") {
-        toast(`${readableJob({ ...current, phase: "complete" })}`);
+        if (current.action === "backup" && current.result?.failedCount > 0) {
+          toast(
+            `${current.savePolicy ? "대상을 저장하고 " : ""}${current.result.capturedCount}개 형상을 백업했습니다 · ${current.result.failedCount}개 항목은 오류로 제외되었습니다.`,
+            "warning",
+            {
+              kind: "backup-partial",
+              job: current,
+              capturedCount: current.result.capturedCount,
+              failedCount: current.result.failedCount,
+              captureFailures: current.result.captureFailures || [],
+              workspace: state?.workspace || null,
+            },
+          );
+        } else {
+          toast(`${readableJob({ ...current, phase: "complete" })}`);
+        }
       } else if (current.status === "Failed") {
         showError(jobFailureError(current));
       }
@@ -1533,13 +1559,43 @@ async function action(name, target) {
     const job = await operation("backup", { label: `MSP manual · ${date(new Date().toISOString())}` });
     historyCache = null;
     await refresh("latest");
-    toast(`${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 보관하고 완료 표식·로그 전송을 확인했습니다.`);
+    if (job.result.failedCount > 0) {
+      toast(
+        `${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 백업했습니다 · ${job.result.failedCount}개 항목은 오류로 제외되었습니다.`,
+        "warning",
+        {
+          kind: "backup-partial",
+          job,
+          capturedCount: job.result.capturedCount,
+          failedCount: job.result.failedCount,
+          captureFailures: job.result.captureFailures || [],
+          workspace: state?.workspace || null,
+        },
+      );
+    } else {
+      toast(`${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 보관하고 완료 표식·로그 전송을 확인했습니다.`);
+    }
   }
   if (name === "save-backup") {
     const job = await operation("backup", { policy: clone(ui.policy), label: `MSP manual · ${date(new Date().toISOString())}` });
     historyCache = null;
     await refresh("latest");
-    toast(`대상을 저장하고 ${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 백업했습니다.`);
+    if (job.result.failedCount > 0) {
+      toast(
+        `대상을 저장하고 ${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 백업했습니다 · ${job.result.failedCount}개 항목은 오류로 제외되었습니다.`,
+        "warning",
+        {
+          kind: "backup-partial",
+          job,
+          capturedCount: job.result.capturedCount,
+          failedCount: job.result.failedCount,
+          captureFailures: job.result.captureFailures || [],
+          workspace: state?.workspace || null,
+        },
+      );
+    } else {
+      toast(`대상을 저장하고 ${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 백업했습니다.`);
+    }
   }
   if (name === "add-tag") {
     ui.policy.tags.push({ key: "", operator: "equals", value: "" });

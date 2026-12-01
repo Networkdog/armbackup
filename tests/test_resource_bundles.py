@@ -1085,3 +1085,110 @@ def test_restore_projection_silently_ignores_arm_expanded_created_and_changed_ti
     }
     assert restore_omissions(agw_raw, AGW) == []
 
+
+def test_subscription_backup_captures_failed_provisioning_resources_and_isolates_single_item_failures(console):
+    from armbackup.resource_profiles import FW_POLICY, VM, VMSS
+
+    lb, pool, pip = official_lb_policy(console)
+    # 1. Firewall Policy in Failed provisioningState (and child RuleCollectionGroup in Failed state) must be backed up.
+    fwp_id = f"/subscriptions/{SID}/resourceGroups/{GROUP}/providers/{FW_POLICY}/fwp-failed"
+    rcg_id = f"{fwp_id}/ruleCollectionGroups/DefaultNetworkRuleCollectionGroup"
+    console.arm.resources[fwp_id.lower()] = {
+        "id": fwp_id,
+        "name": "fwp-failed",
+        "type": FW_POLICY,
+        "location": "koreacentral",
+        "tags": {},
+        "properties": {
+            "provisioningState": "Failed",
+            "sku": {"tier": "Premium"},
+            "threatIntelMode": "Alert",
+            "ruleCollectionGroups": [{"id": rcg_id}],
+        },
+    }
+    console.arm.resources[rcg_id.lower()] = {
+        "id": rcg_id,
+        "name": "DefaultNetworkRuleCollectionGroup",
+        "type": f"{FW_POLICY}/rulecollectiongroups",
+        "properties": {"provisioningState": "Failed", "priority": 200, "ruleCollections": []},
+    }
+
+    # 2. Flexible VMSS without /extensions endpoint must not raise 404 during inventory().
+    vmss_id = f"/subscriptions/{SID}/resourceGroups/{GROUP}/providers/{VMSS}/vmss-flex"
+    console.arm.resources[vmss_id.lower()] = {
+        "id": vmss_id,
+        "name": "vmss-flex",
+        "type": VMSS,
+        "location": "koreacentral",
+        "tags": {},
+        "sku": {"name": "Standard_D2s_v5", "capacity": 1},
+        "properties": {"provisioningState": "Succeeded", "orchestrationMode": "Flexible"},
+    }
+
+    # 3. One broken/denied VM and one Updating AGW must NOT abort the healthy LB + Failed-state FirewallPolicy + VMSS!
+    denied_vm_id = f"/subscriptions/{SID}/resourceGroups/{GROUP}/providers/{VM}/vm-denied"
+    console.arm.resources[denied_vm_id.lower()] = {
+        "id": denied_vm_id,
+        "name": "vm-denied",
+        "type": VM,
+        "location": "koreacentral",
+        "tags": {},
+        "properties": {"provisioningState": "Succeeded"},
+    }
+    console.arm.denied.add(denied_vm_id.lower())
+
+    updating_agw = resource(AGW, "agw-updating", {
+        "provisioningState": "Updating",
+        "sku": {"name": "Standard_v2", "tier": "Standard_v2"},
+    })
+    console.arm.resources[updating_agw["id"].lower()] = updating_agw
+
+    original_pages = console.arm.pages
+
+    def pages_with_fwp_children(path, api):
+        if path.lower() == f"{fwp_id.lower()}/rulecollectiongroups":
+            yield copy.deepcopy(console.arm.resources[rcg_id.lower()])
+            return
+        if path.lower() == f"{vmss_id.lower()}/extensions":
+            raise ArmHttpError(404, "NotFound")
+        if path.lower() == f"{denied_vm_id.lower()}/extensions":
+            raise ArmHttpError(403, "AuthorizationFailed")
+        yield from original_pages(path, api)
+
+    try:
+        with patch.object(console.arm, "pages", side_effect=pages_with_fwp_children):
+            console.save_policy(
+                {"id": "sub-wide"},
+                {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [LB, FW_POLICY, VM, VMSS, AGW], "tags": []}},
+            )
+            outcome = console.backup({"id": "tolerant-backup"}, {"label": "tolerant"})
+            assert outcome["status"] == "Captured"
+            assert outcome["partial"] is True
+            assert outcome["failedCount"] == 2
+            failed_ids = {item["id"].lower() for item in outcome["captureFailures"]}
+            assert failed_ids == {denied_vm_id.lower(), updating_agw["id"].lower()}
+
+            stored = console.read_run(outcome["runId"])
+            assert stored["verified"] is True
+            captured_ids = {env["resourceId"].lower() for env in stored["envelopes"]}
+            assert {
+                lb["id"].lower(),
+                pool["id"].lower(),
+                pip["id"].lower(),
+                fwp_id.lower(),
+                rcg_id.lower(),
+                vmss_id.lower(),
+            } <= captured_ids
+            assert denied_vm_id.lower() not in captured_ids
+            assert updating_agw["id"].lower() not in captured_ids
+
+            state = console.state()
+            latest_run = next(run for run in state["runs"] if run["id"] == outcome["runId"])
+            attempts = {a["resourceId"].lower(): a["status"] for a in latest_run["resourceAttempts"]}
+            assert attempts[fwp_id.lower()] == "Captured"
+            assert attempts[denied_vm_id.lower()] == "Failed"
+            assert attempts[updating_agw["id"].lower()] == "Failed"
+    finally:
+        console.arm.denied.discard(denied_vm_id.lower())
+
+

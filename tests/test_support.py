@@ -141,3 +141,39 @@ def test_official_backup_rejects_in_progress_roots(kind):
     raw["properties"]["provisioningState"] = "Updating"
     with pytest.raises(BackupError, match="stable"):
         verify_official_configuration(raw)
+
+
+@pytest.mark.parametrize("terminal_state", ["Failed", "Canceled", "Cancelled", "Deallocated", None])
+def test_official_backup_captures_settled_failed_or_canceled_roots_and_dependencies(terminal_state):
+    fwp = {
+        "type": "microsoft.network/firewallpolicies",
+        "properties": {"sku": {"tier": "Premium"}, "threatIntelMode": "Alert"},
+    }
+    if terminal_state is not None:
+        fwp["properties"]["provisioningState"] = terminal_state
+    verify_backup_source(fwp)
+    verify_official_capture(
+        {
+            "resourceType": "microsoft.network/firewallpolicies",
+            "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Network/firewallPolicies/fwp-1",
+            "captureApiVersion": "2024-05-01",
+            "raw": fwp,
+        },
+        {"/subscriptions/11111111-1111-1111-1111-111111111111/resourcegroups/rg/providers/microsoft.network/firewallpolicies/fwp-1"},
+    )
+    vm_ext = {
+        "type": "microsoft.compute/virtualmachines/extensions",
+        "properties": {"publisher": "Microsoft.EnterpriseCloud.Monitoring", "type": "OmsAgentForLinux"},
+    }
+    if terminal_state is not None:
+        vm_ext["properties"]["provisioningState"] = terminal_state
+    verify_official_capture(
+        {
+            "resourceType": "microsoft.compute/virtualmachines/extensions",
+            "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-1/extensions/OmsAgentForLinux",
+            "captureApiVersion": "2024-07-01",
+            "raw": vm_ext,
+        },
+        set(),
+    )
+

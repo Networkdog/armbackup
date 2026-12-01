@@ -41,6 +41,7 @@ from armbackup.contracts import (
     credential,
     digest,
     encode_json,
+    is_in_progress_provisioning,
     object_value,
     safe_error_diagnostics,
     utc_now,
@@ -639,22 +640,26 @@ class LiveConsole:
         roots = [raw for raw in result if str(raw["type"]).lower() == AFD]
         seen = {str(raw["id"]).lower() for raw in result}
 
-        def children(parent: JsonObject, collection: str, api: str) -> list[JsonObject]:
+        def children(parent: JsonObject, collection: str, api: str, *, strict_404: bool = True) -> list[JsonObject]:
             try:
                 return list(self.arm.pages(parent["id"] + "/" + collection, api))
             except ArmHttpError as exc:
+                if exc.status == 403 and self.config.inventory_scope == "subscription":
+                    return []
                 if exc.status != 404:
                     raise
                 observed = self.observe(self.config.read_resource(parent["id"]), api,
                                         require_ownership=self.config.inventory_scope == "lab")
-                if observed["status"] != "missing":
-                    raise
-                prefix = parent["id"].lower()
-                result[:] = [raw for raw in result if not (
-                    raw["id"].lower() == prefix or raw["id"].lower().startswith(prefix + "/"))]
-                seen.difference_update({identifier for identifier in seen
-                                        if identifier == prefix or identifier.startswith(prefix + "/")})
-                return []
+                if observed["status"] == "missing":
+                    prefix = parent["id"].lower()
+                    result[:] = [raw for raw in result if not (
+                        raw["id"].lower() == prefix or raw["id"].lower().startswith(prefix + "/"))]
+                    seen.difference_update({identifier for identifier in seen
+                                            if identifier == prefix or identifier.startswith(prefix + "/")})
+                    return []
+                if not strict_404 and self.config.inventory_scope == "subscription":
+                    return []
+                raise
 
         for parent in [raw for raw in result if str(raw["type"]).lower() == LB]:
             parent_created = resource_created_at(parent)
@@ -673,8 +678,13 @@ class LiveConsole:
             (VMSS, "extensions"),
         ):
             for parent in [raw for raw in result if str(raw["type"]).lower() == parent_type]:
+                if (
+                    parent_type == VMSS
+                    and str((parent.get("properties") or {}).get("orchestrationMode", "")).lower() == "flexible"
+                ):
+                    continue
                 parent_created = resource_created_at(parent)
-                for child in children(parent, collection_name, self.config.api_version(parent_type)):
+                for child in children(parent, collection_name, self.config.api_version(parent_type), strict_404=False):
                     self.config.read_resource(child.get("id", ""))
                     child_created = resource_created_at(child) or parent_created
                     child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
@@ -1013,6 +1023,8 @@ class LiveConsole:
                 "capturedAt": manifest.get("finishedAt", manifest.get("startedAt", "")),
                 "status": "Captured" if run["verified"] else manifest.get("status", "Incomplete")
                 if manifest.get("status") != "Captured" else "Unverified",
+                "partial": bool(manifest.get("partial")),
+                "captureFailures": manifest.get("captureFailures", []),
                 "snapshots": snapshots, "absences": manifest.get("absences", []),
                 "label": label, "error": run.get("error", ""),
                 "inventorySource": manifest.get("inventorySource", ""),
@@ -1353,35 +1365,50 @@ class LiveConsole:
             "tagCount": len(policy["tags"]),
             "types": list(policy["types"]),
         }
-        job["backupResourceIds"] = [raw["id"] for raw in chosen]
+        if not chosen:
+            raise BackupError("No current workloads match the saved target policy; no empty backup was created")
+        root_ids_initial = [str(raw["id"]) for raw in chosen]
+        job["backupResourceIds"] = list(root_ids_initial)
+        pre_capture_failures: list[JsonObject] = []
+        skipped_related_ids: set[str] = set()
+        required_roots = {str(raw["id"]).lower() for raw in chosen}
         if official:
             by_id = {raw["id"].lower(): raw for raw in inventory}
-            identifiers = {raw["id"].lower() for raw in chosen}
+            capture_items: list[JsonObject] = []
+            identifiers: set[str] = set()
+            valid_root_ids: set[str] = set()
+            first_failed_detail: JsonObject | None = None
             for raw in list(chosen):
                 profile = next((entry for entry in CATALOG["resources"] if entry["type"] == raw["type"].lower()), None)
                 if profile is None:
                     continue
-                for child in inventory:
-                    if (str(child["type"]).lower() in profile["containedTypes"]
-                            and child["id"].lower().startswith(raw["id"].lower() + "/")
-                            and child["id"].lower() not in identifiers):
-                        identifiers.add(child["id"].lower())
-                        chosen.append(child)
                 resource = self.config.read_resource(raw["id"])
                 expected_profile_api = active_learned_api_versions().get(resource.type) or profile["apiVersion"]
                 if self.config.api_version(resource.type) != expected_profile_api:
-                    raise BackupError("Configured capture API differs from the official support profile")
+                    err_msg = "Configured capture API differs from the official support profile"
+                    pre_capture_failures.append({"id": resource.id, "error": err_msg})
+                    if first_failed_detail is None:
+                        first_failed_detail = {
+                            "resourceId": resource.id,
+                            "name": resource.id.rsplit("/", 1)[-1],
+                            "resourceType": resource.type,
+                            "reason": err_msg,
+                        }
+                    continue
                 observed = self.observe(resource, self.config.api_version(resource.type))
                 if observed["status"] != "present":
                     obs_reason = str(observed.get("code") or observed.get("status") or "unconfirmed")
-                    job["failedResource"] = {
-                        "resourceId": resource.id,
-                        "name": resource.id.rsplit("/", 1)[-1],
-                        "resourceType": resource.type,
-                        "status": str(observed.get("status", "")),
-                        "reason": obs_reason,
-                    }
-                    raise BackupError(f"Official backup source cannot be confirmed: {resource.id} ({obs_reason})")
+                    err_msg = f"Official backup source cannot be confirmed: {resource.id} ({obs_reason})"
+                    pre_capture_failures.append({"id": resource.id, "error": err_msg})
+                    if first_failed_detail is None:
+                        first_failed_detail = {
+                            "resourceId": resource.id,
+                            "name": resource.id.rsplit("/", 1)[-1],
+                            "resourceType": resource.type,
+                            "status": str(observed.get("status", "")),
+                            "reason": obs_reason,
+                        }
+                    continue
                 # Backup stores the raw ARM response; whether it can be restored is judged separately.
                 try:
                     verify_backup_source(observed["raw"])
@@ -1389,14 +1416,27 @@ class LiveConsole:
                     raw_props = observed["raw"].get("properties")
                     prov = str(raw_props.get("provisioningState") if isinstance(raw_props, dict) else "" or "Unknown")
                     res_name = str(observed["raw"].get("name") or resource.id.rsplit("/", 1)[-1])
-                    job["failedResource"] = {
-                        "resourceId": resource.id,
-                        "name": res_name,
-                        "resourceType": resource.type,
-                        "provisioningState": prov,
-                        "reason": str(exc),
-                    }
-                    raise BackupError(f"{exc} ({res_name}: provisioningState={prov})") from exc
+                    err_msg = f"{exc} ({res_name}: provisioningState={prov})"
+                    pre_capture_failures.append({"id": resource.id, "error": err_msg})
+                    if first_failed_detail is None:
+                        first_failed_detail = {
+                            "resourceId": resource.id,
+                            "name": res_name,
+                            "resourceType": resource.type,
+                            "provisioningState": prov,
+                            "reason": str(exc),
+                        }
+                    continue
+                if resource.id.lower() not in identifiers:
+                    identifiers.add(resource.id.lower())
+                    capture_items.append(raw)
+                valid_root_ids.add(resource.id.lower())
+                for child in inventory:
+                    if (str(child["type"]).lower() in profile["containedTypes"]
+                            and child["id"].lower().startswith(raw["id"].lower() + "/")
+                            and child["id"].lower() not in identifiers):
+                        identifiers.add(child["id"].lower())
+                        capture_items.append(child)
                 own_sub_prefix = f"/subscriptions/{self.config.subscription.lower()}/"
                 parent_name = str(raw.get("name") or resource.id.rsplit("/", 1)[-1])
                 for reference in references(observed["raw"]):
@@ -1404,8 +1444,8 @@ class LiveConsole:
                         continue
                     if related_kind(reference["id"]) not in profile["relatedTypes"]:
                         continue
-                    key = reference["id"].lower()
-                    if key in identifiers:
+                    key = str(reference["id"]).lower()
+                    if key in identifiers or key in skipped_related_ids:
                         continue
                     related = by_id.get(key)
                     if related is None:
@@ -1413,37 +1453,41 @@ class LiveConsole:
                             dependency = self.config.read_resource(reference["id"])
                         except BackupError as exc:
                             dep_name = str(reference["id"]).rsplit("/", 1)[-1]
-                            job["failedResource"] = {
-                                "resourceId": str(reference["id"]),
-                                "name": dep_name,
-                                "referencedBy": parent_name,
-                                "reason": str(exc),
-                            }
-                            raise BackupError(f"{exc} (referenced by {parent_name}: {dep_name})") from exc
+                            skipped_related_ids.add(key)
+                            pre_capture_failures.append({
+                                "id": str(reference["id"]),
+                                "error": f"{exc} (referenced by {parent_name}: {dep_name})",
+                            })
+                            continue
                         current = self.observe(dependency, self.config.api_version(dependency.type))
                         if current["status"] != "present":
                             dep_reason = str(current.get("code") or current.get("status") or "unconfirmed")
-                            job["failedResource"] = {
-                                "resourceId": dependency.id,
-                                "name": dependency.id.rsplit("/", 1)[-1],
-                                "resourceType": dependency.type,
-                                "referencedBy": parent_name,
-                                "status": str(current.get("status", "")),
-                                "reason": dep_reason,
-                            }
-                            raise BackupError(
-                                f"Required related resource cannot be confirmed: {dependency.id} "
-                                f"({dep_reason}, referenced by {parent_name})"
-                            )
+                            skipped_related_ids.add(key)
+                            pre_capture_failures.append({
+                                "id": dependency.id,
+                                "error": f"Required related resource cannot be confirmed: {dependency.id} "
+                                         f"({dep_reason}, referenced by {parent_name})",
+                            })
+                            continue
                         related = current["raw"]
                     identifiers.add(key)
-                    chosen.append(related)
-            inventory = chosen
-        selected = [self.config.read_resource(raw["id"]) for raw in chosen]
+                    capture_items.append(related)
+            if not valid_root_ids:
+                if first_failed_detail is not None:
+                    job["failedResource"] = first_failed_detail
+                if pre_capture_failures:
+                    job["captureFailures"] = pre_capture_failures[:25]
+                    raise BackupError(str(pre_capture_failures[0]["error"]))
+                raise BackupError("No current workloads match the saved target policy; no empty backup was created")
+            inventory = capture_items
+            required_roots = valid_root_ids
+            selected = [self.config.read_resource(raw["id"]) for raw in capture_items]
+        else:
+            selected = [self.config.read_resource(raw["id"]) for raw in chosen]
         job["selectionSummary"]["selectedCount"] = len(selected)
         if not selected:
             raise BackupError("No current workloads match the saved target policy; no empty backup was created")
-        job["backupResourceIds"] = [resource.id for resource in selected]
+        job["backupResourceIds"] = list(dict.fromkeys([*root_ids_initial, *(resource.id for resource in selected)]))
         run_id = new_run_id()
         events = self.events(run_id, job["id"])
         job.update({"phase": "discovery", "runId": run_id})
@@ -1452,15 +1496,16 @@ class LiveConsole:
         arg, failures = discover(self.arm, discovery_config, [self.config.subscription], events)
         if failures:
             job["discoveryFailures"] = failures[:20]
-            events.flush()
-            first = failures[0]
-            first_detail = f"{first.get('table', 'ARG')}: {first.get('error', 'failed')}"
-            raise BackupError(
-                f"ARG discovery failed ({first_detail}); inspect the operation log before retrying"
-            )
-        rest_ids, arg_ids = {r.id.lower() for r in selected}, {r.id.lower() for r in arg}
-        selection = {**policy, "argCount": len(arg), "restSelectedCount": len(selected),
-                     "argLagResourceIds": sorted(rest_ids - arg_ids), "scope": self.config.read_scope}
+        rest_ids = {r.id.lower() for r in selected}
+        arg_ids = {r.id.lower() for r in arg} if not failures else rest_ids
+        selection: JsonObject = {
+            **policy,
+            "argCount": len(arg),
+            "restSelectedCount": len(selected),
+            "argLagResourceIds": sorted(rest_ids - arg_ids),
+            "scope": self.config.read_scope,
+            **({"argDiscoveryDegraded": True} if failures else {}),
+        }
         job["phase"] = "capturing"
         capture_config = replace(self.config.capture,
                                  resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
@@ -1471,8 +1516,14 @@ class LiveConsole:
             resource_metadata={str(raw["id"]).lower(): {"tags": raw.get("tags", {}),
                                                       "ownershipParent": raw.get("ownershipParent", "")}
                                for raw in inventory if raw["id"].lower() in {resource.id.lower() for resource in selected}},
-            verify_capture=verify_official_capture if official else None,
+            verify_capture=(
+                (lambda env, cids: verify_official_capture(env, cids, skipped_related_ids=skipped_related_ids))
+                if official else None
+            ),
             kind="scheduled" if job.get("scheduled") else None,
+            allow_partial=True,
+            required_any_ids=required_roots,
+            extra_failures=pre_capture_failures,
         )
         cap_failures = list(manifest.get("captureFailures") or [])
         disc_failures = list(manifest.get("discoveryFailures") or [])
@@ -1493,8 +1544,16 @@ class LiveConsole:
                 fname = str(first_f.get("id", "")).rsplit("/", 1)[-1] or "resource"
                 sample = f" ({len(cap_failures)} failed; first: {fname} — {first_f.get('error', '')})"
             raise BackupError(f"Backup is incomplete; no verified completion marker was produced{sample}")
-        return {"runId": run_id, "status": "Captured", "capturedCount": manifest["capturedCount"],
-                "argLagCount": len(selection["argLagResourceIds"]), "label": label}
+        return {
+            "runId": run_id,
+            "status": "Captured",
+            "partial": bool(cap_failures),
+            "capturedCount": manifest["capturedCount"],
+            "failedCount": len(cap_failures),
+            "captureFailures": cap_failures[:25],
+            "argLagCount": len(selection["argLagResourceIds"]),
+            "label": label,
+        }
 
     def save_policy(self, job: JsonObject, payload: JsonObject) -> JsonObject:
         keys(payload, {"policy"}, "policy request")
@@ -1599,7 +1658,7 @@ class LiveConsole:
         if status != "present":
             raise BackupError("Current state is unconfirmed; restore is blocked")
         raw = object_value(observed.get("raw"), "current resource")
-        if raw.get("properties", {}).get("provisioningState") not in {None, "Succeeded"}:
+        if is_in_progress_provisioning(raw.get("properties", {}).get("provisioningState")):
             raise BackupError("Resource is still provisioning; wait and regenerate the plan")
         if self.config.inventory_scope == "lab" and raw.get("tags", {}).get("armbackupWorkload") != "true":
             raise BackupError("Restore is restricted to explicitly marked lab workloads")

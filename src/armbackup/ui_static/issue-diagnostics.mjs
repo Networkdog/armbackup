@@ -100,14 +100,14 @@ export function translateReasonFragment(rawText = "") {
   if (/No current workloads match the saved target policy/i.test(text)) {
     return "저장한 백업 대상 조건(종류·태그·범위)과 일치하는 현재 Azure 리소스가 0개여서 빈 백업을 생성하지 않았습니다.";
   }
-  if (/Official backup requires a stable successfully provisioned resource/i.test(text)) {
+  if (/Official backup requires a stable/i.test(text)) {
     const match = /\(([^:()]+):\s*provisioningState=([^)]+)\)/i.exec(text);
     return match
-      ? `대상 리소스 '${match[1]}'의 프로비저닝 상태가 '${match[2]}'여서 안정된 백업 원본으로 수집할 수 없습니다.`
-      : "선택된 대상 리소스 중 프로비저닝이 완료(Succeeded)되지 않은 항목이 있어 백업을 중단했습니다.";
+      ? `대상 리소스 '${match[1]}'가 현재 변경 작업 진행 중('${match[2]}')이어서 이번 백업에서 건너뛰었습니다.`
+      : "대상 리소스가 현재 변경 작업 진행 중(Updating/Creating/Deleting)이어서 수집할 수 없습니다.";
   }
   if (/Official backup dependency is not stably provisioned/i.test(text)) {
-    return "주 리소스가 참조하는 연관·포함 리소스의 프로비저닝 상태가 완료(Succeeded) 상태가 아닙니다.";
+    return "참조하는 연관·포함 리소스가 현재 변경 작업 진행 중(Updating/Creating/Deleting)입니다.";
   }
   if (/Official backup source cannot be confirmed/i.test(text)) {
     const codeMatch = /\(([^)]+)\)\s*$/.exec(text);
@@ -385,7 +385,28 @@ function buildJobBreakdown(job) {
 function classifyRootCause(combinedText, { level, details, job, diag, httpStatus }) {
   const hay = `${combinedText} ${diag?.armCode || ""} ${diag?.azureCode || ""} ${diag?.errorType || ""} ${(diag?.subCodes || []).join(" ")}`;
 
-  // 1. Partial bundle completion / portal TODOs
+  // 1a. Partial backup success (healthy resources saved, failed items isolated)
+  if (details?.kind === "backup-partial") {
+    const capCount = Number(details.capturedCount ?? job?.result?.capturedCount ?? 0);
+    const failCount = Number(details.failedCount ?? job?.result?.failedCount ?? (details.captureFailures?.length || 0));
+    return {
+      categoryLabel: "부분 백업 완료 · 실패 항목 격리",
+      dialogTitle: "백업 부분 완료 상세 · 제외·실패 항목 안내",
+      headline: `정상 확인된 리소스 ${capCount}개는 완료 표식·SHA-256 검증과 함께 보관되었으며, 오류가 발생한 ${failCount}개 항목만 이번 백업에서 제외되었습니다.`,
+      safetyNote: `보관된 ${capCount}개 리소스는 즉시 비교·복원·복제에 사용할 수 있습니다. 실패한 ${failCount}개 항목의 이전 정상 백업본도 그대로 보존됩니다.`,
+      safetyTone: "caution",
+      causes: [
+        "개별 리소스 1~2개의 조회 거부(HTTP 403), 진행 중인 배포(Updating/Deleting), 또는 참조 리소스 누락 때문에 나머지 정상 리소스의 백업까지 중단되지 않도록 실패 항목만 분리했습니다.",
+      ],
+      steps: [
+        "아래 제외·실패 항목 목록에서 실패한 리소스 이름과 사유를 확인하세요.",
+        "권한 부족(HTTP 403) 항목이라면 해당 리소스 그룹에 관리 ID의 'Reader' 역할을 부여하세요.",
+        "변경 진행 중(Updating/Creating/Deleting)이었던 리소스는 Azure 배포 완료 후 다시 백업하면 포함됩니다.",
+      ],
+    };
+  }
+
+  // 1b. Partial bundle completion / portal TODOs
   if (details?.kind === "bundle-partial") {
     const todos = Array.isArray(details.portalTodos) ? details.portalTodos : [];
     const skipped = Array.isArray(details.omittedOrKept) ? details.omittedOrKept : [];
@@ -495,27 +516,25 @@ function classifyRootCause(combinedText, { level, details, job, diag, httpStatus
     };
   }
 
-  // 6. Unstable provisioningState during backup or restore
+  // 6. In-progress provisioningState during backup or restore
   if (/Official backup requires a stable|Official backup dependency is not stably provisioned|still provisioning|Resource group is not in a stable state/i.test(hay)) {
     const fr = job?.failedResource;
     return {
-      categoryLabel: "리소스 프로비저닝 미완료·실패 상태",
-      dialogTitle: job?.savePolicy ? "백업 실패 상세 진단 · 대상 설정은 저장됨" : "리소스 상태 불안정 상세 진단",
+      categoryLabel: "리소스 변경 작업 진행 중",
+      dialogTitle: job?.savePolicy ? "백업 실패 상세 진단 · 대상 설정은 저장됨" : "리소스 변경 진행 중 상세 진단",
       headline: fr?.name
-        ? `리소스 '${fr.name}'의 현재 Azure 상태가 '${fr.provisioningState || "비정상"}'여서 정상 백업 원본으로 확정할 수 없습니다.`
-        : "대상 또는 연관 리소스가 현재 변경 중(Updating/Creating/Deleting)이거나 프로비저닝 실패(Failed) 상태입니다.",
+        ? `리소스 '${fr.name}'가 현재 Azure에서 변경 작업 중('${fr.provisioningState || "진행 중"}')이어서 수집하지 못했습니다.`
+        : "선택한 모든 대상 리소스가 현재 변경 중(Updating/Creating/Deleting)이어서 백업을 완료하지 못했습니다.",
       safetyNote: job?.policySaved
-        ? "백업 대상 설정은 정상 저장되었습니다. 불완전하거나 깨진 형상이 정상 백업으로 덮어쓰이는 것을 막기 위해 백업을 중단했습니다."
-        : "불안정한 형상을 백업·변경하지 않고 중단했습니다.",
+        ? "백업 대상 설정은 정상 저장되었습니다. 프로비저닝 실패(Failed) 상태인 정적 리소스는 정상 백업되지만, 실시간 변경 중(Updating/Deleting)인 불완전 상태는 안전을 위해 건너뜁니다."
+        : "실시간 변경 중인 불완전 형상을 덮어쓰지 않고 중단했습니다.",
       safetyTone: "caution",
       causes: [
-        "Configuration Vault는 무결성이 보장된 정상 리소스(provisioningState = Succeeded)만 공식 백업 완료본으로 인증합니다.",
-        "Azure에서 다른 배포가 진행 중이거나 이전 작업 실패로 리소스가 'Failed' 상태에 머물러 있으면 캡처 검증이 실패합니다.",
+        "Azure에서 배포·수정·삭제가 실시간 진행 중인 리소스(Updating/Creating/Deleting)는 조회 시점마다 형상이 달라질 수 있어 완료될 때까지 대기해야 합니다.",
       ],
       steps: [
-        "Azure 포털에서 실패 리소스(및 연결된 공용 IP·백엔드 풀·하위 리소스)의 '프로비저닝 상태(Provisioning state)'가 'Succeeded'인지 확인하세요.",
-        "진행 중인 배포가 있다면 완료될 때까지 1~3분 기다린 뒤 다시 실행하세요.",
-        "특정 비정상 리소스를 이번 백업에서 제외하려면 [백업 대상]에서 리소스 그룹 범위나 태그 조건을 조정하세요.",
+        "Azure 포털에서 해당 리소스의 진행 중인 배포 작업이 완료(Succeeded 또는 정지 상태)될 때까지 1~3분 기다린 뒤 다시 실행하세요.",
+        "여러 리소스를 함께 백업하면 변경 중인 항목만 건너뛰고 나머지 리소스는 정상 백업됩니다.",
       ],
     };
   }
@@ -857,7 +876,19 @@ export function analyzeIssue(input = {}) {
 
   let breakdownTitle = "";
   let breakdownItems = [];
-  if (job) {
+  if (details.kind === "backup-partial") {
+    const capFailures = Array.isArray(details.captureFailures) && details.captureFailures.length
+      ? details.captureFailures
+      : (Array.isArray(job?.captureFailures) ? job.captureFailures : []);
+    breakdownTitle = `이번 백업에서 제외·실패한 항목 (${capFailures.length}건)`;
+    breakdownItems = capFailures.slice(0, 20).map((cf) => ({
+      badge: "백업 제외",
+      badgeTone: "warning",
+      name: shortResourceName(cf.id) || cf.id || "리소스",
+      meta: readableArmContext(cf.id || ""),
+      detail: redactArmResourceIds(translateReasonFragment(cf.error || "") || cf.error || ""),
+    }));
+  } else if (job) {
     const built = buildJobBreakdown(job);
     breakdownTitle = built.title;
     breakdownItems = built.items;

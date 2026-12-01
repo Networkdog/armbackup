@@ -3,7 +3,13 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Literal
 
-from armbackup.contracts import BackupError, JsonObject, encode_json, object_value
+from armbackup.contracts import (
+    BackupError,
+    JsonObject,
+    encode_json,
+    is_in_progress_provisioning,
+    object_value,
+)
 from armbackup.resource_profiles import PROFILE_LABELS, SUPPORTED_TYPES, configuration_body
 from armbackup.restore import NSG, ROUTES, project_body
 
@@ -102,8 +108,8 @@ def compare(
     base: JsonObject = {"diffs": [], "truncated": False, "profile": "network-v1"}
     if not complete:
         return {**base, "status": "unknown", "reason": "백업 완료 표식·무결성을 확인하지 못했습니다."}
-    if snapshot.get("raw", {}).get("properties", {}).get("provisioningState") not in {None, "Succeeded"}:
-        return {**base, "status": "unknown", "reason": "백업 수집 당시 리소스가 안정 상태가 아니었습니다."}
+    if is_in_progress_provisioning(snapshot.get("raw", {}).get("properties", {}).get("provisioningState")):
+        return {**base, "status": "unknown", "reason": "백업 수집 당시 리소스가 변경 진행 중이었습니다."}
     if current.get("status") == "error":
         return {**base, "status": "unknown",
                 "reason": f"현재 조회 실패 · {current.get('code', 'Unknown')}"}
@@ -113,8 +119,8 @@ def compare(
                            "beforePresent": True, "afterPresent": True}]}
     if current.get("status") != "present":
         return {**base, "status": "unknown", "reason": "현재 존재·형상을 확인하지 못했습니다."}
-    if current.get("raw", {}).get("properties", {}).get("provisioningState") not in {None, "Succeeded"}:
-        return {**base, "status": "unknown", "reason": "현재 프로비저닝이 진행 중이거나 실패했습니다. 완료 후 다시 조회해 주세요."}
+    if is_in_progress_provisioning(current.get("raw", {}).get("properties", {}).get("provisioningState")):
+        return {**base, "status": "unknown", "reason": "현재 프로비저닝이 진행 중입니다. 완료 후 다시 조회해 주세요."}
     if snapshot.get("captureApiVersion") != current.get("apiVersion"):
         return {**base, "status": "unknown", "reason": "API 버전이 달라 비교할 수 없습니다."}
     try:

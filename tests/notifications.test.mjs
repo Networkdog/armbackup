@@ -281,6 +281,22 @@ test("issue diagnostics translate save-and-backup failures, RBAC/network/policy 
   });
   assert.equal(warningReport.breakdownItems.length, 2);
   assert.match(warningReport.safetyNote, /정상 동작/);
+
+  const partialBackupReport = analyzeIssue({
+    level: "warning",
+    message: "대상을 저장하고 9개 관리 형상을 Azure Blob에 백업했습니다 · 1개 항목은 오류로 제외되었습니다.",
+    details: {
+      kind: "backup-partial",
+      capturedCount: 9,
+      failedCount: 1,
+      captureFailures: [{ id: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-app/providers/Microsoft.Compute/virtualMachines/vm-denied", error: "ARM HTTP 403: AuthorizationFailed" }],
+    },
+  });
+  assert.match(partialBackupReport.dialogTitle, /백업 부분 완료/);
+  assert.match(partialBackupReport.headline, /9개.*1개/);
+  assert.equal(partialBackupReport.breakdownItems.length, 1);
+  assert.equal(partialBackupReport.breakdownItems[0].name, "vm-denied");
+  assert.match(partialBackupReport.breakdownItems[0].meta, /리소스 그룹 rg-app/);
 });
 
 

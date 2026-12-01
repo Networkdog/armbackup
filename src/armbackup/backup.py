@@ -70,6 +70,9 @@ class Backup:
         resource_metadata: dict[str, JsonObject] | None = None,
         bundle: JsonObject | None = None, kind: str | None = None,
         verify_capture: Callable[[JsonObject, set[str]], None] | None = None,
+        allow_partial: bool = False,
+        required_any_ids: set[str] | None = None,
+        extra_failures: list[JsonObject] | None = None,
     ) -> JsonObject:
         manifest: JsonObject = {
             "schemaVersion": 1, "runId": run_id, "toolVersion": __version__,
@@ -117,6 +120,14 @@ class Backup:
             jobs: list[tuple[Resource, str]] = []
             entries: list[JsonObject] = manifest["resources"]
             errors: list[JsonObject] = manifest["captureFailures"]
+            seen_error_ids: set[str] = set()
+            for pre_err in extra_failures or []:
+                err_id = str(pre_err.get("id", ""))
+                if err_id and err_id.lower() not in seen_error_ids:
+                    seen_error_ids.add(err_id.lower())
+                    errors.append({"id": err_id, "error": str(pre_err.get("error", "Capture precheck failed"))})
+                    self.events.emit("capture_failed", level="Error",
+                                     resource_id=err_id, status="Failed", code="BackupError")
             for resource in resources:
                 reason = (
                     "ConfiguredTypeExclusion" if resource.type in self.config.exclude_types
@@ -160,29 +171,46 @@ class Backup:
                             self.events.emit("capture_failed", level="Error",
                                              resource_id=resource.id, status="Failed",
                                              code=type(exc).__name__)
-            manifest["resources"] = sorted(entries, key=lambda e: str(e["id"]).lower())
             if verify_capture is not None:
-                captured_ids = {entry["id"].lower() for entry in entries if entry["status"] == "Captured"}
-                for entry in entries:
-                    if entry["status"] != "Captured":
-                        continue
-                    try:
-                        content = self.archive.get(entry["blob"])
-                        if digest(content) != entry["sha256"]:
-                            raise BackupError("Capture readback hash mismatch")
-                        verify_capture(json.loads(content), captured_ids)
-                    except BackupError as exc:
-                        errors.append({"id": entry["id"], "error": str(exc)})
-                        self.events.emit("capture_validation_failed", level="Error",
-                                         resource_id=entry["id"], status="Failed", code=type(exc).__name__)
-            captured = sum(e["status"] == "Captured" for e in entries)
+                # Re-verify iteratively so if a companion/pool fails validation, any dependent root is re-checked.
+                while True:
+                    captured_ids = {entry["id"].lower() for entry in entries if entry["status"] == "Captured"}
+                    invalid_ids: set[str] = set()
+                    for entry in list(entries):
+                        if entry["status"] != "Captured":
+                            continue
+                        try:
+                            content = self.archive.get(entry["blob"])
+                            if digest(content) != entry["sha256"]:
+                                raise BackupError("Capture readback hash mismatch")
+                            verify_capture(json.loads(content), captured_ids)
+                        except BackupError as exc:
+                            invalid_ids.add(str(entry["id"]).lower())
+                            if str(entry["id"]).lower() not in seen_error_ids:
+                                seen_error_ids.add(str(entry["id"]).lower())
+                                errors.append({"id": entry["id"], "error": str(exc)})
+                            self.events.emit("capture_validation_failed", level="Error",
+                                             resource_id=entry["id"], status="Failed", code=type(exc).__name__)
+                    if not invalid_ids:
+                        break
+                    entries[:] = [entry for entry in entries if str(entry["id"]).lower() not in invalid_ids]
+            manifest["resources"] = sorted(entries, key=lambda e: str(e["id"]).lower())
+            final_captured_ids = {str(e["id"]).lower() for e in entries if e["status"] == "Captured"}
+            captured = len(final_captured_ids)
+            has_valid_target = captured > 0 and (
+                required_any_ids is None
+                or bool(final_captured_ids & {rid.lower() for rid in required_any_ids})
+            )
+            partial_captured = bool(allow_partial and not failures and has_valid_target and errors)
+            discovered_total = len({r.id.lower() for r in resources} | seen_error_ids)
             manifest.update({
-                "finishedAt": utc_now(), "discoveredCount": len(resources),
+                "finishedAt": utc_now(), "discoveredCount": discovered_total,
                 "capturedCount": captured, "excludedCount": len(entries) - captured,
-                "status": "Incomplete" if failures or errors else "Captured",
+                "status": "Captured" if ((not failures and not errors) or partial_captured) else "Incomplete",
+                **({"partial": True} if partial_captured else {}),
             })
             self.events.emit("capture_finished", status=manifest["status"],
-                             discovered=len(resources), captured=captured, failed=len(errors),
+                             discovered=discovered_total, captured=captured, failed=len(errors),
                              discoveryFailed=len(failures))
             self.archive.put(f"runs/{run_id}/manifest.json", encode_json(manifest))
             # The success marker requires both durable capture and accepted log ingestion.
@@ -197,5 +225,6 @@ class Backup:
                     "completedAt": utc_now(),
                     "logsIngestion": ingestion,
                     "restoreStatus": "Unverified",
+                    **({"partial": True, "failedCount": len(errors)} if partial_captured else {}),
                 }))
             return manifest

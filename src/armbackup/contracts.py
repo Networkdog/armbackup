@@ -21,6 +21,28 @@ JsonObject = dict[str, Any]
 _SAFE_DIAG_CODE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
 _SAFE_DIAG_SEG_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
+IN_PROGRESS_PROVISIONING_STATES = frozenset({
+    "updating",
+    "creating",
+    "deleting",
+    "provisioning",
+    "migrating",
+    "upgrading",
+    "moving",
+    "inprogress",
+    "running",
+    "accepted",
+    "pending",
+    "starting",
+    "stopping",
+    "deallocating",
+})
+
+
+def is_in_progress_provisioning(state: object) -> bool:
+    """True only when Azure is actively mutating the resource; settled states (Succeeded, Failed, Canceled, None) are False."""
+    return isinstance(state, str) and state.strip().lower() in IN_PROGRESS_PROVISIONING_STATES
+
 
 class BackupError(Exception):
     """An explicit capture, transport, configuration, or restore failure."""

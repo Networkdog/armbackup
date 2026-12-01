@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from importlib.resources import files
 
-from armbackup.contracts import BackupError, JsonObject
+from armbackup.contracts import BackupError, JsonObject, is_in_progress_provisioning
 from armbackup.resource_profiles import (
     AGW,
     LB,
@@ -22,12 +22,12 @@ OFFICIAL_TYPES = {entry["type"] for entry in CATALOG["resources"]}
 
 
 def verify_backup_source(raw: JsonObject) -> None:
-    """Backup only needs a stable, official-type source; restorability is judged separately."""
+    """Backup captures any settled official-type source (including Failed/Canceled); active mutations are skipped."""
     if str(raw.get("type", "")).lower() not in OFFICIAL_TYPES:
         raise BackupError("This resource is not an official selectable backup type")
     props = raw.get("properties")
-    if isinstance(props, dict) and props.get("provisioningState") not in {None, "Succeeded"}:
-        raise BackupError("Official backup requires a stable successfully provisioned resource")
+    if isinstance(props, dict) and is_in_progress_provisioning(props.get("provisioningState")):
+        raise BackupError("Official backup requires a stable non-mutating resource")
 
 
 def verify_restore_profile(raw: JsonObject) -> None:
@@ -98,7 +98,12 @@ def related_kind(identifier: str) -> str:
         return ""
 
 
-def verify_official_capture(envelope: JsonObject, captured_ids: set[str]) -> None:
+def verify_official_capture(
+    envelope: JsonObject,
+    captured_ids: set[str],
+    *,
+    skipped_related_ids: set[str] | None = None,
+) -> None:
     """Capture integrity only: the stored source is complete. Restore support is not required to back up."""
     kind = str(envelope["resourceType"]).lower()
     expected_api = active_learned_api_versions().get(kind) or PROFILE_APIS.get(kind)
@@ -109,18 +114,21 @@ def verify_official_capture(envelope: JsonObject, captured_ids: set[str]) -> Non
         dependencies = {dep for entry in CATALOG["resources"]
                         for dep in entry["relatedTypes"] + entry["containedTypes"]}
         raw_props = envelope["raw"].get("properties")
-        if kind in dependencies and isinstance(raw_props, dict) and raw_props.get("provisioningState") not in {None, "Succeeded"}:
+        if kind in dependencies and isinstance(raw_props, dict) and is_in_progress_provisioning(raw_props.get("provisioningState")):
             raise BackupError("Official backup dependency is not stably provisioned")
         return
     raw = envelope["raw"]
     verify_backup_source(raw)
     res_id = str(envelope["resourceId"])
     own_sub = ("/".join(res_id.split("/")[:3]).lower() + "/") if res_id.lower().startswith("/subscriptions/") else ""
+    known_skipped = skipped_related_ids or set()
     for reference in references(raw):
         ref_id = str(reference["id"])
         if own_sub and ref_id.lower().startswith("/subscriptions/") and not ref_id.lower().startswith(own_sub):
             continue
-        if related_kind(ref_id) in profile["relatedTypes"] and ref_id.lower() not in captured_ids:
+        if (related_kind(ref_id) in profile["relatedTypes"]
+                and ref_id.lower() not in captured_ids
+                and ref_id.lower() not in known_skipped):
             raise BackupError("A required related resource changed or was omitted during capture")
     if kind == LB:
         for pool in raw.get("properties", {}).get("backendAddressPools", []):
