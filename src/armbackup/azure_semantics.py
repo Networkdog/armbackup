@@ -1400,13 +1400,13 @@ def adjust_clone(
                 warnings.append("타 구독·리전 복제 디스크는 동일 용량의 빈 관리 디스크(Empty)로 생성됩니다.")
     if kind == VM:
         os_disk = _get(props, "storageProfile.osDisk")
-        managed_id = str(_get(os_disk, "managedDisk.id") or "").lower() if isinstance(os_disk, dict) else ""
+        raw_managed_id = str(_get(os_disk, "managedDisk.id") or "") if isinstance(os_disk, dict) else ""
+        managed_id = raw_managed_id.lower()
         has_pw = "properties.osProfile.adminPassword" in overridden or bool(_get(props, "osProfile.adminPassword"))
-        ssh_only = bool(_get(props, "osProfile.linuxConfiguration.disablePasswordAuthentication")) and bool(
-            _get(props, "osProfile.linuxConfiguration.ssh.publicKeys")
-        )
-        if isinstance(os_disk, dict) and managed_id and managed_id in (cloned_or_rebound or set()) and not has_pw and not ssh_only:
+        if isinstance(os_disk, dict) and managed_id and managed_id in (cloned_or_rebound or set()) and not has_pw:
             os_disk["createOption"] = "Attach"
+            os_disk["name"] = raw_managed_id.rsplit("/", 1)[-1]
+            os_disk.pop("diskSizeGB", None)
             os_disk.pop("osDiskSizeGB", None)
             if isinstance(props.get("storageProfile"), dict):
                 props["storageProfile"].pop("imageReference", None)
@@ -1415,7 +1415,7 @@ def adjust_clone(
                 adjustments.append({
                     "path": "properties.storageProfile.osDisk.createOption",
                     "change": "overridden",
-                    "reason": "함께 복제된 OS 관리 디스크를 연결(Attach)해 부팅하므로 백업에 없는 암호(osProfile) 없이 VM을 생성합니다.",
+                    "reason": "함께 복제된 OS 관리 디스크를 연결(Attach)해 부팅하므로 기존 OS 디스크 이미지를 그대로 사용하고 osProfile을 생략합니다.",
                 })
     if kind == AKS and "properties.nodeResourceGroup" not in overridden and "nodeResourceGroup" in props:
         props.pop("nodeResourceGroup", None)

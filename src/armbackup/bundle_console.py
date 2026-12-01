@@ -484,6 +484,8 @@ class BundleConsole:
                 projected = restore_body(mapped_entry["body"], nodes[rid.lower()]["resourceType"])
                 for ref in references(projected):
                     ref_id = str(ref["id"])
+                    if "/resourcegroups/" not in ref_id.lower():
+                        continue
                     ref_low = ref_id.lower()
                     if ref_low == own_target or ref_low.startswith(own_target + "/"):
                         continue
@@ -862,7 +864,8 @@ class BundleConsole:
                 if lost:
                     adjustments += preserve_in_use_children(resource.type, body, live, lost)
             actions.append({"resourceId": resource.id, "sourceResourceId": resource_id, "resourceType": resource.type,
-                            "apiVersion": api, "name": resource.id.rsplit("/", 1)[1], "body": body,
+                            "apiVersion": api, "sourceCaptureApiVersion": node["captureApiVersion"],
+                            "name": resource.id.rsplit("/", 1)[1], "body": body,
                             "adjustments": adjustments, "warnings": warnings,
                             "expectedFingerprint": observed.get("fingerprint"),
                             "expectedConfigurationFingerprint": (
@@ -884,6 +887,8 @@ class BundleConsole:
                 own_id = action["resourceId"].lower()
                 for ref in references(restore_body(action["body"], action["resourceType"])):
                     ref_id = str(ref["id"])
+                    if "/resourcegroups/" not in ref_id.lower():
+                        continue
                     ref_low = ref_id.lower()
                     if ref_low == own_id or ref_low.startswith(own_id + "/"):
                         continue
@@ -1342,7 +1347,24 @@ class BundleConsole:
                         {"raw": {**action["body"], "id": resource.id}, "captureApiVersion": action["apiVersion"]},
                         observed, resource.type, complete=True,
                     )
-                    if comparison["status"] != "same":
+                    api_evolved = action["apiVersion"] != action.get("sourceCaptureApiVersion", action["apiVersion"])
+                    only_newer_api_defaults = (
+                        api_evolved
+                        and bool(comparison.get("diffs"))
+                        and all(
+                            item.get("beforePresent") is False and item.get("afterPresent") is True
+                            for item in comparison["diffs"]
+                        )
+                    )
+                    if only_newer_api_defaults:
+                        for diff_item in comparison["diffs"]:
+                            dynamic_omitted_or_kept.append({
+                                "resource": action["name"],
+                                "path": str(diff_item.get("path", "")),
+                                "change": "kept-current",
+                                "reason": f"업그레이드된 Azure API({action['apiVersion']})에서 새로 추가된 기본 속성을 현재 값으로 수용합니다.",
+                            })
+                    elif comparison["status"] != "same":
                         steps[idx]["status"] = "failed"
                         if agent_step is not None:
                             agent_step["status"] = "failed"

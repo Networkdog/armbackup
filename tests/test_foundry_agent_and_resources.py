@@ -5,6 +5,7 @@ from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
+import pytest
 from conftest import SID, MemoryEvents
 
 from armbackup.backup import Backup
@@ -24,6 +25,7 @@ from armbackup.resource_profiles import (
     STORAGE_ACCOUNT,
     VM,
     VM_EXT,
+    VNET,
     WEB_PLAN,
     WEB_SITE,
     arm_identity,
@@ -562,3 +564,222 @@ def test_foundry_agent_dynamically_revises_plan_and_evolves_memory_for_azure_upd
     assert res2["status"] == "Succeeded"
     assert put_calls_after - put_calls_before == 1
     assert res2["agent"]["revisions"] == []
+
+
+def test_ssh_vm_with_cloned_disk_uses_attach_and_ignores_platform_image_id(tmp_path: Any) -> None:
+    console = make_console(tmp_path)
+    vnet_id = f"{SCOPE}/providers/Microsoft.Network/virtualNetworks/vnet-e2e"
+    subnet_id = f"{vnet_id}/subnets/snet-app"
+    console.arm.resources[vnet_id.lower()] = {
+        "id": vnet_id,
+        "name": "vnet-e2e",
+        "type": VNET,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "addressSpace": {"addressPrefixes": ["10.91.0.0/16"]},
+            "subnets": [{"id": subnet_id, "name": "snet-app", "properties": {"addressPrefix": "10.91.1.0/24"}}],
+            "virtualNetworkPeerings": [],
+        },
+    }
+    disk = {
+        "id": f"{SCOPE}/providers/Microsoft.Compute/disks/osdisk-ssh-vm",
+        "name": "osdisk-ssh-vm",
+        "type": DISK,
+        "location": "koreacentral",
+        "sku": {"name": "StandardSSD_LRS", "tier": "Standard"},
+        "properties": {
+            "provisioningState": "Succeeded",
+            "osType": "Linux",
+            "diskSizeGB": 30,
+            "diskIOPSReadWrite": 500,
+            "diskMBpsReadWrite": 60,
+            "creationData": {
+                "createOption": "FromImage",
+                "sourceUniqueId": "deadbeef",
+                "imageReference": {
+                    "id": f"/Subscriptions/{SID}/Providers/Microsoft.Compute/Locations/koreacentral/Publishers/Canonical/ArtifactTypes/VMImage/Offers/ubuntu-24_04-lts/Skus/server/Versions/24.04.202501010",
+                },
+            },
+        },
+    }
+    nic = {
+        "id": f"{SCOPE}/providers/Microsoft.Network/networkInterfaces/nic-ssh-vm",
+        "name": "nic-ssh-vm",
+        "type": NIC,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "allowPort25Out": False,
+            "defaultOutboundConnectivityEnabled": False,
+            "vnetEncryptionSupported": False,
+            "dnsSettings": {"dnsServers": [], "appliedDnsServers": [], "internalDomainNameSuffix": "internal.cloudapp.net"},
+            "ipConfigurations": [{
+                "name": "ipconfig1",
+                "properties": {
+                    "privateIPAllocationMethod": "Dynamic",
+                    "privateIPAddress": "10.91.1.4",
+                    "subnet": {"id": subnet_id},
+                },
+            }],
+        },
+    }
+    vm = {
+        "id": f"{SCOPE}/providers/Microsoft.Compute/virtualMachines/vm-ssh-01",
+        "name": "vm-ssh-01",
+        "type": VM,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "hardwareProfile": {"vmSize": "Standard_B2s"},
+            "osProfile": {
+                "computerName": "vm-ssh-01",
+                "adminUsername": "azureuser",
+                "linuxConfiguration": {
+                    "disablePasswordAuthentication": True,
+                    "ssh": {"publicKeys": [{"path": "/home/azureuser/.ssh/authorized_keys", "keyData": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey"}]},
+                },
+            },
+            "storageProfile": {
+                "imageReference": {"publisher": "Canonical", "offer": "ubuntu-24_04-lts", "sku": "server", "version": "latest", "exactVersion": "24.04.202501010"},
+                "osDisk": {
+                    "osType": "Linux",
+                    "name": "osdisk-ssh-vm",
+                    "createOption": "FromImage",
+                    "diskSizeGB": 30,
+                    "managedDisk": {"id": disk["id"], "storageAccountType": "StandardSSD_LRS"},
+                },
+            },
+            "networkProfile": {"networkInterfaces": [{"id": nic["id"], "properties": {"primary": True}}]},
+        },
+    }
+    console.arm.resources[subnet_id.lower()] = {
+        "id": subnet_id,
+        "name": "snet-app",
+        "type": f"{VNET}/subnets",
+        "location": "koreacentral",
+        "properties": {"provisioningState": "Succeeded", "addressPrefix": "10.91.1.0/24"},
+    }
+    for item in (disk, nic, vm):
+        console.arm.resources[str(item["id"]).lower()] = copy.deepcopy(item)
+
+    console.save_policy({"id": "ssh-vm-pol"}, {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [VM], "tags": []}})
+    cap = console.backup({"id": "ssh-vm-cap"}, {})
+    assert cap["capturedCount"] == 3
+
+    plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [vm["id"]],
+        "mode": "clone",
+        "includeRelated": True,
+        "clonePrefix": "drssh",
+        "acknowledgeExternal": True,
+    })
+    assert len(plan["actions"]) == 3
+    job: JsonObject = {"id": "ssh-vm-clone", "writeAttempted": False}
+    res = console.bundle_restore(job, {"planId": plan["id"], "approvalSha256": plan["approvalSha256"], "confirmGroup": ""})
+    assert res["status"] == "Succeeded"
+    cloned_vm = console.arm.resources[f"{SCOPE}/providers/Microsoft.Compute/virtualMachines/drssh-vm-ssh-01".lower()]
+    assert cloned_vm["properties"]["storageProfile"]["osDisk"]["createOption"] == "Attach"
+    assert cloned_vm["properties"]["storageProfile"]["osDisk"]["name"] == "drssh-osdisk-ssh-vm"
+    assert "osProfile" not in cloned_vm["properties"]
+
+
+def test_failed_step_hypotheses_and_structural_reference_paths_never_poison_memory(tmp_path: Any) -> None:
+    from armbackup.foundry_agent import _safe_drop_path
+
+    assert _safe_drop_path("properties.futureReadOnlyPreviewFlag") is True
+    assert _safe_drop_path("properties.storageProfile.osDisk.managedDisk.id") is False
+    assert _safe_drop_path("properties.networkProfile") is False
+    assert _safe_drop_path("properties.networkProfile.networkInterfaces[0].id") is False
+
+    class BadDropReasoner:
+        def ensure_agent(self) -> str:
+            return "armbackup-restore-agent"
+
+        def invoke_json(self, task: str, payload: JsonObject, *, previous_response_id: str = "") -> tuple[JsonObject, str]:
+            if task == "diagnose_step_failure_and_revise_plan":
+                return {"action": "drop_field", "fieldPath": "properties.extraFlag", "reason": "test hypothesis"}, "r2"
+            return {"strategy": "test", "stepNotes": []}, "r1"
+
+    foundry_cfg = FoundryAgentConfig(
+        project_endpoint="https://unit-foundry.services.ai.azure.com/api/projects/configvault",
+        model_deployment="gpt-4.1",
+    )
+    console = make_console(tmp_path, foundry=foundry_cfg, reasoner=BadDropReasoner())
+    sa = {
+        "id": f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stfailguard01",
+        "name": "stfailguard01",
+        "type": STORAGE_ACCOUNT,
+        "location": "koreacentral",
+        "sku": {"name": "Standard_LRS"},
+        "kind": "StorageV2",
+        "properties": {"provisioningState": "Succeeded", "minimumTlsVersion": "TLS1_2", "extraFlag": "v1"},
+    }
+    console.arm.resources[sa["id"].lower()] = copy.deepcopy(sa)
+    console.save_policy({"id": "fg-pol"}, {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT], "tags": []}})
+    cap = console.backup({"id": "fg-cap"}, {})
+    console.arm.resources[sa["id"].lower()]["properties"]["minimumTlsVersion"] = "TLS1_0"
+    plan = console.bundle_review({"runId": cap["runId"], "resourceIds": [sa["id"]], "mode": "update", "includeRelated": True, "acknowledgeExternal": True})
+
+    def always_fail_put(method: str, path: str, api: str | None = None, body: JsonObject | None = None) -> JsonObject:
+        if method == "PUT":
+            raise ArmHttpError(400, "InvalidParameter", target="extraFlag")
+        return orig_req(method, path, api, body)
+
+    orig_req = console.arm.request
+    console.arm.request = always_fail_put  # type: ignore[method-assign]
+    job: JsonObject = {"id": "fg-job", "writeAttempted": False}
+    with pytest.raises(ArmHttpError):
+        console.bundle_restore(job, {"planId": plan["id"], "approvalSha256": plan["approvalSha256"], "confirmGroup": SID})
+    # Unproven hypothesis from a failed step MUST NOT be persisted to long-term agent memory!
+    assert console.archive.names("console/agent-memory") == []
+
+
+def test_evolved_api_version_accepts_newly_introduced_default_fields_and_foundry_payload_shape(tmp_path: Any, monkeypatch: Any) -> None:
+    from armbackup.foundry_agent import FoundryProjectClient
+
+    captured_http: list[tuple[str, str, JsonObject]] = []
+
+    from azure.core.credentials import AccessToken
+
+    class FakeCred:
+        def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+            return AccessToken("fake-bearer", 4102444800)
+
+    client = FoundryProjectClient(
+        FoundryAgentConfig(
+            project_endpoint="https://aif-pilot-poc.services.ai.azure.com/api/projects/proj-azfirewallagent",
+            model_deployment="gpt-4.1",
+            agent_name="armbackup-restore-agent",
+        ),
+        FakeCred(),
+    )
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: JsonObject) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> JsonObject:
+            return self._payload
+
+    def fake_session_post(url: str, *, headers: dict[str, str], json: JsonObject, timeout: int) -> FakeResp:
+        captured_http.append(("POST", url, json))
+        if "/agents" in url:
+            return FakeResp(200, {"name": "armbackup-restore-agent"})
+        return FakeResp(200, {"id": "resp_live_shape", "output_text": '{"strategy":"ok","stepNotes":[]}'})
+
+    monkeypatch.setattr(client._session, "post", fake_session_post)
+    parsed, rid = client.invoke_json("plan_restore_workflow", {"mode": "update"})
+    assert rid == "resp_live_shape"
+    assert parsed["strategy"] == "ok"
+    post_calls = [c for c in captured_http if "/openai/v1/responses" in c[1]]
+    assert len(post_calls) == 1
+    assert "?" not in post_calls[0][1]
+    assert post_calls[0][2]["agent_reference"] == {"name": "armbackup-restore-agent", "type": "agent_reference"}
+    assert "agent" not in post_calls[0][2]
+

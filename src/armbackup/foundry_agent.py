@@ -166,13 +166,12 @@ class FoundryProjectClient:
             raise BackupError("Foundry project endpoint is not configured")
         self.ensure_agent()
         body: JsonObject = {
-            "model": self.config.model_deployment,
-            "agent": {"name": self.config.agent_name, "type": "agent_reference"},
+            "agent_reference": {"name": self.config.agent_name, "type": "agent_reference"},
             "input": json.dumps({"task": task, **payload}, ensure_ascii=False),
         }
         if previous_response_id:
             body["previous_response_id"] = previous_response_id
-        url = f"{self.config.project_endpoint}/openai/v1/responses?api-version=v1"
+        url = f"{self.config.project_endpoint}/openai/v1/responses"
         resp = self._session.post(
             url,
             headers=self._headers(),
@@ -260,7 +259,7 @@ class AgentMemoryStore:
             elif kind == "drop_field":
                 fpath = str(entry.get("fieldPath", ""))
                 reason = str(entry.get("reason", "")) or f"이전 복원 경험에서 학습된 제외 속성({fpath})입니다."
-                if fpath and _safe_mutable_path(fpath):
+                if fpath and _safe_drop_path(fpath):
                     drop_paths.setdefault(rtype, {})[fpath] = reason
             elif kind == "immutable_field":
                 fpath = str(entry.get("fieldPath", ""))
@@ -389,6 +388,23 @@ def _parse_api_versions_from_error(message: str, *, exclude: str = "") -> list[s
     return [ver for ver in dict.fromkeys(found) if ver != exclude]
 
 
+_PROTECTED_STRUCTURAL_PATHS = {
+    "properties",
+    "properties.networkprofile",
+    "properties.networkprofile.networkinterfaces",
+    "properties.storageprofile",
+    "properties.storageprofile.osdisk",
+    "properties.storageprofile.osdisk.manageddisk",
+    "properties.storageprofile.osdisk.createoption",
+    "properties.osprofile.computername",
+    "properties.creationdata",
+    "properties.creationdata.createoption",
+    "properties.creationdata.sourceresourceid",
+    "properties.ipconfigurations",
+    "properties.subnets",
+}
+
+
 def _safe_mutable_path(path: str) -> bool:
     clean = path.strip().lstrip("$.")
     if clean.startswith("resource."):
@@ -399,6 +415,18 @@ def _safe_mutable_path(path: str) -> bool:
     if first in FORBIDDEN_DROP_ROOTS:
         return False
     return bool(re.fullmatch(r"[A-Za-z0-9_.\[\]=*-]+", clean))
+
+
+def _safe_drop_path(path: str) -> bool:
+    if not _safe_mutable_path(path):
+        return False
+    clean = path.strip().lstrip("$.")
+    if clean.startswith("resource."):
+        clean = clean[9:]
+    normalized = re.sub(r"\[[^\]]*\]", "", clean.lower())
+    if normalized.endswith(".id") or normalized in _PROTECTED_STRUCTURAL_PATHS:
+        return False
+    return True
 
 
 def _normalize_error_field_path(raw_path: str, body: JsonObject) -> str:
@@ -763,6 +791,8 @@ class RestoreAgentOrchestrator:
                         "apiVersion": action.get("apiVersion", ""),
                         "httpStatus": exc.status,
                         "errorCode": err_code,
+                        "errorTarget": str(getattr(exc, "target", "") or ""),
+                        "supportedApiVersions": list(getattr(exc, "supported_api_versions", ()) or ()),
                         "errorMessage": err_msg[:500],
                         "bodyTopKeys": list(action.get("body", {}).keys()) if isinstance(action.get("body"), dict) else [],
                         "propertyKeys": (
@@ -787,21 +817,28 @@ class RestoreAgentOrchestrator:
         # 1. API version retirement / update adaptation
         low_code = err_code.lower()
         low_msg = err_msg.lower()
+        supported_from_err = tuple(getattr(exc, "supported_api_versions", ()) or ())
         if (
-            "apiversion" in low_code
+            bool(supported_from_err)
+            or "apiversion" in low_code
             or "api-version" in low_msg
             or ("noregisteredproviderfound" in low_code and "api-versions" in low_msg)
             or agent_suggestion.get("action") == "upgrade_api_version"
         ):
             suggested_ver = str(agent_suggestion.get("apiVersion") or "")
+            valid_suggested = (
+                bool(DATE_API_RE.fullmatch(suggested_ver))
+                and suggested_ver != action.get("apiVersion")
+                and (not supported_from_err or suggested_ver in supported_from_err)
+            )
             resolved_ver = (
                 suggested_ver
-                if DATE_API_RE.fullmatch(suggested_ver) and suggested_ver != action.get("apiVersion")
+                if valid_suggested
                 else self.api_resolver.resolve_latest_api_version(
                     subscription_id,
                     rtype,
                     error_message=err_msg,
-                    supported_from_error=tuple(getattr(exc, "supported_api_versions", ()) or ()),
+                    supported_from_error=supported_from_err,
                     current_api=str(action.get("apiVersion", "")),
                 )
             )
@@ -831,6 +868,7 @@ class RestoreAgentOrchestrator:
                         st["apiVersion"] = resolved_ver
                 if pending_memories is not None:
                     pending_memories.append({
+                        "_step": step_index,
                         "kind": "api_version_override",
                         "resourceType": rtype,
                         "apiVersion": resolved_ver,
@@ -882,6 +920,7 @@ class RestoreAgentOrchestrator:
                         )
                         if pending_memories is not None:
                             pending_memories.append({
+                                "_step": step_index,
                                 "kind": "immutable_field",
                                 "resourceType": rtype,
                                 "fieldPath": candidate_path,
@@ -908,7 +947,7 @@ class RestoreAgentOrchestrator:
                 or "is not recognized" in low_msg
                 or agent_suggestion.get("action") == "drop_field"
             )
-            if is_readonly_or_unsupported and candidate_path:
+            if is_readonly_or_unsupported and candidate_path and _safe_drop_path(candidate_path):
                 if _delete_field_path(body, candidate_path.split(".")):
                     for rem_action in remaining_actions:
                         if str(rem_action.get("resourceType", "")).lower() == rtype and isinstance(rem_action.get("body"), dict):
@@ -935,6 +974,7 @@ class RestoreAgentOrchestrator:
                     )
                     if pending_memories is not None:
                         pending_memories.append({
+                            "_step": step_index,
                             "kind": "drop_field",
                             "resourceType": rtype,
                             "fieldPath": candidate_path,
@@ -985,6 +1025,11 @@ class RestoreAgentOrchestrator:
         pending_memories: list[JsonObject],
     ) -> list[JsonObject]:
         steps = agent_state.get("steps") or []
+        verified_steps = {
+            int(s["step"])
+            for s in steps
+            if isinstance(s, dict) and s.get("status") in {"applied", "succeeded"} and isinstance(s.get("step"), int)
+        }
         executed_types = sorted({
             str(s.get("resourceType", "")).lower()
             for s in steps
@@ -992,8 +1037,9 @@ class RestoreAgentOrchestrator:
         })
         revisions = agent_state.get("revisions") or []
         candidates = [
-            {**item, "runId": run_id}
+            {**{k: v for k, v in item.items() if k != "_step"}, "runId": run_id}
             for item in pending_memories
+            if item.get("_step") is None or int(item["_step"]) in verified_steps
         ]
         if succeeded and revisions and executed_types:
             rev_summaries = "; ".join(str(r.get("summary", "")) for r in revisions[:3] if isinstance(r, dict))

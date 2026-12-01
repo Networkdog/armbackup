@@ -305,6 +305,8 @@ def topology(envelopes: list[JsonObject]) -> JsonObject:
         if node["body"] is None:
             continue
         for reference in references(node["body"]):
+            if "/resourcegroups/" not in str(reference["id"]).lower():
+                continue
             if node["resourceType"] in {AGW, LB} and reference["id"].lower().startswith(key + "/"):
                 continue
             owner = dependency_owner(reference["id"], identifiers)

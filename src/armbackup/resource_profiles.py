@@ -88,6 +88,8 @@ def _default_api_version(kind: str) -> str:
         return "2024-02-01"
     if kind.startswith("microsoft.network/privatednszones"):
         return "2024-06-01"
+    if kind == DISK:
+        return "2024-03-02"
     if kind.startswith("microsoft.compute/"):
         return "2024-07-01"
     if kind.startswith("microsoft.web/"):
@@ -294,6 +296,7 @@ _UNIVERSAL_READONLY_KEYS = {
     "createdTime",
     "changedTime",
     "lastModifiedTime",
+    "lastEnabledTime",
     "timeCreated",
     "instanceView",
     "statuses",
@@ -302,7 +305,8 @@ _UNIVERSAL_READONLY_KEYS = {
 _ADAPTIVE_READONLY_PROPERTIES: dict[str, set[str]] = {
     AZFW: {"hubIPAddresses"},
     FW_POLICY: {"firewalls", "childPolicies", "ruleCollectionGroups", "size"},
-    NAT_GW: {"subnets"},
+    FW_RCG: {"size"},
+    NAT_GW: {"subnets", "scope"},
     PRIVATE_DNS: {
         "maxNumberOfRecordSets",
         "numberOfRecordSets",
@@ -313,7 +317,16 @@ _ADAPTIVE_READONLY_PROPERTIES: dict[str, set[str]] = {
         "internalId",
     },
     PRIVATE_DNS_LINK: {"virtualNetworkLinkState"},
-    NIC: {"macAddress", "virtualMachine", "hostedWorkloads", "tapConfigurations", "primary"},
+    NIC: {
+        "macAddress",
+        "virtualMachine",
+        "hostedWorkloads",
+        "tapConfigurations",
+        "primary",
+        "allowPort25Out",
+        "defaultOutboundConnectivityEnabled",
+        "vnetEncryptionSupported",
+    },
     VM: {"vmId"},
     VMSS: {"uniqueId"},
     DISK: {
@@ -321,6 +334,8 @@ _ADAPTIVE_READONLY_PROPERTIES: dict[str, set[str]] = {
         "managedByExtended",
         "diskState",
         "diskSizeBytes",
+        "diskIOPSReadWrite",
+        "diskMBpsReadWrite",
         "uniqueId",
         "shareInfo",
         "LastOwnershipUpdateTime",
@@ -378,6 +393,56 @@ _ADAPTIVE_READONLY_PROPERTIES: dict[str, set[str]] = {
         "failoverInProgress",
     },
     UAMI: {"tenantId", "principalId", "clientId"},
+}
+
+_ADAPTIVE_WRITABLE_ROOT_PROPERTIES: dict[str, set[str]] = {
+    WEB_SITE: {
+        "serverFarmId",
+        "httpsOnly",
+        "enabled",
+        "clientAffinityEnabled",
+        "clientAffinityProxyEnabled",
+        "clientCertEnabled",
+        "clientCertMode",
+        "clientCertExclusionPaths",
+        "publicNetworkAccess",
+        "virtualNetworkSubnetId",
+        "vnetRouteAllEnabled",
+        "vnetImagePullEnabled",
+        "vnetContentShareEnabled",
+        "vnetBackupRestoreEnabled",
+        "keyVaultReferenceIdentity",
+        "dailyMemoryTimeQuota",
+        "redundancyMode",
+        "storageAccountRequired",
+        "endToEndEncryptionEnabled",
+        "managedEnvironmentId",
+        "functionAppConfig",
+        "daprConfig",
+        "dnsConfiguration",
+        "siteConfig",
+    },
+    WEB_PLAN: {
+        "reserved",
+        "perSiteScaling",
+        "elasticScaleEnabled",
+        "maximumElasticWorkerCount",
+        "isSpot",
+        "zoneRedundant",
+        "targetWorkerCount",
+        "targetWorkerSizeId",
+    },
+}
+
+_SITE_CONFIG_COMPUTED_KEYS = {
+    "minimumElasticInstanceCount",
+    "functionAppScaleLimit",
+    "clusteringEnabled",
+    "webJobsEnabled",
+    "numberOfWorkers",
+    "publishingUsername",
+    "machineKey",
+    "scmIpSecurityRestrictionsUseMain",
 }
 
 _SECRET_FIELD_NAMES = {
@@ -453,11 +518,16 @@ def _project_adaptive_value(
     own_id: str,
     omissions: list[JsonObject],
     root_readonly: set[str] | None = None,
+    root_allowlist: set[str] | None = None,
 ) -> object:
     if isinstance(value, dict):
         result: JsonObject = {}
         extra_readonly = root_readonly or set()
         for key, child in value.items():
+            if child is None:
+                continue
+            if root_allowlist is not None and key not in root_allowlist:
+                continue
             if key in _UNIVERSAL_READONLY_KEYS or key in extra_readonly:
                 continue
             if "[" in path and key == "type":
@@ -478,6 +548,14 @@ def _project_adaptive_value(
                     "change": "dropped",
                     "reason": "Container App 시크릿 원문 값(value)은 재전송 대상에서 제외합니다.",
                 })
+                continue
+            if path == "properties.siteConfig" and key in _SITE_CONFIG_COMPUTED_KEYS:
+                continue
+            if path == "properties.dnsSettings" and key in {"appliedDnsServers", "internalDomainNameSuffix"}:
+                continue
+            if path == "properties.storageProfile.imageReference" and key == "exactVersion":
+                continue
+            if path == "properties.creationData" and key == "sourceUniqueId":
                 continue
             if path == "properties.configuration.ingress" and key == "fqdn":
                 continue
@@ -521,6 +599,7 @@ def _project_adaptive(raw: JsonObject, resource_type: str, omissions: list[JsonO
                 own_id=own_id,
                 omissions=omissions,
                 root_readonly=_ADAPTIVE_READONLY_PROPERTIES.get(kind, set()),
+                root_allowlist=_ADAPTIVE_WRITABLE_ROOT_PROPERTIES.get(kind),
             ),
             "projected properties",
         )
@@ -727,11 +806,22 @@ def configuration_body(raw: JsonObject, resource_type: str) -> JsonObject:
             pprops = pool.get("properties") if isinstance(pool, dict) else None
             if isinstance(pprops, dict) and pprops.get("backendAddresses") == []:
                 pprops.pop("backendAddresses", None)
+    if resource_type == NIC:
+        for ip_cfg in body.get("properties", {}).get("ipConfigurations") or []:
+            ip_props = ip_cfg.get("properties") if isinstance(ip_cfg, dict) else None
+            if isinstance(ip_props, dict) and str(ip_props.get("privateIPAllocationMethod", "")).lower() == "dynamic":
+                ip_props.pop("privateIPAddress", None)
+    if resource_type == VM:
+        os_disk = body.get("properties", {}).get("storageProfile", {}).get("osDisk")
+        if isinstance(os_disk, dict) and str(os_disk.get("createOption", "")).lower() == "attach":
+            os_disk.pop("diskSizeGB", None)
+            os_disk.pop("osDiskSizeGB", None)
     own_id = str(raw.get("id", "")).lower()
 
     def normalize(value: object, path: str = "") -> object:
         if isinstance(value, str) and path.endswith(".id") and value.lower().startswith("/subscriptions/"):
-            arm_identity(value)
+            if "/resourcegroups/" in value.lower():
+                arm_identity(value)
             return value.lower()
         if isinstance(value, list):
             items = [normalize(child, path + "[]") for child in value]

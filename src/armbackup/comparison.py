@@ -22,10 +22,12 @@ def configuration(raw: JsonObject, resource_type: str) -> JsonObject:
             return configuration_body(raw, resource_type)
         raise BackupError("No reviewed comparison profile for this resource type")
     body = {key: deepcopy(value) for key, value in raw.items()
-            if key not in {"id", "name", "type", "etag", "systemData"}}
+            if key not in {"id", "name", "type", "etag", "systemData", "createdTime", "changedTime"}}
     props = object_value(body.get("properties"), "virtual network properties")
     for field in ("provisioningState", "resourceGuid"):
         props.pop(field, None)
+    if props.get("virtualNetworkPeerings") == []:
+        props.pop("virtualNetworkPeerings", None)
     for subnet in props.get("subnets", []):
         subnet = object_value(subnet, "subnet")
         for field in ("id", "etag", "type"):
