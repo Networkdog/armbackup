@@ -84,6 +84,13 @@ test("a chosen calendar record passes its historical source and restore/clone in
 
 test("hover bar sits above the matrix, handles multiple intra-day backups, and renders diff-only backup vs current view with restore/clone buttons", () => {
   const state = fixture();
+  state.runs.push({
+    id: "single-day-run",
+    capturedAt: "2026-11-01T15:00:00Z",
+    status: "Captured",
+    kind: "scheduled",
+    snapshots: [state.runs[0].snapshots[0]],
+  });
   state.runs[0].snapshots = [{
     ...state.runs[0].snapshots[0],
     comparison: {
@@ -119,7 +126,13 @@ test("hover bar sits above the matrix, handles multiple intra-day backups, and r
   const hoverMarkup = panel.previewHtml(multiDayCell);
   assert.match(hoverMarkup, /하루 2회 백업/);
   assert.equal((hoverMarkup.match(/data-select-record=/g) || []).length, 2);
+  assert.match(dayRoot.innerHTML, /class="timepoint-bridge is-multi state-changed"/);
+  assert.doesNotMatch(dayRoot.innerHTML, /class="comparison-sides"/);
+  assert.equal((dayRoot.innerHTML.match(/class="timepoint-step-hit"/g) || []).length, 2);
+  assert.ok(dayRoot.innerHTML.indexOf("00:10:00 KST") < dayRoot.innerHTML.indexOf("2026.11.04 09:00:00 KST"));
+  assert.match(dayRoot.innerHTML, /1회차 · 수동 백업/);
   assert.match(dayRoot.innerHTML, /선택한 백업 시점/);
+  assert.match(dayRoot.innerHTML, /선택 시점 이후 1시간 경과/);
   assert.match(dayRoot.innerHTML, /현재 시점/);
   assert.match(dayRoot.innerHTML, /properties\.sku\.capacity/);
   assert.match(dayRoot.innerHTML, /data-restore-intent="restore"[^>]*>복원<\/button>/);
@@ -128,6 +141,14 @@ test("hover bar sits above the matrix, handles multiple intra-day backups, and r
   const olderRecord = data.records.find((item) => item.afterRunId === "older");
   panel.selectRecord(olderRecord);
   assert.match(dayRoot.innerHTML, /Run older/);
+  assert.match(dayRoot.innerHTML, /is-backup is-selected[\s\S]*Run older/);
+  assert.match(dayRoot.innerHTML, /is-backup is-after-selected/);
+  assert.match(dayRoot.innerHTML, /선택 시점 이후 9시간 50분 경과/);
+
+  const singleDayCell = panel.cells.find((cell) => cell.date === "2026-11-02");
+  panel.selectDate(singleDayCell);
+  assert.match(dayRoot.innerHTML, /class="timepoint-bridge state-same"/);
+  assert.doesNotMatch(dayRoot.innerHTML, /is-multi/);
 });
 
 test("diff workbench classifies modified, added, and removed properties with group chips, path breakdown, and category filter", () => {

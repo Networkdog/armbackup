@@ -865,15 +865,39 @@ function renderRestorePlanSection() {
         ? `<div class="notice error" data-persist>${icon("alert")}예시 작업을 완료하지 못했습니다. ${esc(r.error)}</div><p class="small-text muted">저장된 안전 백업은 삭제하지 않습니다. 데이터를 다시 확인한 뒤 계획을 새로 검토해 주세요.</p><div class="wizard-actions"><a class="button" href="#logs">예시 로그 보기</a><button class="button primary" data-action="retry-restore-review">계획 다시 검토</button></div>`
         : plan
           ? `<div class="bundle-plan">
-        <ol class="plan-action-list"><li><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></li></ol>
-        <p class="small-text muted">대상 ID: <code class="mono">${esc(plan.targetId)}</code> (실제 Azure 미호출 · 브라우저 예시)</p>
-        ${isClone ? "" : `<label class="check-label"><input type="checkbox" id="restore-confirm" ${r.confirmed ? "checked" : ""}>예시 안전 백업 보관 후 예시 데이터를 복원합니다.</label>`}
-        <div class="plan-execute-row"><button class="button primary" type="button" id="execute-restore" data-action="execute-restore" ${isClone || r.confirmed ? "" : "disabled"}>${icon(isClone ? "layers" : "restore")}${isClone ? "예시 복제 실행" : "안전 백업 후 예시 복원"}</button><button class="button ghost small" type="button" data-action="restore-next">${icon("refresh")}다시 검토</button></div>
+        <div class="plan-subsection">
+          <div class="plan-subsection-head">
+            <div class="plan-subsection-title-group">
+              <h3 class="plan-subsection-title">${isClone ? "생성될 리소스" : "적용 대상 리소스"}</h3>
+              <span class="count-pill">1개</span>
+            </div>
+          </div>
+          <div class="table-scroll plan-table-wrap">
+            <table class="plan-table" aria-label="${isClone ? "생성될 리소스 목록" : "적용 대상 리소스 목록"}">
+              <thead><tr><th class="plan-col-step">순서</th><th>${isClone ? "원본 → 대상 리소스" : "대상 리소스"}</th><th class="plan-col-op">작업</th></tr></thead>
+              <tbody><tr><td class="plan-col-step"><span class="agent-step-num">1</span></td><td><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span><small class="plan-row-sub mono">${esc(plan.targetId)}</small></td><td class="plan-col-op"><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="plan-approval-footer">
+          <small class="plan-expiry-note">실제 Azure 미호출 · 브라우저 예시 데이터 기준</small>
+          ${isClone ? "" : `<label class="check-label"><input type="checkbox" id="restore-confirm" ${r.confirmed ? "checked" : ""}>예시 안전 백업 보관 후 예시 데이터를 복원합니다.</label>`}
+          <div class="plan-execute-row"><button class="button primary" type="button" id="execute-restore" data-action="execute-restore" ${isClone || r.confirmed ? "" : "disabled"}>${icon(isClone ? "layers" : "restore")}${isClone ? "예시 복제 실행" : "안전 백업 후 예시 복원"}</button><button class="button ghost small" type="button" data-action="restore-next">${icon("refresh")}다시 검토</button></div>
+        </div>
       </div>`
-          : `<div class="plan-draft">
-        <ol class="plan-preview-list" aria-label="${isClone ? "생성될 복제 리소스 목록" : "복원 적용 대상 목록"}">
-          <li><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span><span class="relation-label">${isClone ? "주 리소스" : (canUpdate ? "기존 설정 업데이트" : "삭제 리소스 재생성")}</span></li>
-        </ol>
+          : `<div class="plan-draft plan-subsection">
+        <div class="plan-subsection-head">
+          <div class="plan-subsection-title-group">
+            <h3 class="plan-subsection-title">${isClone ? "예상 복제 리소스" : "예상 복원 대상"}</h3>
+            <span class="count-pill">1개</span>
+          </div>
+        </div>
+        <div class="table-scroll plan-table-wrap">
+          <table class="plan-table" aria-label="${isClone ? "생성될 복제 리소스 목록" : "복원 적용 대상 목록"}">
+            <thead><tr><th>${isClone ? "원본 → 생성될 리소스" : "대상 리소스"}</th><th class="plan-col-op">역할 · 처리</th></tr></thead>
+            <tbody><tr><td><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span></td><td class="plan-col-op"><span class="relation-label">${isClone ? "주 리소스" : (canUpdate ? "기존 설정 업데이트" : "삭제 리소스 재생성")}</span></td></tr></tbody>
+          </table>
+        </div>
         <p class="plan-draft-note">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 실환경에서는 전용 공용 IP 동반 생성과 고유 DNS·사설 IP 자동 보정이 함께 적용됩니다." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</p>
         <div class="plan-review-trigger"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button></div>
       </div>`;

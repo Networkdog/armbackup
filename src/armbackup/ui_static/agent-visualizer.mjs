@@ -32,11 +32,14 @@ function engineBadgeHtml(agent, { esc, icon }) {
   return `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(label)}</span>`;
 }
 
-export function renderAgentPlanCard(agentPlan, { esc, icon }) {
+export function renderAgentPlanCard(agentPlan, { esc, icon, actions = [], clone = false }) {
   if (!agentPlan || typeof agentPlan !== "object") return "";
   const steps = Array.isArray(agentPlan.steps) ? agentPlan.steps : [];
   const recalled = Array.isArray(agentPlan.recalledMemories) ? agentPlan.recalledMemories : [];
   const version = Number(agentPlan.planVersion) || 1;
+  const actionByKey = new Map(
+    (Array.isArray(actions) ? actions : []).map((act) => [String(act.resourceId || "").toLowerCase(), act]),
+  );
 
   const recalledHtml = recalled.length
     ? `<details class="agent-memory-drawer">
@@ -55,42 +58,66 @@ export function renderAgentPlanCard(agentPlan, { esc, icon }) {
     ? `<p class="agent-fallback-note" role="note">${icon("info")}<span>Foundry 원격 호출 대신 로컬 적응형 계획 엔진으로 전환했습니다 (${esc(agentPlan.fallbackReason)}). 단계별 피드백 보정과 진화 메모리는 동일하게 동작합니다.</span></p>`
     : "";
 
-  const pipelineHtml = steps.length
-    ? `<ol class="agent-step-pipeline" aria-label="에이전트 리소스별 작업 계획 단계">
-        ${steps.map((step) => {
-          const meta = STEP_STATE_META[step.status] || STEP_STATE_META.planned;
-          const opText = step.operation === "clone" ? "복제 생성" : (step.operation === "update" ? "업데이트" : "생성");
-          return `<li class="agent-step-node ${meta.cls}">
-            <div class="agent-step-top">
-              <span class="agent-step-num">${esc(step.step)}</span>
-              <div class="agent-step-ident">
-                <strong>${esc(step.name || String(step.resourceId || "").split("/").at(-1))}</strong>
-                <small>${esc(step.label || step.resourceType || "")} · API <code>${esc(step.apiVersion || "—")}</code></small>
-              </div>
-              <span class="relation-label ${step.risk === "medium" || step.risk === "high" ? "placeholder" : ""}">${esc(opText)}</span>
-            </div>
-            <p class="agent-step-rationale">${esc(step.rationale || "")}</p>
-            ${Array.isArray(step.preconditions) && step.preconditions.length
-              ? `<small class="agent-step-check">사전 점검: ${esc(step.preconditions[0])} · 검증: ${esc(step.verification || "")}</small>`
-              : ""}
-          </li>`;
-        }).join("")}
-      </ol>`
+  const tableHtml = steps.length
+    ? `<div class="table-scroll plan-table-wrap">
+        <table class="plan-table agent-step-table" aria-label="에이전트 리소스별 작업 계획 단계">
+          <thead>
+            <tr>
+              <th class="plan-col-step">순서</th>
+              <th class="plan-col-resource">대상 리소스 · 종류</th>
+              <th class="plan-col-rationale">계획 근거 · 검증 기준</th>
+              <th class="plan-col-op">작업</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${steps.map((step) => {
+              const meta = STEP_STATE_META[step.status] || STEP_STATE_META.planned;
+              const opText = step.operation === "clone" ? "복제 생성" : (step.operation === "update" ? "업데이트" : "생성");
+              const act = actionByKey.get(String(step.resourceId || "").toLowerCase());
+              const targetName = step.name || act?.name || String(step.resourceId || "").split("/").at(-1);
+              const srcName = String(step.sourceResourceId || act?.sourceResourceId || "").split("/").at(-1);
+              const mappingHtml = clone && srcName && srcName !== targetName
+                ? `<span class="plan-item-mapping">${esc(srcName)} ${icon("arrow")} <strong>${esc(targetName)}</strong></span>`
+                : `<strong>${esc(targetName)}</strong>`;
+              const precond = Array.isArray(step.preconditions) && step.preconditions.length ? step.preconditions[0] : "";
+              const checkParts = [
+                precond ? `사전 점검: ${precond}` : "",
+                step.verification ? `검증: ${step.verification}` : "",
+              ].filter(Boolean).join(" · ");
+              return `<tr class="agent-step-row ${meta.cls}" title="${esc(step.resourceId || "")}">
+                <td class="plan-col-step"><span class="agent-step-num">${esc(step.step)}</span></td>
+                <td class="plan-col-resource">
+                  <div class="agent-step-ident">
+                    ${mappingHtml}
+                    <small>${esc(step.label || step.resourceType || "")} · API <code>${esc(step.apiVersion || "—")}</code></small>
+                  </div>
+                </td>
+                <td class="plan-col-rationale">
+                  <p class="agent-step-rationale">${esc(step.rationale || "")}</p>
+                  ${checkParts ? `<small class="agent-step-check">${esc(checkParts)}</small>` : ""}
+                </td>
+                <td class="plan-col-op"><span class="relation-label ${step.risk === "medium" || step.risk === "high" ? "placeholder" : ""}">${esc(opText)}</span></td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>`
     : "";
 
-  return `<section class="agent-plan-card" aria-label="Foundry 에이전트 동적 작업 계획">
-    <div class="agent-card-head">
-      <div class="agent-card-title">
+  return `<div class="plan-subsection agent-plan-block" role="region" aria-label="Foundry 에이전트 동적 작업 계획">
+    <div class="plan-subsection-head">
+      <div class="plan-subsection-title-group">
+        <h3 class="plan-subsection-title">실행 계획 및 단계별 전략</h3>
         ${engineBadgeHtml(agentPlan, { esc, icon })}
         <span class="count-pill">계획 v${version}</span>
       </div>
       <button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리${recalled.length ? ` (${recalled.length})` : ""}</button>
     </div>
-    <p class="agent-strategy-text">${esc(agentPlan.strategy || "")}</p>
+    ${agentPlan.strategy ? `<p class="agent-strategy-text">${esc(agentPlan.strategy)}</p>` : ""}
     ${fallbackHtml}
     ${recalledHtml}
-    ${pipelineHtml}
-  </section>`;
+    ${tableHtml}
+  </div>`;
 }
 
 export function renderAgentExecutionPipeline(agent, { esc, icon, formatTime }) {
@@ -119,27 +146,41 @@ export function renderAgentExecutionPipeline(agent, { esc, icon, formatTime }) {
     : "";
 
   const stepsHtml = steps.length
-    ? `<ol class="agent-step-pipeline is-live" aria-label="리소스별 실시간 수행 및 피드백 상태">
-        ${steps.map((step) => {
-          const meta = STEP_STATE_META[step.status] || STEP_STATE_META.planned;
-          const feedbacks = Array.isArray(step.feedback) ? step.feedback : [];
-          const lastFb = feedbacks.at(-1);
-          const attemptText = Number(step.attempts) > 1 ? ` · 재시도 ${step.attempts}회` : "";
-          const durText = typeof step.durationMs === "number" ? ` · ${(step.durationMs / 1000).toFixed(1)}s` : "";
-          return `<li class="agent-step-node ${meta.cls} ${step.revised ? "is-revised" : ""}">
-            <div class="agent-step-top">
-              <span class="agent-step-num">${esc(step.step)}</span>
-              <div class="agent-step-ident">
-                <strong>${esc(step.name || String(step.resourceId || "").split("/").at(-1))}</strong>
-                <small>${esc(step.label || step.resourceType || "")} · API <code>${esc(step.apiVersion || "—")}</code>${esc(attemptText)}${esc(durText)}</small>
-              </div>
-              <span class="agent-step-badge ${meta.cls}">${icon(meta.icon)}${esc(step.revised && step.status === "running" ? "계획 수정 재실행" : meta.label)}</span>
-            </div>
-            ${step.revisionSummary ? `<small class="agent-step-revision-note">${icon("refresh")}계획 보정: ${esc(step.revisionSummary)}</small>` : ""}
-            ${lastFb ? `<small class="agent-step-feedback">피드백: [${esc(lastFb.code || lastFb.httpStatus)}] ${esc(lastFb.message || "")}</small>` : ""}
-          </li>`;
-        }).join("")}
-      </ol>`
+    ? `<div class="table-scroll plan-table-wrap">
+        <table class="plan-table agent-step-table is-live" aria-label="리소스별 실시간 수행 및 피드백 상태">
+          <thead>
+            <tr>
+              <th class="plan-col-step">순서</th>
+              <th class="plan-col-resource">대상 리소스 · API</th>
+              <th class="plan-col-rationale">실시간 피드백 · 보정 내역</th>
+              <th class="plan-col-op">상태</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${steps.map((step) => {
+              const meta = STEP_STATE_META[step.status] || STEP_STATE_META.planned;
+              const feedbacks = Array.isArray(step.feedback) ? step.feedback : [];
+              const lastFb = feedbacks.at(-1);
+              const attemptText = Number(step.attempts) > 1 ? ` · 재시도 ${step.attempts}회` : "";
+              const durText = typeof step.durationMs === "number" ? ` · ${(step.durationMs / 1000).toFixed(1)}s` : "";
+              return `<tr class="agent-step-row ${meta.cls} ${step.revised ? "is-revised" : ""}">
+                <td class="plan-col-step"><span class="agent-step-num">${esc(step.step)}</span></td>
+                <td class="plan-col-resource">
+                  <div class="agent-step-ident">
+                    <strong>${esc(step.name || String(step.resourceId || "").split("/").at(-1))}</strong>
+                    <small>${esc(step.label || step.resourceType || "")} · API <code>${esc(step.apiVersion || "—")}</code>${esc(attemptText)}${esc(durText)}</small>
+                  </div>
+                </td>
+                <td class="plan-col-rationale">
+                  ${step.revisionSummary ? `<small class="agent-step-revision-note">${icon("refresh")}계획 보정: ${esc(step.revisionSummary)}</small>` : ""}
+                  ${lastFb ? `<small class="agent-step-feedback">[${esc(lastFb.code || lastFb.httpStatus)}] ${esc(lastFb.message || "")}</small>` : `<small class="agent-step-check">${esc(step.rationale || "수행 대기")}</small>`}
+                </td>
+                <td class="plan-col-op"><span class="agent-step-badge ${meta.cls}">${icon(meta.icon)}${esc(step.revised && step.status === "running" ? "계획 수정 재실행" : meta.label)}</span></td>
+              </tr>`;
+            }).join("")}
+          </tbody>
+        </table>
+      </div>`
     : "";
 
   const timelineHtml = timeline.length > 1

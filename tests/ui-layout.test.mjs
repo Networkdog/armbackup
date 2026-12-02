@@ -311,6 +311,14 @@ test("restore stepper stacks collapsible step sections vertically and keeps spac
   assert.match(liveApp, /toggle-restore-step/);
   assert.match(demo, /scrollRestoreSectionIntoView\(/);
   assert.match(liveApp, /scrollRestoreSectionIntoView\(/);
+
+  const baseWidthRem = Number(rule('dialog[data-modal-kind="resource-picker"]').match(/width:\s*min\(([\d.]+)rem/)?.[1]);
+  const targetWidthRem = Number(rule('dialog[data-modal-kind="target-location-picker"]').match(/width:\s*min\(([\d.]+)rem/)?.[1]);
+  assert.equal(baseWidthRem, 58);
+  assert.equal(Number((targetWidthRem / baseWidthRem).toFixed(2)), 1.3);
+  const baseTreeRem = Number(rule(".picker-body").match(/grid-template-columns:\s*([\d.]+)rem/)?.[1]);
+  const targetTreeRem = Number(rule('dialog[data-modal-kind="target-location-picker"] .picker-body:not(.picker-body-flat)').match(/grid-template-columns:\s*([\d.]+)rem/)?.[1]);
+  assert.equal(Number((targetTreeRem / baseTreeRem).toFixed(2)), 1.3);
 });
 
 

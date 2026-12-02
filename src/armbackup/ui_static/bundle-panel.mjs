@@ -734,18 +734,56 @@ export function nonRestorableItems(plan) {
 export function adjustmentList(plan) {
   const deduped = dedupePlanAdjustments(plan);
   const rows = [
-    ...deduped.map((item) => `<li title="${esc(item.reason)}"><span>${esc(item.name)} · ${esc(item.path)}</span><span class="relation-label ${item.change === "placeholder" || item.change === "deferred-portal" ? "placeholder" : ""}">${esc(CHANGE_LABELS[item.change] || item.change)}</span><small>${esc(item.reason)}</small></li>`),
-    ...(plan.actions || []).flatMap((action) => (action.warnings || []).map((text) => `<li><span>${esc(action.name)}</span><span class="relation-label shared">주의</span><small>${esc(text)}</small></li>`)),
+    ...deduped.map((item) => `<tr title="${esc(item.reason)}">
+      <td class="plan-col-resource"><strong>${esc(item.name)}</strong><small class="mono">${esc(item.path)}</small></td>
+      <td class="plan-col-badge"><span class="relation-label ${item.change === "placeholder" || item.change === "deferred-portal" ? "placeholder" : ""}">${esc(CHANGE_LABELS[item.change] || item.change)}</span></td>
+      <td class="plan-col-rationale">${esc(item.reason)}</td>
+    </tr>`),
+    ...(plan.actions || []).flatMap((action) => (action.warnings || []).map((text) => `<tr>
+      <td class="plan-col-resource"><strong>${esc(action.name)}</strong></td>
+      <td class="plan-col-badge"><span class="relation-label shared">주의</span></td>
+      <td class="plan-col-rationale">${esc(text)}</td>
+    </tr>`)),
   ];
   const skipped = nonRestorableItems(plan).length;
   const heading = skipped
-    ? `복원·복제 시 달라지는 값 (자동 보정·제외·유지·포털 후속 ${skipped}건 포함)`
+    ? `복원·복제 시 달라지는 값`
     : "복원·복제 시 달라지는 값";
   const portalTodos = Array.isArray(plan.portalTodos) ? plan.portalTodos : [];
   const todoHtml = portalTodos.length
-    ? `<div class="portal-todo-box"><h4>완료 후 Azure 포털 직접 설정 예정 (${portalTodos.length}건)</h4><ul class="portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul></div>`
+    ? `<div class="plan-subsection">
+        <div class="plan-subsection-head">
+          <div class="plan-subsection-title-group">
+            <h3 class="plan-subsection-title">완료 후 Azure 포털 직접 설정 항목</h3>
+            <span class="count-pill">${portalTodos.length}건</span>
+          </div>
+        </div>
+        <ul class="plan-flat-list portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul>
+      </div>`
     : "";
-  return `${todoHtml}${rows.length ? `<h4>${heading}</h4><ul class="adjustment-list">${rows.join("")}</ul>` : ""}`;
+  const adjHtml = rows.length
+    ? `<div class="plan-subsection">
+        <div class="plan-subsection-head">
+          <div class="plan-subsection-title-group">
+            <h3 class="plan-subsection-title">${heading}</h3>
+            <span class="count-pill">${skipped ? `자동 보정·제외·유지 ${skipped}건` : `${rows.length}건`}</span>
+          </div>
+        </div>
+        <div class="table-scroll plan-table-wrap">
+          <table class="plan-table adjustment-table" aria-label="${heading}">
+            <thead>
+              <tr>
+                <th class="plan-col-resource">리소스 · 속성 경로</th>
+                <th class="plan-col-badge">구분</th>
+                <th class="plan-col-rationale">사유</th>
+              </tr>
+            </thead>
+            <tbody>${rows.join("")}</tbody>
+          </table>
+        </div>
+      </div>`
+    : "";
+  return `${todoHtml}${adjHtml}`;
 }
 
 function configItemCardHtml({ itemKey, title, subtitle = "", checked, deferredHint, bodyHtml, locked, span2 = false }) {
@@ -1467,7 +1505,7 @@ export class BundlePanel {
     const portalItems = result.safetyRunId ? portalTargetLinks(result, tenantId) : [];
     const portalTodos = Array.isArray(result.portalTodos) ? result.portalTodos : [];
     const portalTodoHtml = portalTodos.length
-      ? `<div class="portal-todo-box result-portal-todos"><h3>Azure 포털 직접 설정 항목 (${portalTodos.length}건)</h3><ul class="portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul></div>`
+      ? `<div class="plan-subsection result-portal-todos"><div class="plan-subsection-head"><div class="plan-subsection-title-group"><h3 class="plan-subsection-title">Azure 포털 직접 설정 항목 (${portalTodos.length}건)</h3></div></div><ul class="plan-flat-list portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul></div>`
       : "";
     const agentResultHtml = result.agent ? renderAgentResultSummary(result.agent, { esc, icon }) : "";
     const portalHtml = portalItems.map((item) => item.primary
@@ -2124,25 +2162,35 @@ export class BundlePanel {
     const clone = m.mode === "clone";
     const { chosen, topChosen, relatedEdges } = this.relatedContext();
     const directIds = new Set((m.selected || []).map(key));
-    const prefix = m.clonePrefix || "";
-    const smartNames = m.smartNames || {};
     const edgeByTarget = new Map(relatedEdges.map((edge) => [key(edge.to), edge]));
-    const listHtml = topChosen.length
-      ? `<ol class="plan-preview-list" aria-label="${clone ? "생성될 복제 리소스 목록" : "복원 적용 대상 목록"}">${topChosen.map((node) => {
-          const childCount = chosen.filter((c) => c.parentId && key(c.parentId) === key(node.id)).length;
-          if (clone) {
-            const targetName = resolveCloneTargetName(node, m) || "—";
-            const relEdge = edgeByTarget.get(key(node.id));
-            const roleText = directIds.has(key(node.id))
-              ? (childCount ? `주 리소스 · 하위 ${childCount}개` : "주 리소스")
-              : (relEdge?.relation === "required" || relEdge?.relationClass === "exclusive" ? "전용 동반" : "연관 포함");
-            return `<li title="${esc(node.id)}"><span class="plan-item-mapping">${esc(node.name)} ${icon("arrow")} <strong data-preview-for="${esc(key(node.id))}">${esc(targetName)}</strong></span><span class="relation-label">${esc(roleText)}</span></li>`;
-          }
-          const actionText = m.mode === "create"
-            ? "삭제 리소스 재생성"
-            : (directIds.has(key(node.id)) ? "기존 설정 업데이트" : "동반 업데이트");
-          return `<li title="${esc(node.id)}"><span class="plan-item-mapping"><strong>${esc(node.name)}</strong>${childCount ? `<small class="muted">하위 ${childCount}개 포함</small>` : ""}</span><span class="relation-label">${esc(actionText)}</span></li>`;
-        }).join("")}</ol>`
+    const tableHtml = topChosen.length
+      ? `<div class="table-scroll plan-table-wrap">
+          <table class="plan-table" aria-label="${clone ? "생성될 복제 리소스 목록" : "복원 적용 대상 목록"}">
+            <thead>
+              <tr>
+                <th>${clone ? "원본 → 생성될 리소스" : "대상 리소스"}</th>
+                <th class="plan-col-op">역할 · 처리</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${topChosen.map((node) => {
+                const childCount = chosen.filter((c) => c.parentId && key(c.parentId) === key(node.id)).length;
+                if (clone) {
+                  const targetName = resolveCloneTargetName(node, m) || "—";
+                  const relEdge = edgeByTarget.get(key(node.id));
+                  const roleText = directIds.has(key(node.id))
+                    ? (childCount ? `주 리소스 · 하위 ${childCount}개` : "주 리소스")
+                    : (relEdge?.relation === "required" || relEdge?.relationClass === "exclusive" ? "전용 동반" : "연관 포함");
+                  return `<tr title="${esc(node.id)}"><td><span class="plan-item-mapping">${esc(node.name)} ${icon("arrow")} <strong data-preview-for="${esc(key(node.id))}">${esc(targetName)}</strong></span></td><td class="plan-col-op"><span class="relation-label">${esc(roleText)}</span></td></tr>`;
+                }
+                const actionText = m.mode === "create"
+                  ? "삭제 리소스 재생성"
+                  : (directIds.has(key(node.id)) ? "기존 설정 업데이트" : "동반 업데이트");
+                return `<tr title="${esc(node.id)}"><td><span class="plan-item-mapping"><strong>${esc(node.name)}</strong>${childCount ? `<small class="muted">하위 ${childCount}개 포함</small>` : ""}</span></td><td class="plan-col-op"><span class="relation-label">${esc(actionText)}</span></td></tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>`
       : "";
     const ids = new Set(chosen.map((node) => key(node.id)));
     const hasAddresses = (this.graph?.addresses || []).some((addr) => ids.has(key(addr.from)));
@@ -2150,12 +2198,18 @@ export class BundlePanel {
     const noteText = clone
       ? (gatewayWithAddresses
           ? "원본은 변경하지 않으며, 생성 후 원본 백엔드 주소로 상태 프로브가 연결됩니다."
-          : "원본은 변경하지 않습니다. 왼쪽 설정을 확인한 뒤 계획을 검토하세요.")
+          : "원본은 변경하지 않습니다. 3단계 옵션을 확인한 뒤 계획을 생성하세요.")
       : (m.mode === "create"
           ? "부재가 확인된 리소스를 원래 위치·이름으로 재생성합니다."
           : "적용 직전 현재 상태를 안전 백업으로 먼저 보관합니다.");
-    return `<div class="plan-draft">
-      ${listHtml}
+    return `<div class="plan-draft plan-subsection">
+      <div class="plan-subsection-head">
+        <div class="plan-subsection-title-group">
+          <h3 class="plan-subsection-title">${clone ? "예상 복제 리소스" : "예상 복원 대상"}</h3>
+          <span class="count-pill">${topChosen.length}개</span>
+        </div>
+      </div>
+      ${tableHtml}
       <p class="plan-draft-note">${esc(noteText)}</p>
       <div class="plan-review-trigger">
         <button class="button primary" type="button" data-bundle="review" ${locked}>${icon("shield")}${clone ? "복제 계획 검토" : "복원 계획 검토"}</button>
@@ -2169,25 +2223,58 @@ export class BundlePanel {
     const clone = m.mode === "clone";
     if (!plan) return this.planDraftHtml(locked);
     const showDest = Boolean(clone && plan.target && (m.targetGroup || this.isCrossSubscription() || !this.embedded));
+    const hasAgentSteps = Boolean(plan.agentPlan && Array.isArray(plan.agentPlan.steps) && plan.agentPlan.steps.length);
     const agentCardHtml = plan.agentPlan
-      ? renderAgentPlanCard(plan.agentPlan, { esc, icon, formatTime: (val) => this.time(val) })
+      ? renderAgentPlanCard(plan.agentPlan, {
+          esc,
+          icon,
+          formatTime: (val) => this.time(val),
+          actions: plan.actions || [],
+          clone,
+        })
       : "";
+    const fallbackActionTable = hasAgentSteps
+      ? ""
+      : `<div class="plan-subsection">
+          <div class="plan-subsection-head">
+            <div class="plan-subsection-title-group">
+              <h3 class="plan-subsection-title">${clone ? "생성될 리소스" : "적용 대상 리소스"}</h3>
+              <span class="count-pill">${plan.actions.length}개</span>
+            </div>
+          </div>
+          <div class="table-scroll plan-table-wrap">
+            <table class="plan-table" aria-label="${clone ? "생성될 리소스 목록" : "적용 대상 리소스 목록"}">
+              <thead>
+                <tr>
+                  <th class="plan-col-step">순서</th>
+                  <th>${clone ? "원본 → 대상 리소스" : "대상 리소스"}</th>
+                  <th class="plan-col-op">작업</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${plan.actions.map((action, idx) => {
+                  const srcName = String(action.sourceResourceId || action.resourceId || "").split("/").at(-1);
+                  const label = clone && srcName && srcName !== action.name ? `${esc(srcName)} ${icon("arrow")} <strong>${esc(action.name)}</strong>` : `<strong>${esc(action.name)}</strong>`;
+                  return `<tr title="${esc(action.resourceId)}"><td class="plan-col-step"><span class="agent-step-num">${idx + 1}</span></td><td><span class="plan-item-mapping">${label}</span></td><td class="plan-col-op"><span class="relation-label">${action.wasPresent ? "업데이트" : "생성"}</span></td></tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>`;
     return `<div class="bundle-plan">
       ${this.embedded ? "" : `<h3>${icon("layers")}${clone ? `복제 계획 · ${plan.actions.length}개 리소스 생성` : `복원 계획 · ${plan.actions.length}개 리소스 적용`}</h3>`}
       ${showDest ? `<p class="clone-destination">${icon("arrow")}대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}
       ${agentCardHtml}
-      <ol class="plan-action-list">${plan.actions.map((action) => {
-        const srcName = String(action.sourceResourceId || action.resourceId || "").split("/").at(-1);
-        const label = clone && srcName && srcName !== action.name ? `${esc(srcName)} ${icon("arrow")} <strong>${esc(action.name)}</strong>` : `<strong>${esc(action.name)}</strong>`;
-        return `<li title="${esc(action.resourceId)}"><span class="plan-item-mapping">${label}</span><span class="relation-label">${action.wasPresent ? "업데이트" : "생성"}</span></li>`;
-      }).join("")}</ol>
+      ${fallbackActionTable}
       ${adjustmentList(plan)}
-      <small class="plan-expiry-note">유효 시각 ${this.time(plan.expiresAt)} · 중간 실패 시 자동 롤백하지 않으며 안전 백업이 보존됩니다.</small>
-      ${clone ? "" : `<label class="check-label"><input id="bundle-approve" type="checkbox" ${m.approved ? "checked" : ""} ${locked}>복원 전 현재 상태를 안전 백업으로 먼저 보관하고, 위 계획대로 실제 리소스를 복원합니다.</label>`}
-      <div class="plan-execute-row">
-        <button class="button primary" type="button" data-bundle="execute" disabled>${icon(clone ? "layers" : "restore")}${clone ? "복제 실행" : "안전 백업 후 복원"}</button>
-        <button class="button ghost small" type="button" data-bundle="review" ${locked}>${icon("refresh")}다시 검토</button>
-        <small class="field-hint" data-gate="execute" role="status"></small>
+      <div class="plan-approval-footer">
+        <small class="plan-expiry-note">유효 시각 ${this.time(plan.expiresAt)} · 중간 실패 시 자동 롤백하지 않으며 안전 백업이 보존됩니다.</small>
+        ${clone ? "" : `<label class="check-label"><input id="bundle-approve" type="checkbox" ${m.approved ? "checked" : ""} ${locked}>복원 전 현재 상태를 안전 백업으로 먼저 보관하고, 위 계획대로 실제 리소스를 복원합니다.</label>`}
+        <div class="plan-execute-row">
+          <button class="button primary" type="button" data-bundle="execute" disabled>${icon(clone ? "layers" : "restore")}${clone ? "복제 실행" : "안전 백업 후 복원"}</button>
+          <button class="button ghost small" type="button" data-bundle="review" ${locked}>${icon("refresh")}다시 검토</button>
+          <small class="field-hint" data-gate="execute" role="status"></small>
+        </div>
       </div>
     </div>`;
   }

@@ -37,6 +37,119 @@ function comparisonStatusLabel(comp, obs) {
   return `변경 속성 ${comp.diffs.length}${comp.truncated ? "+" : ""}개`;
 }
 
+function formatElapsedSpan(fromIso, toIso) {
+  const start = Date.parse(fromIso || "");
+  const end = Date.parse(toIso || "");
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return "";
+  const diffMins = Math.floor((end - start) / 60_000);
+  if (diffMins < 1) return "직전 수집";
+  if (diffMins < 60) return `${diffMins}분 경과`;
+  const diffHours = Math.floor(diffMins / 60);
+  const remMins = diffMins % 60;
+  if (diffHours < 24) return remMins > 0 && diffHours < 12 ? `${diffHours}시간 ${remMins}분 경과` : `${diffHours}시간 경과`;
+  const diffDays = Math.floor(diffHours / 24);
+  const remHours = diffHours % 24;
+  return remHours > 0 && diffDays < 7 ? `${diffDays}일 ${remHours}시간 경과` : `${diffDays}일 경과`;
+}
+
+export function renderTimepointBridgeHtml({
+  steps = [],
+  leftEyebrow = "선택한 백업 시점",
+  leftBadgeText = "",
+  leftBadgeClass = "verified",
+  leftPrimary = "",
+  leftSecondary = "",
+  leftMeta = "",
+  elapsedText = "",
+  flowState = "same",
+  rightEyebrow = "현재 시점",
+  rightBadgeText = "",
+  rightBadgeClass = "status-same",
+  rightPrimary = "",
+  rightSecondary = "",
+  rightMeta = "",
+  ariaLabel = "시점 흐름 비교",
+}) {
+  const isMulti = Array.isArray(steps) && steps.length >= 2;
+  const fallbackPill = flowState === "same" ? "현재와 동일" : flowState === "missing" ? "리소스 삭제됨" : flowState === "changed" ? "이후 형상 변경됨" : "시점 흐름";
+  const bridgePill = isMulti
+    ? (elapsedText ? `선택 시점 이후 ${elapsedText}` : fallbackPill)
+    : (elapsedText || fallbackPill);
+  const selectedIdx = isMulti ? Math.max(0, steps.findIndex((step) => step.selected)) : 0;
+  const originItemsHtml = isMulti
+    ? steps.map((step, idx) => {
+        const spanClass = step.selected
+          ? "is-selected"
+          : idx < selectedIdx
+            ? "is-before-selected"
+            : "is-after-selected";
+        const unverifiedClass = step.unverified ? " is-unverified" : "";
+        return `<li class="timepoint-stop is-backup ${spanClass}${unverifiedClass}">
+      <button type="button" class="timepoint-step-hit" data-select-record="${esc(step.id)}" aria-pressed="${Boolean(step.selected)}" ${step.selected ? 'aria-current="step"' : ""}>
+        <span class="timepoint-rail" aria-hidden="true">
+          <span class="timepoint-node step-num">${idx + 1}</span>
+          <span class="timepoint-line"></span>
+        </span>
+        <span class="timepoint-body">
+          <span class="timepoint-head">
+            <span class="side-eyebrow">${esc(step.eyebrow)}</span>
+            ${step.badgeText ? `<span class="side-badge ${esc(step.badgeClass || "unverified")}">${esc(step.badgeText)}</span>` : ""}
+          </span>
+          <span class="timepoint-main">
+            <strong>${esc(step.primary)}</strong>
+            ${step.secondary ? `<span>${esc(step.secondary)}</span>` : ""}
+          </span>
+          ${step.meta ? `<small class="${step.monoMeta ? "mono" : ""}">${esc(step.meta)}</small>` : ""}
+        </span>
+      </button>
+    </li>`;
+      }).join("")
+    : `<li class="timepoint-stop is-origin">
+      <div class="timepoint-rail" aria-hidden="true">
+        <span class="timepoint-node"><svg class="icon"><use href="#i-clock"/></svg></span>
+        <span class="timepoint-line"></span>
+      </div>
+      <div class="timepoint-body">
+        <div class="timepoint-head">
+          <span class="side-eyebrow">${esc(leftEyebrow)}</span>
+          ${leftBadgeText ? `<span class="side-badge ${esc(leftBadgeClass)}">${esc(leftBadgeText)}</span>` : ""}
+        </div>
+        <div class="timepoint-main">
+          <strong>${esc(leftPrimary)}</strong>
+          ${leftSecondary ? `<span>${esc(leftSecondary)}</span>` : ""}
+        </div>
+        ${leftMeta ? `<small class="mono">${esc(leftMeta)}</small>` : ""}
+      </div>
+    </li>`;
+  return `<ol class="timepoint-bridge${isMulti ? " is-multi" : ""} state-${esc(flowState)}" aria-label="${esc(ariaLabel)}">
+    ${originItemsHtml}
+    <li class="timepoint-connector" aria-hidden="true">
+      <div class="timepoint-rail">
+        <span class="timepoint-line"></span>
+        <span class="timepoint-delta-pill">${esc(bridgePill)}<svg class="icon"><use href="#i-arrow"/></svg></span>
+        <span class="timepoint-line"></span>
+      </div>
+    </li>
+    <li class="timepoint-stop is-current state-${esc(flowState)}">
+      <div class="timepoint-rail" aria-hidden="true">
+        <span class="timepoint-line"></span>
+        <span class="timepoint-node"><svg class="icon"><use href="#i-${flowState === "same" ? "check" : flowState === "missing" ? "alert" : flowState === "unknown" ? "help" : "edit"}"/></svg></span>
+      </div>
+      <div class="timepoint-body">
+        <div class="timepoint-head">
+          <span class="side-eyebrow">${esc(rightEyebrow)}</span>
+          ${rightBadgeText ? `<span class="side-badge ${esc(rightBadgeClass)}">${esc(rightBadgeText)}</span>` : ""}
+        </div>
+        <div class="timepoint-main">
+          <strong>${esc(rightPrimary)}</strong>
+          ${rightSecondary ? `<span>${esc(rightSecondary)}</span>` : ""}
+        </div>
+        ${rightMeta ? `<small>${esc(rightMeta)}</small>` : ""}
+      </div>
+    </li>
+  </ol>`;
+}
+
 export class HistoryPanel {
   constructor(root, {
     load, detail, timezone = "Asia/Seoul", mode = "live-lab", onCurrent = null,
@@ -428,19 +541,74 @@ export class HistoryPanel {
     const actionHint = !restoreAllowed && !cloneAllowed
       ? esc(rec.restoreReason || "이 백업 시점은 복원·복제를 실행할 수 없습니다.")
       : "선택한 시점으로 설정을 되돌리거나 새 리소스로 복제합니다.";
+    const flowState = obs?.status === "missing" && obs.confirmed
+      ? "missing"
+      : !comp || comp.status === "unknown"
+        ? "unknown"
+        : comp.status === "same"
+          ? "same"
+          : "changed";
+    const elapsedText = formatElapsedSpan(rec.capturedAt || rec.at, obs?.observedAt || this.data?.generatedAt || "");
+    const chronologicalRecords = dayRecords.length >= 2
+      ? [...dayRecords].sort(
+          (a, b) => (a.capturedAt || a.at || "").localeCompare(b.capturedAt || b.at || "") || a.id.localeCompare(b.id),
+        )
+      : [];
+    const multiSteps = chronologicalRecords.map((item, idx) => {
+      const selected = item.id === rec.id;
+      const itemComp = item.currentComparison;
+      const itemObs = item.currentObservation;
+      const siblingBadgeClass = !item.complete ? "unverified"
+        : itemObs?.status === "missing" && itemObs.confirmed ? "status-critical"
+          : !itemComp || itemComp.status === "unknown" ? "status-unknown"
+            : itemComp.status === "same" ? "status-same" : "status-warning";
+      const siblingBadgeText = !item.complete ? "미검증" : shortDiffBadge(item);
+      const siblingMeta = item.kind === "changed"
+        ? `직전 백업 대비 변경 ${item.propertyCount}${item.truncated ? "+" : ""}개`
+        : item.kind === "baseline"
+          ? "첫 백업 기록"
+          : item.kind === "unknown"
+            ? `Run ${item.afterRunId}`
+            : "직전 백업과 동일";
+      return {
+        id: item.id,
+        selected,
+        unverified: !item.complete,
+        eyebrow: selected ? `${idx + 1}회차 · 선택한 백업 시점` : `${idx + 1}회차 · ${shortRunKindLabel(item.runKind)} 백업`,
+        badgeText: selected ? (item.complete ? "무결성 검증됨" : "미검증") : siblingBadgeText,
+        badgeClass: selected ? (item.complete ? "verified" : "unverified") : siblingBadgeClass,
+        primary: selected
+          ? `${this.formatDateTime(item.capturedAt || item.at)} ${tz}`
+          : `${this.formatClock(item.capturedAt || item.at)} ${tz}`,
+        secondary: item.label,
+        meta: selected
+          ? `Run ${item.afterRunId}${item.apiVersion ? ` · API ${item.apiVersion}` : ""}`
+          : siblingMeta,
+        monoMeta: selected,
+      };
+    });
+    const bridgeHtml = renderTimepointBridgeHtml({
+      steps: multiSteps,
+      leftEyebrow: "선택한 백업 시점",
+      leftBadgeText: rec.complete ? "무결성 검증됨" : "미검증",
+      leftBadgeClass: rec.complete ? "verified" : "unverified",
+      leftPrimary: `${this.formatDateTime(rec.capturedAt || rec.at)} ${tz}`,
+      leftSecondary: rec.label,
+      leftMeta: `Run ${rec.afterRunId}${rec.apiVersion ? ` · API ${rec.apiVersion}` : ""}`,
+      elapsedText,
+      flowState,
+      rightEyebrow: "현재 시점",
+      rightBadgeText: comparisonStatusLabel(comp, obs),
+      rightBadgeClass: `status-${comp.status}`,
+      rightPrimary: currentStateText,
+      rightSecondary: obs?.observedAt ? `${this.formatDateTime(obs.observedAt)} ${tz} 관측` : "",
+      rightMeta: `${actorText}${obs?.apiVersion ? ` · API ${obs.apiVersion}` : ""}`,
+      ariaLabel: multiSteps.length >= 2
+        ? `${this.selectedDate} 백업 ${multiSteps.length}개 시점과 현재 시점 흐름`
+        : "선택한 백업 시점에서 현재 시점으로의 형상 흐름",
+    });
     dayRoot.innerHTML = `<section class="restore-comparison" aria-label="선택한 백업과 현재 시점 비교">
-      <div class="comparison-sides">
-        <div class="comparison-side backup-side">
-          <div class="comparison-side-head"><span class="side-eyebrow">선택한 백업 시점</span><span class="side-badge ${rec.complete ? "verified" : "unverified"}">${rec.complete ? "무결성 검증됨" : "미검증"}</span></div>
-          <div class="comparison-side-main"><strong>${esc(this.formatDateTime(rec.capturedAt || rec.at))} ${tz}</strong><span>${esc(rec.label)}</span></div>
-          <small class="mono">Run ${esc(rec.afterRunId)}${rec.apiVersion ? ` · API ${esc(rec.apiVersion)}` : ""}</small>
-        </div>
-        <div class="comparison-side current-side">
-          <div class="comparison-side-head"><span class="side-eyebrow">현재 시점</span><span class="side-badge status-${esc(comp.status)}">${esc(comparisonStatusLabel(comp, obs))}</span></div>
-          <div class="comparison-side-main"><strong>${esc(currentStateText)}</strong>${obs?.observedAt ? `<span>${esc(this.formatDateTime(obs.observedAt))} ${tz} 관측</span>` : ""}</div>
-          <small>${esc(actorText)}${obs?.apiVersion ? ` · API ${esc(obs.apiVersion)}` : ""}</small>
-        </div>
-      </div>
+      ${bridgeHtml}
       ${diffHtml}
       <div class="comparison-actions">
         <span class="comparison-action-hint ${!restoreAllowed && !cloneAllowed ? "blocked" : ""}">${actionHint}</span>
@@ -462,7 +630,23 @@ export class HistoryPanel {
       const data = await this.detail(record);
       if (version !== this.detailGeneration || this.controller.signal.aborted) return;
       const comparison = data.comparison;
-      root.innerHTML = `<section class="history-inspector"><div class="history-inspector-heading"><h3>${esc(data.name)} · ${this.onRestore ? "백업 원본 비교" : HISTORY_KINDS[record.kind]}</h3><button class="icon-button" data-history="close-detail" aria-label="날짜 변경 상세 닫기"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="small-text muted">현재값이 아닌 두 백업 원본의 비교입니다. 색상 위험도와 복원 승인을 뜻하지 않습니다.</p><code class="resource-id">${esc(data.resourceId)}</code><div class="history-provenance"><div><span>이전 백업</span><strong>${esc(data.beforeAt || "이전 기록 없음")}</strong><code>${esc(data.beforeRunId || "—")}</code><small>API ${esc(data.beforeApiVersion || "미확인")}</small></div><div><span>이후 관측</span><strong>${esc(data.afterAt)}</strong><code>${esc(data.afterRunId)}</code><small>API ${esc(data.afterApiVersion || "미확인")}</small></div></div>
+      const detailFlow = comparison.diffs.length ? "changed" : comparison.status === "same" ? "same" : "unknown";
+      const provenanceBridge = renderTimepointBridgeHtml({
+        leftEyebrow: "이전 백업",
+        leftBadgeText: data.beforeRunId ? "기준 스냅샷" : "이전 기록 없음",
+        leftBadgeClass: data.beforeRunId ? "verified" : "unverified",
+        leftPrimary: data.beforeAt ? `${this.formatDateTime(data.beforeAt)} ${this.tzLabel()}` : "이전 기록 없음",
+        leftMeta: `${data.beforeRunId || "—"} · API ${data.beforeApiVersion || "미확인"}`,
+        elapsedText: formatElapsedSpan(data.beforeAt, data.afterAt),
+        flowState: detailFlow,
+        rightEyebrow: "이후 관측",
+        rightBadgeText: comparison.diffs.length ? `변경 속성 ${comparison.diffs.length}${comparison.truncated ? "+" : ""}개` : "변화 없음",
+        rightBadgeClass: comparison.diffs.length ? "status-warning" : "status-same",
+        rightPrimary: data.afterAt ? `${this.formatDateTime(data.afterAt)} ${this.tzLabel()}` : "미확인",
+        rightMeta: `${data.afterRunId} · API ${data.afterApiVersion || "미확인"}`,
+        ariaLabel: "이전 백업에서 이후 관측으로의 형상 변화 흐름",
+      });
+      root.innerHTML = `<section class="history-inspector"><div class="history-inspector-heading"><h3>${esc(data.name)} · ${this.onRestore ? "백업 원본 비교" : HISTORY_KINDS[record.kind]}</h3><button class="icon-button" data-history="close-detail" aria-label="날짜 변경 상세 닫기"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="small-text muted">현재값이 아닌 두 백업 원본의 비교입니다. 색상 위험도와 복원 승인을 뜻하지 않습니다.</p><code class="resource-id">${esc(data.resourceId)}</code>${provenanceBridge}
         ${comparison.diffs.length ? renderDiffWorkbenchHtml(comparison.diffs, {
           truncated: comparison.truncated,
           leftTitle: "이전 백업 값",
@@ -534,8 +718,16 @@ export class HistoryPanel {
     }
     const chip = event.target.closest("[data-select-record]");
     if (chip && !chip.disabled && chip.dataset?.selectRecord) {
+      const fromBridge = Boolean(chip.closest?.(".timepoint-bridge"));
       const record = this.data?.records.find((item) => item.id === chip.dataset.selectRecord);
-      if (record) this.selectRecord(record);
+      if (record) {
+        this.selectRecord(record);
+        if (fromBridge) {
+          this.root.querySelectorAll?.(".timepoint-bridge [data-select-record]")?.forEach?.((btn) => {
+            if (btn.dataset?.selectRecord === record.id) btn.focus?.({ preventScroll: true });
+          });
+        }
+      }
       return;
     }
     const backup = event.target.closest("[data-restore-backup]");

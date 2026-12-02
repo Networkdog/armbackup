@@ -216,6 +216,7 @@ function createFakeDialog() {
     get actions() { return actionsHtml; },
   };
   const openDialog = (title, body, actions) => {
+    delete dialog.dataset.modalKind;
     titleText = title;
     bodyHtml = body;
     actionsHtml = actions;
@@ -306,6 +307,7 @@ test("unified modal pickers cover target RG/subscription/MG, VNet/subnet CIDR bi
     onSelect: (res) => { chosenTarget = res; },
   });
   assert.equal(tModal.dialog.open, true);
+  assert.equal(tModal.dialog.dataset.modalKind, "target-location-picker");
   assert.match(tModal.dialog.body, /data-target-loc="koreasouth"/);
   tModal.dialog.emit("click", { target: { closest: (sel) => (sel === "[data-target-loc]" ? { dataset: { targetLoc: "koreasouth" } } : null) } });
   tModal.dialog.emit("click", { target: { closest: (sel) => (sel === "[data-target-rg]" ? { dataset: { targetRg: "rg-prod", targetSub: "sub-1" } } : null) } });
@@ -338,6 +340,7 @@ test("unified modal pickers cover target RG/subscription/MG, VNet/subnet CIDR bi
     helpers,
     onSelect: (id) => { chosenSubnet = id; },
   });
+  assert.equal(nModal.dialog.dataset.modalKind, "resource-picker");
   assert.match(nModal.dialog.body, /10\.20\.1\.0\/24/);
   assert.match(nModal.dialog.body, /원본 네트워크 그대로 공유/);
   nModal.dialog.emit("click", {

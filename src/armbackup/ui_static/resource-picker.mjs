@@ -429,8 +429,8 @@ export function openResourcePicker({
     ? `<span class="picker-footer-summary" role="status">선택된 리소스 <strong>${draftSelected.size}</strong>개</span><button class="button" type="button" data-picker-action="cancel">취소</button><button class="button primary" type="button" data-picker-action="apply" ${draftSelected.size ? "" : "disabled"}>선택 적용</button>`
     : '<span class="picker-footer-summary muted">계층을 탐색하거나 검색해 리소스를 선택하세요</span><button class="button" type="button" data-picker-action="cancel">취소</button>';
 
-  dialogElement.dataset.modalKind = "resource-picker";
   openDialog(title, bodyHtml, renderActionsHtml());
+  if (dialogElement?.dataset) dialogElement.dataset.modalKind = "resource-picker";
 
   const controller = new AbortController();
   const finishModal = bindModalLifecycle(dialogElement, closeDialog, controller, returnFocusSelector);
@@ -889,8 +889,8 @@ export function openTargetLocationPicker({
     </div>
   </div>`;
 
-  dialogElement.dataset.modalKind = "resource-picker";
   openDialog(title, bodyHtml, footerHtml());
+  if (dialogElement?.dataset) dialogElement.dataset.modalKind = "target-location-picker";
 
   const controller = new AbortController();
   let disposed = false;
@@ -1241,8 +1241,8 @@ export function openNetworkBindingPicker({
     </div>
   </div>`;
 
-  dialogElement.dataset.modalKind = "resource-picker";
   openDialog(title, bodyHtml, '<span class="picker-footer-summary muted">클릭하면 즉시 연결 대상에 반영됩니다</span><button class="button" type="button" data-picker-action="cancel">취소</button>');
+  if (dialogElement?.dataset) dialogElement.dataset.modalKind = "resource-picker";
 
   const controller = new AbortController();
   const finishModal = bindModalLifecycle(dialogElement, closeDialog, controller, returnFocusSelector);
@@ -1510,8 +1510,8 @@ export function openPolicyScopePicker({
     </div>
   </div>`;
 
-  dialogElement.dataset.modalKind = "resource-picker";
   openDialog(title, bodyHtml, renderFooter(initialNodes));
+  if (dialogElement?.dataset) dialogElement.dataset.modalKind = "resource-picker";
   syncIndeterminate();
 
   const controller = new AbortController();
@@ -1720,8 +1720,8 @@ export function openScopeEntityPicker({
     </div>
   </div>`;
 
-  dialogElement.dataset.modalKind = "resource-picker";
   openDialog(title, bodyHtml, '<span class="picker-footer-summary muted">항목을 클릭하면 즉시 반영됩니다</span><button class="button" type="button" data-picker-action="cancel">취소</button>');
+  if (dialogElement?.dataset) dialogElement.dataset.modalKind = "resource-picker";
 
   const controller = new AbortController();
   const finishModal = bindModalLifecycle(dialogElement, closeDialog, controller, returnFocusSelector);
