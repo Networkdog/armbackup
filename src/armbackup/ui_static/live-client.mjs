@@ -193,10 +193,13 @@ export function readableJob(job) {
   const actions = { backup: "백업", policy: "대상 설정 저장", restore: "복원",
     "bundle-backup": "묶음 백업",
     "bundle-restore": job.operationMode === "clone" ? "단일·묶음 복제" : "단일·묶음 복원",
-    purge: "모든 백업 삭제" };
+    purge: "모든 백업 삭제",
+    maintenance: "저장소 보존 정리",
+    migration: "백업 포맷 마이그레이션" };
   const phases = { queued: "대기", "saving-policy": "대상 설정 저장", "preparing-backup": "대상 저장 완료 · 백업 준비",
     discovery: "ARG·현재 범위 확인", capturing: "ARM 형상 수집·지정 저장소 보관",
-    purging: "저장된 백업 삭제", "rebuilding-view": "화면 데이터 다시 구성",
+    purging: "저장된 백업 삭제", "maintaining-storage": "보존 정책 평가·파일 정리",
+    "migrating-format": "v2 패키지 변환·재독출 검증", "rebuilding-view": "화면 데이터 다시 구성",
     "safety-backup": "현재 형상 안전 백업·무결성 확인", applying: "ARM 적용·프로비저닝 대기",
     "adapting-plan": "피드백 기반 작업 계획 자동 수정",
     verification: "사후 형상 검증", "persisting-audit": "영속 완료 기록 보관", complete: "완료" };
@@ -364,6 +367,10 @@ export class LiveClient {
     return this.request(prefix ? `/api/storage?prefix=${encodeURIComponent(prefix)}` : "/api/storage");
   }
   async saveSchedule(input) { return this.request("/api/admin/schedule", input); }
+  async saveRetention(input) { return this.request("/api/admin/retention", input); }
+  async previewMaintenance(scope = "all") { return this.request("/api/admin/maintenance/preview", { scope }); }
+  async previewMigration(pruneLegacy = true) { return this.request("/api/admin/migration/preview", { pruneLegacy }); }
+  async setBackupPin(runId, pinned) { return this.request("/api/admin/pin", { runId, pinned }); }
   async bundle(runId) { return this.request(`/api/bundle?runId=${encodeURIComponent(runId)}`); }
   async bundleReview(input) { return this.request("/api/bundle/review", input); }
   async diagnostics(resourceId) { return this.request(`/api/diagnostics?resourceId=${encodeURIComponent(resourceId)}`); }

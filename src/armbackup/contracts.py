@@ -130,8 +130,56 @@ def require_view_artifact(name: str) -> None:
         raise BackupError("Only intermediate state view artifacts may be deleted")
 
 
+MUTABLE_METADATA_RE = re.compile(
+    r"^(?:catalog/v2/head\.json"
+    r"|catalog/v2/months/\d{4}-\d{2}\.json\.gz"
+    r"|console/storage-format\.json"
+    r"|console/retention-policy\.json"
+    r"|console/maintenance/latest\.json"
+    r"|console/migrations/[A-Za-z0-9_.-]{1,120}\.json)$"
+)
+
+MANAGED_DELETE_RE = re.compile(
+    r"^(?:runs/[^\0\\]+"
+    r"|catalog/v2/(?:head\.json|months/\d{4}-\d{2}\.json\.gz)"
+    r"|console/(?:views/(?:heads|status|objects|complete)|plans|bundle-plans|claims|bundle-claims"
+    r"|jobs|schedule-runs|policies|schedule-settings|labels|agent-memory|migrations|pins)/[^\0\\]+)$"
+)
+
+
+def _check_safe_rel_path(name: str, label: str) -> None:
+    if (
+        not isinstance(name, str)
+        or not name
+        or name.startswith("/")
+        or "\\" in name
+        or any(part in {"", ".", ".."} or any(ord(ch) < 32 or ord(ch) == 127 for ch in part)
+               for part in name.split("/"))
+    ):
+        raise BackupError(f"Unsafe {label} path")
+
+
+def require_mutable_metadata(name: str) -> None:
+    _check_safe_rel_path(name, "mutable metadata")
+    if not MUTABLE_METADATA_RE.fullmatch(name):
+        raise BackupError("Only catalog and storage management metadata may be replaced")
+
+
+def require_managed_delete(name: str) -> None:
+    _check_safe_rel_path(name, "managed delete")
+    if name.startswith("locks/") or name == "console/bootstrap.json" or not MANAGED_DELETE_RE.fullmatch(name):
+        raise BackupError("Path is not eligible for managed storage deletion")
+
+
 PURGE_PREFIXES = (
-    "runs", "console/labels", "console/bundle-plans", "console/bundle-claims", "console/views",
+    "runs",
+    "catalog/v2",
+    "console/labels",
+    "console/plans",
+    "console/claims",
+    "console/bundle-plans",
+    "console/bundle-claims",
+    "console/views",
 )
 
 
@@ -175,11 +223,21 @@ class Archive(Protocol):
 class BrowseArchive(Archive, Protocol):
     def names(self, prefix: str, *, limit: int = 1000) -> list[str]: ...
 
+    def get_range(self, name: str, offset: int, length: int) -> bytes: ...
+
+    def list_entries(self, prefix: str, *, limit: int = 10000) -> list[JsonObject]: ...
+
     def read_pointer(self, name: str) -> tuple[bytes, str] | None: ...
 
     def replace_pointer(self, name: str, content: bytes, etag: str | None) -> bool: ...
 
+    def replace_mutable(self, name: str, content: bytes, etag: str | None) -> bool: ...
+
     def delete_view_artifact(self, name: str, etag: str) -> bool: ...
+
+    def delete_managed(self, name: str, *, etag: str | None = None) -> bool: ...
+
+    def set_tier(self, name: str, tier: str) -> bool: ...
 
     def purge(self, prefix: str) -> int: ...
 

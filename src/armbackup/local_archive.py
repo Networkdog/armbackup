@@ -15,6 +15,8 @@ from armbackup.contracts import (
     BackupError,
     JsonObject,
     digest,
+    require_managed_delete,
+    require_mutable_metadata,
     require_purge_prefix,
     require_view_artifact,
     validate_explore_prefix,
@@ -78,6 +80,19 @@ class LocalArchive:
         except OSError as exc:
             raise BackupError(f"Local archive read failed: {type(exc).__name__}") from exc
 
+    def get_range(self, name: str, offset: int, length: int) -> bytes:
+        if type(offset) is not int or offset < 0 or type(length) is not int or length <= 0:
+            raise BackupError("Local archive byte range requires offset >= 0 and length > 0")
+        try:
+            with self._path(name).open("rb") as file:
+                file.seek(offset)
+                data = file.read(length)
+            if not data:
+                raise BackupError("Local archive range read out of bounds")
+            return data
+        except OSError as exc:
+            raise BackupError(f"Local archive range read failed: {type(exc).__name__}") from exc
+
     def read_pointer(self, name: str) -> tuple[bytes, str] | None:
         try:
             content = self._path(name).read_bytes()
@@ -110,6 +125,28 @@ class LocalArchive:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    def replace_mutable(self, name: str, content: bytes, etag: str | None) -> bool:
+        self.assert_lock()
+        require_mutable_metadata(name)
+        current = self.read_pointer(name)
+        if etag != "*" and (current[1] if current else None) != etag:
+            return False
+        path, temporary = self._path(name), None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".writing-", delete=False) as file:
+                temporary = Path(file.name)
+                file.write(content)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary, path)
+            return True
+        except OSError as exc:
+            raise BackupError(f"Local mutable metadata publication failed: {type(exc).__name__}") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
     def delete_view_artifact(self, name: str, etag: str) -> bool:
         self.assert_lock()
         require_view_artifact(name)
@@ -123,6 +160,36 @@ class LocalArchive:
             return True
         except OSError as exc:
             raise BackupError(f"Local cache artifact deletion failed: {type(exc).__name__}") from exc
+
+    def delete_managed(self, name: str, *, etag: str | None = None) -> bool:
+        self.assert_lock()
+        require_managed_delete(name)
+        path = self._path(name)
+        if etag is not None:
+            current = self.read_pointer(name)
+            if current is None:
+                return True
+            if current[1] != etag:
+                return False
+        try:
+            path.unlink(missing_ok=True)
+            parent = path.parent
+            while parent != self.root and parent.is_relative_to(self.root):
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+            return True
+        except OSError as exc:
+            raise BackupError(f"Local managed storage deletion failed: {type(exc).__name__}") from exc
+
+    def set_tier(self, name: str, tier: str) -> bool:
+        self.assert_lock()
+        if not re.fullmatch(r"runs/v2/\d{4}/\d{2}/[A-Za-z0-9_-]{1,80}\.pack", name) or tier not in {"Hot", "Cool"}:
+            raise BackupError("Only v2 backup packs may transition between Hot and Cool tiers")
+        self._path(name)
+        return False
 
     def purge(self, prefix: str) -> int:
         self.assert_lock()
@@ -149,6 +216,8 @@ class LocalArchive:
         try:
             result = []
             for path in self.root.rglob("*"):
+                if path.name.startswith(".writing-"):
+                    continue
                 name = path.relative_to(self.root).as_posix()
                 if path.is_file() and name.startswith(prefix):
                     self._path(name)
@@ -156,6 +225,42 @@ class LocalArchive:
                     if len(result) > limit:
                         raise BackupError("Local archive listing exceeds limit; narrow its prefix")
             return sorted(result)
+        except OSError as exc:
+            raise BackupError(f"Local archive listing failed: {type(exc).__name__}") from exc
+
+    def list_entries(self, prefix: str, *, limit: int = 10000) -> list[JsonObject]:
+        if type(limit) is not int or not 1 <= limit <= 50000:
+            raise BackupError("Local archive entry listing limit must be in 1..50000")
+        if prefix != "":
+            self._path(prefix)
+        try:
+            items: list[JsonObject] = []
+            for path in self.root.rglob("*"):
+                if not path.is_file() or path.name.startswith(".writing-"):
+                    continue
+                rel_name = path.relative_to(self.root).as_posix()
+                if prefix and not rel_name.startswith(prefix):
+                    continue
+                self._path(rel_name)
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                items.append({
+                    "name": rel_name,
+                    "size": int(stat.st_size),
+                    "etag": f"{stat.st_size}:{stat.st_mtime_ns}",
+                    "lastModified": (
+                        datetime.fromtimestamp(stat.st_mtime, UTC)
+                        .isoformat(timespec="seconds")
+                        .replace("+00:00", "Z")
+                    ),
+                    "tier": "",
+                })
+                if len(items) > limit:
+                    raise BackupError("Local archive entry listing exceeds limit; narrow its prefix")
+            items.sort(key=lambda item: str(item["name"]))
+            return items
         except OSError as exc:
             raise BackupError(f"Local archive listing failed: {type(exc).__name__}") from exc
 
@@ -189,6 +294,12 @@ class LocalArchive:
                             stat = candidate.stat()
                         except FileNotFoundError:
                             continue
+                        content_type = (
+                            "application/json" if rel_name.endswith(".json")
+                            else "application/gzip" if rel_name.endswith(".gz")
+                            else "application/octet-stream" if rel_name.endswith(".pack")
+                            else ""
+                        )
                         blobs.append({
                             "name": rel_name,
                             "size": int(stat.st_size),
@@ -197,7 +308,7 @@ class LocalArchive:
                                 .isoformat(timespec="seconds")
                                 .replace("+00:00", "Z")
                             ),
-                            **({"contentType": "application/json"} if rel_name.endswith(".json") else {}),
+                            **({"contentType": content_type} if content_type else {}),
                         })
                     if truncated:
                         break

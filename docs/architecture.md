@@ -62,19 +62,27 @@ GET은 ARG 행이 아니라 실제 리소스 ID에 보낸다. API는 명시 over
 
 **GET 하나는 해당 서비스 전체 형상이 아니다.** App Service 앱 설정·Key Vault 비밀값·AKS 내부 Kubernetes 객체·DB 데이터·VM OS/파일·데이터 평면 설정 등은 자동 백업하지 않는다. GET 자식/list는 선언한 프로필만 추가한다. `listKeys`·비밀 조회·읽기 성격의 POST도 자동으로 실행하지 않는다. 새 유형은 필수 설정과 조회 계약을 검토한 뒤 프로필을 추가한다. 미지원/403/404/버전 검색 실패를 성공으로 바꾸지 않는다.
 
-## Blob 기록 형식
+## Blob 기록 형식과 수명주기 관리
 
 ```text
 <prefix>/
   locks/capture.lock
-  runs/<UTC-run-id>/
-    discovery.json
-    resources/<resource-id-sha256>.json
-    manifest.json
-    COMPLETE.json
+  runs/v2/<YYYY>/<MM>/<UTC-run-id>.pack     # 실행당 1개의 불변 패키지 (64B 프리앰블 + 압축 헤더 + 리소스별 독립 gzip 청크)
+  catalog/v2/
+    head.json                               # 월별 세그먼트 해시 + packIndex(크기·ETag) 포인터
+    months/<YYYY-MM>.json.gz                # 백업·변경 달력용 경량 요약 및 사전 계산된 prevDiff
+  console/
+    retention-policy.json                   # 내부 데이터·백업 GFS 보존 정책
+    storage-format.json                     # 포맷 버전 및 마이그레이션 기록
+    views/                                  # 화면 상태 캐시 (발행 시 이전 마커·객체 즉시 정리)
 ```
 
-파일 쓰기는 `overwrite=False`다. 하나의 prefix 내 전체 수집을 60초 lease와 20초 갱신으로 직렬화해 겹치는 스코프의 동시 예약을 방지한다. 상이한 앱이라도 동일 container/prefix를 쓰면 같은 lock을 사용한다.
+백업 원본 쓰기는 `overwrite=False`이며 하나의 prefix 내 전체 수집을 60초 lease와 20초 갱신으로 직렬화한다.
+
+- **단일 패키지(`ARMBKP02`) + 바이트 오프셋 조회**: 실행마다 Discovery·매니페스트·완료 표식과 개별 리소스 스냅샷을 1개의 `.pack` 파일로 기록해 소형 Blob 난립과 `PutBlob`/`ListBlobs` 비용을 줄인다. 복원이나 변경 상세 조회 시에는 전체 파일을 받지 않고 헤더 색인의 `(offset, length)`로 해당 리소스 청크만 HTTP Range GET으로 읽고 SHA-256을 검증한다.
+- **자가 치유 월별 카탈로그(`catalog/v2/`)**: 백업 달력과 변경 이력은 `configSha256`·`prevDiff`만 담은 월별 세그먼트에서 즉시 조회한다. 카탈로그는 파생 뷰이며 `runs/v2/` 목록(`size`, `etag`)과 대조해 누락·고아·파손이 있으면 `.pack` 원본에서 자동 복구한다. 백업 만료 삭제 시에는 항상 카탈로그를 먼저 갱신한 뒤 `.pack`을 제거한다.
+- **구버전(`v1`) 호환 및 마이그레이션(`StorageManager`)**: 기존 `runs/<UTC-run-id>/{discovery,manifest,COMPLETE,resources/*}.json` 형식도 Dual-Read로 함께 읽으며, `DataMigrationManager`가 모든 스냅샷의 재독출 SHA-256 일치 여부를 검증한 뒤 `v2 .pack`으로 무손실 전환한다.
+- **내부 데이터·백업 보존 관리**: `InternalDataRetention`이 화면 캐시·만료 복원 계획·오래된 작업 이력·초과 설정 개정본을 상한 이내로 정리하고, `BackupRetentionManager`가 일별·주별·월별(GFS) 보존, 안전 백업 단기 보존, 최소 정상본 및 리소스별 최신본 보호 가드레일, 장기 보관 `.pack`의 Cool 티어 전환을 수행한다.
 
 | 상태 | 의미 |
 | --- | --- |
@@ -83,7 +91,7 @@ GET은 ARG 행이 아니라 실제 리소스 ID에 보낸다. API는 명시 over
 | `Excluded` | 설정에 명시한 유형 제외 또는 RG 범위 밖; 명세에서 사유 확인 |
 | `restoreStatus: Unverified` | 저장은 됐지만 해당 자료의 복구 성공을 증명하지 않았음 |
 
-**운영 완료 조건은 유효한 manifest + `COMPLETE.json`**이다. 필수 수집/파일 저장/로그 전송 실패 시 완료 표식을 만들지 않는다. Discovery 전의 치명적 실패나 저장소 장애라면 manifest도 없을 수 있다. `manifest.status=Captured`만으로 로그 전송 성공을 추정하지 않는다.
+**운영 완료 조건은 유효한 `.pack` 내 완료 레코드(`FLAG_COMPLETE` + `manifestSha256` 일치; 구버전 `v1`은 `manifest.json` + `COMPLETE.json`)**다. 필수 수집/파일 저장/로그 전송 실패 시 완료 레코드를 기록하지 않는다. Discovery 전의 치명적 실패나 저장소 장애라면 패키지 파일도 없을 수 있다. `manifest.status=Captured`만으로 로그 전송 성공을 추정하지 않는다.
 
 SHA-256은 오류·무단 변경 탐지에 도움을 주지만 서명이나 변조 방지 보존 정책을 대신하지 않는다. 원본에는 민감한 구성값이 있을 수 있으므로 Blob 접근·암호화·불변 보존·삭제 분리를 운영자가 설계한다. 쓰기 identity의 기본 Contributor 역할에는 삭제 권한도 포함될 수 있다.
 

@@ -88,7 +88,7 @@ def test_local_archive_explore_reports_sizes_and_ignores_temp_files(console):
     temp.write_bytes(b"in-flight")
     listing = console.archive.explore()
     names = [b["name"] for b in listing["blobs"]]
-    assert any(name.endswith("/manifest.json") for name in names)
+    assert any(name.endswith(".pack") for name in names)
     assert all(".writing-" not in name for name in names)
     assert all(b["size"] > 0 and b["lastModified"].endswith("Z") for b in listing["blobs"])
 

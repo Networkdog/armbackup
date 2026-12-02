@@ -27,6 +27,7 @@ from armbackup.discovery import Resource
 from armbackup.events import make_events
 from armbackup.local_archive import LocalArchive
 from armbackup.monitoring import LogsReader, activity_changes, kql_literal, resource_actor
+from armbackup.pack_format import pack_blob_name, read_pack_header
 from armbackup.restore import NSG, ROUTES, project_body
 from armbackup.webui import ConsoleServer
 
@@ -230,13 +231,13 @@ def test_unavailable_management_group_ancestry_is_an_explicit_warning_not_a_fake
 def test_initial_state_repairs_partial_pointer_and_rebuilds_but_preserves_original_backup(console):
     console.initial_state(fresh=True)
     view = console.state_view()
-    original = console.archive.get(f"runs/{RUN}/manifest.json")
+    original = console.archive.get(pack_blob_name(RUN))
     console.archive.root.joinpath(*view.pointer.split("/")).write_bytes(b'{"partial":')
     pending = console.initial_state()
     assert pending["statePending"] and pending["cacheRecovery"]["deletedArtifacts"] == 1
     rebuilt = console.views.wait(pending["viewRefresh"]["id"])
     assert rebuilt["materializedView"]["persisted"]
-    assert console.archive.get(f"runs/{RUN}/manifest.json") == original
+    assert console.archive.get(pack_blob_name(RUN)) == original
 
 
 def test_storage_permission_failure_never_deletes_cached_artifacts(console):
@@ -581,7 +582,7 @@ def test_storage_failure_at_safety_marker_prevents_every_arm_write(console):
     original = console.archive.put
 
     def fail_marker(name, content):
-        if name.endswith("/COMPLETE.json"):
+        if name.endswith(".pack"):
             raise BackupError("Test safety marker write failed")
         original(name, content)
 
@@ -712,7 +713,8 @@ def test_review_expiring_during_safety_backup_is_rechecked_at_the_write_boundary
         with pytest.raises(BackupError, match="expired before write"):
             execute(console, plan)
     assert writes(console) == []
-    assert len([name for name in console.archive.names("runs") if name.endswith("/COMPLETE.json")]) == 2
+    packs = [name for name in console.archive.names("runs/v2") if name.endswith(".pack")]
+    assert len(packs) == 2 and all(read_pack_header(console.archive, p)["verified"] for p in packs)
 
 
 def test_changed_api_profile_invalidates_a_previously_reviewed_plan(console):
@@ -727,14 +729,13 @@ def test_changed_api_profile_invalidates_a_previously_reviewed_plan(console):
 
 
 def test_corrupt_backup_is_explicitly_unusable_and_other_inventory_remains_visible(console):
-    snapshot = next(name for name in console.archive.names(f"runs/{RUN}") if "/resources/" in name)
-    path = console.archive._path(snapshot)
+    path = console.archive._path(pack_blob_name(RUN))
     path.write_bytes(path.read_bytes() + b" ")
     state = console.state()
     assert state["runs"][0]["status"] == "IntegrityError"
     assert state["warnings"]
     assert len(state["resources"]) == 1
-    with pytest.raises(BackupError, match="hash"):
+    with pytest.raises(BackupError, match="hash|size"):
         review(console)
     assert writes(console) == []
 
@@ -746,7 +747,7 @@ def test_policy_is_enforced_by_next_actual_capture_and_empty_result_is_not_succe
     assert console.read_policy() == policy
     with pytest.raises(BackupError, match="No current workloads"):
         console.backup({"id": "backup-test"}, {})
-    assert len([name for name in console.archive.names("runs") if name.endswith("manifest.json")]) == 1
+    assert len([name for name in console.archive.names("runs/v2") if name.endswith(".pack")]) == 1
 
 
 def test_combined_backup_saves_and_captures_the_exact_submitted_policy(console):
@@ -758,7 +759,7 @@ def test_combined_backup_saves_and_captures_the_exact_submitted_policy(console):
     assert outcome["status"] == "Succeeded"
     assert outcome["policySaved"] is True
     assert outcome["savedPolicy"] == console.read_policy() == policy
-    manifest = json.loads(console.archive.get(f"runs/{outcome['result']['runId']}/manifest.json"))
+    manifest = console.read_run(outcome["result"]["runId"])["manifest"]
     assert manifest["selection"]["scopeIds"] == policy["scopeIds"]
     assert manifest["capturedCount"] == 1
     saved = json.loads(console.archive.get(f"console/jobs/{job['id']}/finished.json"))
@@ -804,7 +805,7 @@ def test_combined_backup_keeps_saved_policy_and_reports_partial_failure(console)
     assert outcome["selectionSummary"]["selectedCount"] == 0
     assert outcome["diagnostics"]["phase"] == "preparing-backup"
     assert len(console.archive.names("console/policies")) == 1
-    assert len([name for name in console.archive.names("runs") if name.endswith("manifest.json")]) == 1
+    assert len([name for name in console.archive.names("runs/v2") if name.endswith(".pack")]) == 1
 
     # Capture failure after policy save records captureFailures and failed resource summary on the job.
     valid_policy = {"scopeIds": [RID], "types": [NSG], "tags": []}
@@ -837,7 +838,7 @@ def test_save_only_job_persists_policy_without_starting_capture(console):
     assert console.job(job["id"])["status"] == "Succeeded"
     assert console.read_policy() == policy
     backup.assert_not_called()
-    assert len([name for name in console.archive.names("runs") if name.endswith("manifest.json")]) == 1
+    assert len([name for name in console.archive.names("runs/v2") if name.endswith(".pack")]) == 1
 
 
 def test_policy_order_uses_revision_not_random_filename_or_equal_timestamps(console):
@@ -1721,7 +1722,7 @@ def test_broken_law_dcr_dce_never_stops_console_startup_collection_or_backup(tmp
             {"label": "logging-down", "policy": {"scopeIds": ["resource-group"], "types": [NSG], "tags": []}},
         )
         assert result["status"] == "Captured"
-        complete = json.loads(console.archive.get(f"runs/{result['runId']}/COMPLETE.json"))
+        complete = read_pack_header(console.archive, pack_blob_name(result["runId"]))["complete"]
         assert complete["logsIngestion"] == "Degraded"
 
 

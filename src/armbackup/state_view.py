@@ -269,9 +269,43 @@ class StateView:
             if not published:
                 return {**state, "materializedView": {"cached": False, "persisted": False,
                                                      "reason": "Another collector published a newer view"}}
+            if previous is not None:
+                self._prune_superseded_artifacts(previous[0], keep_marker=marker_name, keep_sha=sha)
         return {**state, "materializedView": {"cached": False, "persisted": True, "sha256": sha,
                                               "contentSha256": display_content_hash(state),
                                               "createdAt": now, "requiresLiveRefresh": False}}
+
+    def _prune_superseded_artifacts(self, previous_head_raw: bytes, *, keep_marker: str, keep_sha: str) -> None:
+        """Removes the superseded completion marker and state object once a new head is live."""
+        try:
+            prev_head = object_value(json.loads(previous_head_raw), "previous pointer")
+        except (ValueError, UnicodeError, BackupError):
+            return
+        prev_marker_name = prev_head.get("marker")
+        if not isinstance(prev_marker_name, str) or prev_marker_name == keep_marker:
+            return
+        if not re.fullmatch(r"console/views/complete/[A-Za-z0-9_-]+\.json", prev_marker_name):
+            return
+        try:
+            prev_marker = self.archive.read_pointer(prev_marker_name)
+            if prev_marker is None:
+                return
+            prev_marker_doc = object_value(json.loads(prev_marker[0]), "previous marker")
+            if prev_marker_doc.get("scope") != self.scope or prev_marker_doc.get("identity") != self.identity:
+                return
+            self.archive.delete_view_artifact(prev_marker_name, prev_marker[1])
+            prev_sha = prev_marker_doc.get("sha256")
+            if (
+                isinstance(prev_sha, str)
+                and len(prev_sha) == 64
+                and prev_sha != keep_sha
+            ):
+                prev_obj_name = f"console/views/objects/{prev_sha}.json"
+                prev_obj = self.archive.read_pointer(prev_obj_name)
+                if prev_obj is not None:
+                    self.archive.delete_view_artifact(prev_obj_name, prev_obj[1])
+        except (ValueError, UnicodeError, BackupError):
+            LOGGER.debug("Deferred cleanup of superseded state view artifact")
 
 
 class StateRefresher:

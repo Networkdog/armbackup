@@ -24,6 +24,8 @@ from armbackup.config import Config
 from armbackup.contracts import (
     BackupError,
     JsonObject,
+    require_managed_delete,
+    require_mutable_metadata,
     require_purge_prefix,
     require_view_artifact,
     validate_explore_prefix,
@@ -151,6 +153,15 @@ class BlobArchive:
         except AzureError as exc:
             raise self._storage_error("Blob read failed", exc) from exc
 
+    def get_range(self, name: str, offset: int, length: int) -> bytes:
+        if type(offset) is not int or offset < 0 or type(length) is not int or length <= 0:
+            raise BackupError("Archive byte range requires offset >= 0 and length > 0")
+        self._ensure_ready()
+        try:
+            return self.container.download_blob(self._name(name), offset=offset, length=length).readall()
+        except AzureError as exc:
+            raise self._storage_error("Blob range read failed", exc) from exc
+
     def names(self, prefix: str, *, limit: int = 1000) -> list[str]:
         if not 1 <= limit <= 10000:
             raise BackupError("Archive listing limit must be in 1..10000")
@@ -163,6 +174,40 @@ class BlobArchive:
                 if len(result) > limit:
                     raise BackupError("Archive listing exceeds configured limit; narrow the prefix")
             return sorted(result)
+        except AzureError as exc:
+            raise self._storage_error("Blob listing failed", exc) from exc
+
+    def list_entries(self, prefix: str, *, limit: int = 10000) -> list[JsonObject]:
+        if type(limit) is not int or not 1 <= limit <= 50000:
+            raise BackupError("Archive entry listing limit must be in 1..50000")
+        self._ensure_ready()
+        root = f"{self.prefix}/" if prefix == "" else self._name(prefix)
+        try:
+            items: list[JsonObject] = []
+            for entry in self.container.list_blobs(name_starts_with=root):
+                full_name = str(entry.name)
+                size = int(getattr(entry, "size", 0) or 0)
+                if full_name.endswith("/") and size == 0:
+                    continue
+                if not full_name.startswith(f"{self.prefix}/"):
+                    continue
+                rel_name = full_name[len(self.prefix) + 1:]
+                modified = getattr(entry, "last_modified", None)
+                last_modified = (
+                    modified.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+                    if isinstance(modified, datetime) else ""
+                )
+                items.append({
+                    "name": rel_name,
+                    "size": size,
+                    "etag": str(getattr(entry, "etag", "") or ""),
+                    "lastModified": last_modified,
+                    "tier": str(getattr(entry, "blob_tier", "") or ""),
+                })
+                if len(items) > limit:
+                    raise BackupError("Archive entry listing exceeds configured limit; narrow the prefix")
+            items.sort(key=lambda item: str(item["name"]))
+            return items
         except AzureError as exc:
             raise self._storage_error("Blob listing failed", exc) from exc
 
@@ -239,6 +284,26 @@ class BlobArchive:
         except AzureError as exc:
             raise self._storage_error("Blob pointer publication failed", exc) from exc
 
+    def replace_mutable(self, name: str, content: bytes, etag: str | None) -> bool:
+        self.assert_lock()
+        self._ensure_ready()
+        require_mutable_metadata(name)
+        try:
+            if etag is None:
+                self.container.upload_blob(self._name(name), content, overwrite=False)
+            elif etag == "*":
+                self.container.upload_blob(self._name(name), content, overwrite=True)
+            else:
+                self.container.upload_blob(
+                    self._name(name), content, overwrite=True,
+                    etag=etag, match_condition=MatchConditions.IfNotModified,
+                )
+            return True
+        except (ResourceExistsError, ResourceModifiedError):
+            return False
+        except AzureError as exc:
+            raise self._storage_error("Mutable metadata publication failed", exc) from exc
+
     def delete_view_artifact(self, name: str, etag: str) -> bool:
         self.assert_lock()
         self._ensure_ready()
@@ -252,6 +317,36 @@ class BlobArchive:
             return False
         except AzureError as exc:
             raise self._storage_error("Cache artifact deletion failed", exc) from exc
+
+    def delete_managed(self, name: str, *, etag: str | None = None) -> bool:
+        self.assert_lock()
+        self._ensure_ready()
+        require_managed_delete(name)
+        try:
+            if etag is None:
+                self.container.delete_blob(self._name(name))
+            else:
+                self.container.delete_blob(
+                    self._name(name), etag=etag, match_condition=MatchConditions.IfNotModified,
+                )
+            return True
+        except ResourceNotFoundError:
+            return True
+        except ResourceModifiedError:
+            return False
+        except AzureError as exc:
+            raise self._storage_error("Managed storage deletion failed", exc) from exc
+
+    def set_tier(self, name: str, tier: str) -> bool:
+        self.assert_lock()
+        self._ensure_ready()
+        if not re.fullmatch(r"runs/v2/\d{4}/\d{2}/[A-Za-z0-9_-]{1,80}\.pack", name) or tier not in {"Hot", "Cool"}:
+            raise BackupError("Only v2 backup packs may transition between Hot and Cool tiers")
+        try:
+            self.container.get_blob_client(self._name(name)).set_standard_blob_tier(tier)
+            return True
+        except AzureError:
+            return False
 
     def purge(self, prefix: str) -> int:
         self.assert_lock()

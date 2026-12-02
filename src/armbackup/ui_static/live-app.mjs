@@ -9,7 +9,11 @@ import { backupCalendarData } from "./backup-calendar.mjs";
 import { BundlePanel, portalTargetLinks } from "./bundle-panel.mjs";
 import { BACKUP_STATUS, backupHealth, recentDaysHtml, recentLegendHtml, recentResourceDays, relativeTime } from "./backup-view.mjs";
 import { renderDiffWorkbenchHtml } from "./diff-view.mjs";
-import { adminHtml, purgeReady } from "./admin-panel.mjs";
+import {
+  adminHtml, buildRetentionPayload, defaultRetentionFields,
+  maintenancePreviewDialogHtml, migrationPreviewDialogHtml,
+  purgeReady, retentionDirty, validRetentionForm,
+} from "./admin-panel.mjs";
 import {
   createStorageState, buildStorageIndex, defaultCollapsedDirs, defaultExpandedTableDirs, defaultInitialScope,
   buildStoragePaneNodes, storageTopbarHtml, storageBreadcrumbHtml, storageTableHtml,
@@ -969,7 +973,15 @@ async function loadAdmin() {
     admin.data = await api.admin();
     admin.loadedAt = Date.now();
     const saved = admin.data.schedule.schedule;
-    if (first) admin.form = { ...admin.form, time: saved.time, enabled: saved.enabled };
+    if (first || !admin.retentionInitialized) {
+      admin.form = {
+        ...defaultRetentionFields(admin.data),
+        ...admin.form,
+        ...(first ? { time: saved.time, enabled: saved.enabled } : {}),
+        ...(!admin.retentionInitialized ? defaultRetentionFields(admin.data) : {}),
+      };
+      admin.retentionInitialized = true;
+    }
   } catch (error) {
     admin.error = failure(error);
   } finally {
@@ -986,6 +998,7 @@ function renderAdmin() {
 }
 function updateAdminGate() {
   const { form, data } = ui.admin;
+  if (!data) return;
   const purge = $('[data-action="admin-purge"]');
   if (purge) purge.disabled = !purgeReady(data, form) || ui.busy;
   const save = $('[data-action="admin-save-schedule"]');
@@ -993,6 +1006,11 @@ function updateAdminGate() {
     const saved = data.schedule.schedule;
     save.disabled = ui.busy || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(form.time)
       || (saved.time === form.time && saved.enabled === form.enabled);
+  }
+  const saveRetention = $('[data-action="admin-save-retention"]');
+  if (saveRetention) {
+    const merged = { ...defaultRetentionFields(data), ...form };
+    saveRetention.disabled = ui.busy || !validRetentionForm(merged) || !retentionDirty(data, merged);
   }
 }
 async function loadStorage(prefix = ui.storage.requestPrefix, manual = false) {
@@ -1613,6 +1631,58 @@ async function action(name, target) {
     toast(enabled ? `매일 ${time} (KST)에 백업합니다.` : "일일 백업을 껐습니다.");
     return;
   }
+  if (name === "admin-save-retention") {
+    const merged = { ...defaultRetentionFields(ui.admin.data), ...ui.admin.form };
+    if (!validRetentionForm(merged)) throw new ConsoleError("보존 정책의 입력 범위를 확인해 주세요.");
+    ui.admin.data = await api.saveRetention(buildRetentionPayload(merged));
+    ui.admin.form = { ...ui.admin.form, ...defaultRetentionFields(ui.admin.data) };
+    ui.admin.loadedAt = Date.now();
+    renderAdmin();
+    toast("저장소 데이터 및 백업 보존 정책을 저장했습니다.");
+    return;
+  }
+  if (name === "admin-preview-retention") {
+    dialogTrigger = target;
+    const preview = await api.previewMaintenance("all");
+    dialog("보존 정리 대상 미리보기", maintenancePreviewDialogHtml(preview, { esc }));
+    $("#dialog-actions [data-action='close-dialog']")?.focus({ preventScroll: true });
+    return;
+  }
+  if (name === "admin-run-internal-retention" || name === "admin-run-retention") {
+    const scope = name === "admin-run-internal-retention" ? "internal" : "all";
+    const job = await operation("maintenance", { scope });
+    ui.admin.loadedAt = 0;
+    if (scope === "all") { historyCache = null; await refresh(); }
+    await loadAdmin();
+    const res = job.result || {};
+    toast(
+      scope === "internal"
+        ? `내부 캐시·관리 파일 ${res.internalDeletedBlobs || 0}개 (${formatBytes(res.internalDeletedBytes || 0)})를 정리했습니다.`
+        : `내부 파일 ${res.internalDeletedBlobs || 0}개 · 만료 백업 ${res.backupDeletedRuns || 0}건 (${formatBytes((res.internalDeletedBytes || 0) + (res.backupDeletedBytes || 0))})을 정리했습니다.`,
+    );
+    return;
+  }
+  if (name === "admin-preview-migration") {
+    dialogTrigger = target;
+    const prune = ui.admin.form.pruneLegacy !== false;
+    const preview = await api.previewMigration(prune);
+    dialog("v2 백업 포맷 마이그레이션 미리보기", migrationPreviewDialogHtml(preview, { esc }));
+    $("#dialog-actions [data-action='close-dialog']")?.focus({ preventScroll: true });
+    return;
+  }
+  if (name === "admin-run-migration") {
+    const pruneLegacy = ui.admin.form.pruneLegacy !== false;
+    const job = await operation("migration", { pruneLegacy });
+    ui.admin.loadedAt = 0;
+    historyCache = null;
+    await refresh();
+    await loadAdmin();
+    const res = job.result || {};
+    toast(
+      `구버전 백업 ${res.migratedCount || 0}건을 v2 패키지(.pack)로 전환하고 개별 파일 ${res.legacyBlobsRemoved || 0}개를 정리했습니다.`,
+    );
+    return;
+  }
   if (name === "admin-purge") {
     const { confirmGroup, confirmPhrase } = ui.admin.form;
     if (!purgeReady(ui.admin.data, ui.admin.form)) throw new ConsoleError("확인 값을 정확히 입력해 주세요.");
@@ -1813,7 +1883,22 @@ $("#main").addEventListener("input", (event) => {
   }
   const fields = { "target-name": "targetName", "restore-ticket": "ticket", "restore-reason": "reason", "confirm-target": "confirmTarget" };
   if (fields[target.id] && ui.restore) { ui.restore[fields[target.id]] = target.value; updateRestoreGate(); }
-  const adminFields = { "admin-time": "time", "admin-confirm-group": "confirmGroup", "admin-confirm-phrase": "confirmPhrase" };
+  const adminFields = {
+    "admin-time": "time",
+    "admin-confirm-group": "confirmGroup",
+    "admin-confirm-phrase": "confirmPhrase",
+    "admin-view-grace": "viewOrphanGraceMinutes",
+    "admin-plan-hours": "planRetentionHours",
+    "admin-job-days": "jobRetentionDays",
+    "admin-job-max": "jobMaxCount",
+    "admin-config-revs": "configHistoryMaxRevisions",
+    "admin-daily-days": "dailyKeepDays",
+    "admin-weekly-days": "weeklyKeepDays",
+    "admin-monthly-days": "monthlyKeepDays",
+    "admin-safety-days": "safetyKeepDays",
+    "admin-min-verified": "minVerifiedRuns",
+    "admin-cool-days": "coolTierAfterDays",
+  };
   if (adminFields[target.id] && ui.admin.data) { ui.admin.form[adminFields[target.id]] = target.value; updateAdminGate(); }
 });
 $("#main").addEventListener("change", (event) => {
@@ -1848,6 +1933,9 @@ $("#main").addEventListener("change", (event) => {
   }
   if (target.name === "restore-mode") { ui.restore.mode = target.value; renderRestore(); }
   if (target.id === "admin-enabled" && ui.admin.data) { ui.admin.form.enabled = target.checked; updateAdminGate(); }
+  if (target.id === "admin-retention-enabled" && ui.admin.data) { ui.admin.form.retentionEnabled = target.checked; updateAdminGate(); }
+  if (target.id === "admin-protect-latest" && ui.admin.data) { ui.admin.form.protectLatestPerResource = target.checked; updateAdminGate(); }
+  if (target.id === "admin-prune-legacy" && ui.admin.data) { ui.admin.form.pruneLegacy = target.checked; updateAdminGate(); }
   if (target.id === "restore-confirm") { ui.restore.confirmed = target.checked; updateRestoreGate(); }
 });
 $("#main").addEventListener("submit", (event) => {

@@ -273,7 +273,7 @@ h1 { margin: 0; font-size: 1.5625rem; letter-spacing: -0.045rem; font-weight: 70
 .panel-header-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 0.5rem 0.75rem; min-width: 0; }
 .panel-header-actions .selection-hint { margin-right: 0; }
 .toolbar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; padding: .5625rem 1rem; border-bottom: 0.0625rem solid var(--line); background: var(--surface-subtle); }
-input[type="search"], input[type="text"], input[type="time"], select { border: 0.0625rem solid var(--control-line); border-radius: var(--radius-md); background: var(--surface); min-height: 2.0625rem; padding: 0.375rem 0.625rem; color: var(--ink); font-size: var(--text-sm); min-width: 0; }
+input[type="search"], input[type="text"], input[type="time"], input[type="number"], select { border: 0.0625rem solid var(--control-line); border-radius: var(--radius-md); background: var(--surface); min-height: 2.0625rem; padding: 0.375rem 0.625rem; color: var(--ink); font-size: var(--text-sm); min-width: 0; font-variant-numeric: tabular-nums; }
 input::placeholder, textarea::placeholder { color: #64748b; }
 input[readonly] { background: var(--surface-subtle); border-style: dashed; }
 select { padding-right: 1.5625rem; max-width: 100%; }
@@ -347,6 +347,14 @@ td input[type="checkbox"] { width: 1.25rem; height: 1.25rem; }
 .admin-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.9375rem; margin-bottom: 1rem; }
 .admin-form .field { min-width: 12rem; }
 .admin-form .check-label { align-self: center; }
+.admin-subsection { padding: 0.75rem 0; border-top: 0.0625rem solid var(--line); }
+.admin-subsection:first-child { padding-top: 0; border-top: 0; }
+.admin-subheading { font-size: var(--text-sm); font-weight: var(--weight-bold); color: var(--ink); margin: 0 0 0.625rem; }
+.admin-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: 0.75rem; margin-bottom: 0.75rem; }
+.admin-checks { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; margin-bottom: 0.75rem; }
+.admin-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5625rem; margin-top: 0.5rem; margin-bottom: 0.5rem; }
+.admin-panel .summary-list { padding: 0.75rem 0 0.25rem; border-top: 0.0625rem solid var(--line); }
+.admin-panel .summary-list dd { max-width: none; font-variant-numeric: tabular-nums; }
 .danger-zone { border-color: #e2b4ba; }
 .recent-record { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; margin: 0.625rem 0; padding: 0.75rem 0; border-bottom: 0.0625rem solid var(--line); }
 .resource-row:hover { background: #f6f9fc; }

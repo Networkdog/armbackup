@@ -205,5 +205,10 @@ class BackupScheduler:
             outcome["error"] = str(exc)
         archive.put(f"{RUNS}/{day}-{attempt}.result.json",
                     encode_json({**outcome, "finishedAt": stamp(max(now, self.clock()))}))
+        if outcome["status"] == "Succeeded":
+            try:
+                self.console.run_scheduled_maintenance(now=max(now, self.clock()))
+            except (BackupError, AzureError, OSError, ValueError) as exc:
+                LOGGER.warning("Scheduled storage maintenance warning: %s", type(exc).__name__)
         LOGGER.info("Scheduled backup %s attempt %d: %s", day, attempt, outcome["status"])
         return str(outcome["status"])

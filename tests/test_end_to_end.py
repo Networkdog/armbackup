@@ -28,7 +28,7 @@ def test_backup_cli_complete_pipeline(config, capsys):
     ), patch("armbackup.cli.new_run_id", return_value="20261031T000000Z-abcdef123456"):
         assert main(["backup"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "Captured"
-    assert len(archive.data) == 4
+    assert list(archive.data) == ["runs/v2/2026/10/20261031T000000Z-abcdef123456.pack"]
     assert events.records[-1]["Event"] == "capture_finished"
     assert events.flushes == 2
 

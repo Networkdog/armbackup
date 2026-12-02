@@ -30,6 +30,7 @@ from armbackup.azure_semantics import (
     validate_subnet_ips,
 )
 from armbackup.backup import Backup, new_run_id
+from armbackup.catalog import summarize_envelope_for_catalog
 from armbackup.comparison import compare
 from armbackup.config import UUID, keys
 from armbackup.contracts import (
@@ -42,6 +43,7 @@ from armbackup.contracts import (
     object_value,
     utc_now,
 )
+from armbackup.pack_format import build_pack
 from armbackup.resource_bundles import bundle_definition, clone_targets, dependency_owner, topology
 from armbackup.resource_profiles import (
     AGW,
@@ -149,7 +151,12 @@ class BundleConsole:
                           api_versions={**PROFILE_APIS, **capture.api_versions, **active_learned_api_versions()})
         selection = {"scope": self.config.read_scope, "scopeIds": definition["resourceIds"],
                      "types": sorted({resource.type for resource in selected}), "tags": []}
-        result = Backup(capture, self.console.arm, self.console.archive, events).run(
+        result = Backup(
+            capture, self.console.arm, self.console.archive, events,
+            catalog=self.console.catalog,
+            inventory_scope=self.config.inventory_scope,
+            lab_id=self.config.lab_id,
+        ).run(
             run_id, inventory=selected, inventory_source="verified allowed-scope bundle inventory",
             selection=selection, bundle=definition,
             resource_metadata={resource.id.lower(): {"tags": inventory[resource.id.lower()].get("tags", {}),
@@ -1051,6 +1058,13 @@ class BundleConsole:
                                "startedAt": utc_now(), "status": "Captured", "resources": [],
                                "absences": [], "bundlePlanId": plan["id"], "sourceRunId": plan["sourceRunId"]}
         target_scope = plan.get("targetScope")
+        capture = Backup(
+            self.config.capture, self.console.arm, self.console.archive, events,
+            catalog=self.console.catalog,
+            inventory_scope=self.config.inventory_scope,
+            lab_id=self.config.lab_id,
+        )
+        envelopes: list[JsonObject] = []
         for action in plan["actions"]:
             resource = self.config.resource(action["resourceId"], target_scope)
             observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
@@ -1059,21 +1073,20 @@ class BundleConsole:
             if observed.get("fingerprint") != action["expectedFingerprint"]:
                 raise BackupError("Bundle target changed after review")
             if observed["status"] == "present":
-                entry = Backup(self.config.capture, self.console.arm, self.console.archive, events).capture_resource(
-                    resource, action["apiVersion"], run_id,
+                entry, envelope, content = capture.capture_envelope(
+                    resource, action["apiVersion"],
                     {"tags": observed.get("metadataTags", {}), "bundlePlanId": plan["id"]},
                 )
-                stored = self.console.archive.get(entry["blob"])
-                raw = json_document(stored)
-                if digest(stored) != entry["sha256"] or digest(encode_json(raw["raw"])) != action["expectedFingerprint"]:
+                events.emit("resource_captured", resource_id=resource.id, status="Succeeded",
+                            bytes=len(content), apiVersion=action["apiVersion"])
+                if digest(encode_json(envelope["raw"])) != action["expectedFingerprint"]:
                     raise BackupError("Bundle safety readback/shape mismatch")
                 manifest["resources"].append(entry)
+                envelopes.append(envelope)
             else:
                 manifest["absences"].append({"resourceId": resource.id, "status": "ConfirmedAbsent",
                                              "observedAt": observed["observedAt"], "source": "ARM GET"})
         manifest.update({"finishedAt": utc_now(), "capturedCount": len(manifest["resources"])})
-        content = encode_json(manifest)
-        self.console.archive.put(f"runs/{run_id}/manifest.json", content)
         events.emit("bundle_safety_completed", status="Succeeded", resource_id=self.config.scope,
                     safetyRunId=run_id, resources=len(plan["actions"]))
         events.flush()
@@ -1081,11 +1094,21 @@ class BundleConsole:
             "Degraded" if getattr(events, "degraded", False)
             else ("Accepted" if self.config.capture.logging_enabled else "Disabled")
         )
-        self.console.archive.put(f"runs/{run_id}/COMPLETE.json", encode_json({
-            "runId": run_id, "manifestSha256": digest(content), "completedAt": utc_now(),
-            "logsIngestion": ingestion,
-            "kind": "safety",
-        }))
+        chunk_summaries = {
+            str(env["resourceId"]).lower(): summarize_envelope_for_catalog(
+                env, inventory_scope=self.config.inventory_scope, lab_id=self.config.lab_id,
+            )
+            for env in envelopes
+        }
+        pack_name, pack_bytes, _ = build_pack(
+            run_id,
+            manifest,
+            envelopes,
+            complete={"completedAt": utc_now(), "logsIngestion": ingestion, "kind": "safety"},
+            chunk_summaries=chunk_summaries,
+        )
+        self.console.archive.put(pack_name, pack_bytes)
+        self.console.catalog.record_pack(pack_name, pack_bytes, locked=True)
         if not self.console.read_run(run_id)["verified"]:
             raise BackupError("Bundle safety completion verification failed")
         job["safetyRunId"] = run_id

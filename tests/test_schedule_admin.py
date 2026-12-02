@@ -8,6 +8,7 @@ import test_console
 from test_console import GROUP, NSG, RID
 
 from armbackup.contracts import BackupError
+from armbackup.pack_format import read_pack_header
 from armbackup.schedule import (
     KST,
     MAX_ATTEMPTS,
@@ -29,7 +30,7 @@ def kst(day: str, clock: str) -> datetime:
 
 
 def manifests(console):
-    return [name for name in console.archive.names("runs") if name.endswith("manifest.json")]
+    return [name for name in console.archive.names("runs/v2") if name.endswith(".pack")]
 
 
 def save_policy(console):
@@ -74,7 +75,10 @@ def test_scheduler_backs_up_once_per_kst_day_at_the_chosen_time(console):
     assert len(manifests(console)) == before
     moment[0] = kst("2026-11-10", "03:31")
     assert scheduler.run_once() == "Succeeded"
-    created = [name for name in manifests(console) if json.loads(console.archive.get(name)).get("kind") == "scheduled"]
+    created = [
+        name for name in manifests(console)
+        if read_pack_header(console.archive, name)["manifest"].get("kind") == "scheduled"
+    ]
     assert len(created) == 1
     assert scheduler.run_once() == "succeeded"
     assert len(manifests(console)) == before + 1

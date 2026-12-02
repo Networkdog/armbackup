@@ -337,48 +337,43 @@ export function previewStorageData(state) {
   const utf8Len = (value) => new TextEncoder().encode(JSON.stringify(value ?? {})).length;
   const blobs = [];
   const latestTime = state.runs[0]?.capturedAt || "2026-11-23T02:00:00Z";
+  const monthBuckets = new Map();
   for (const run of state.runs || []) {
     const at = run.capturedAt || latestTime;
-    const discoveryBytes = utf8Len({ runId: run.id, resources: (run.snapshots || []).map((s) => s.resourceId) }) + 420;
-    const manifestBytes = utf8Len({ runId: run.id, kind: run.kind, status: run.status, count: (run.snapshots || []).length }) + 640;
+    const ym = /^\d{4}-\d{2}/.test(at) ? at.slice(0, 7) : "2026-11";
+    const [year, month] = ym.split("-");
+    const rawSnapshotsLen = (run.snapshots || []).reduce(
+      (sum, snapshot) => sum + Math.max(384, Math.round(utf8Len(snapshot.raw) * 0.9)),
+      0,
+    );
+    const packSize = 64 + 620 + rawSnapshotsLen;
     blobs.push({
-      name: `armbackup/runs/${run.id}/discovery.json`,
-      size: discoveryBytes,
+      name: `armbackup/runs/v2/${year}/${month}/${run.id}.pack`,
+      size: packSize,
       lastModified: at,
-      contentType: "application/json",
+      contentType: "application/octet-stream",
       tier: "Hot",
     });
+    monthBuckets.set(ym, {
+      bytes: (monthBuckets.get(ym)?.bytes || 240) + 180 + (run.snapshots || []).length * 140,
+      at: !monthBuckets.has(ym) || at > monthBuckets.get(ym).at ? at : monthBuckets.get(ym).at,
+    });
+  }
+  for (const [ym, info] of monthBuckets.entries()) {
     blobs.push({
-      name: `armbackup/runs/${run.id}/manifest.json`,
-      size: manifestBytes,
-      lastModified: at,
-      contentType: "application/json",
+      name: `armbackup/catalog/v2/months/${ym}.json.gz`,
+      size: info.bytes,
+      lastModified: info.at,
+      contentType: "application/gzip",
       tier: "Hot",
     });
-    if (run.status === "Captured") {
-      blobs.push({
-        name: `armbackup/runs/${run.id}/COMPLETE.json`,
-        size: 296,
-        lastModified: at,
-        contentType: "application/json",
-        tier: "Hot",
-      });
-    }
-    for (const snapshot of run.snapshots || []) {
-      const slug = previewHex(snapshot.resourceId);
-      const rawBytes = utf8Len(snapshot.raw) * 4 + 512;
-      blobs.push({
-        name: `armbackup/runs/${run.id}/resources/${slug}.json`,
-        size: rawBytes,
-        lastModified: snapshot.capturedAt || at,
-        contentType: "application/json",
-        tier: "Hot",
-      });
-    }
   }
   const policySize = utf8Len(state.policy) + 180;
   const viewSize = utf8Len({ resources: state.resources, scopes: state.scopes }) * 2 + 1024;
   blobs.push(
+    { name: "armbackup/catalog/v2/head.json", size: 420 + monthBuckets.size * 96, lastModified: latestTime, contentType: "application/json", tier: "Hot" },
+    { name: "armbackup/console/retention-policy.json", size: 368, lastModified: latestTime, contentType: "application/json", tier: "Hot" },
+    { name: "armbackup/console/storage-format.json", size: 212, lastModified: latestTime, contentType: "application/json", tier: "Hot" },
     { name: "armbackup/console/policies/policy-active.json", size: policySize, lastModified: latestTime, contentType: "application/json", tier: "Hot" },
     { name: `armbackup/console/views/objects/${previewHex("state-view")}.json`, size: viewSize, lastModified: latestTime, contentType: "application/json", tier: "Hot" },
     { name: `armbackup/console/views/heads/${previewHex("state-head")}.json`, size: 248, lastModified: latestTime, contentType: "application/json", tier: "Hot" },

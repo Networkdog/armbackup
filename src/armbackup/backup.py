@@ -7,11 +7,13 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 
 from armbackup import __version__
+from armbackup.catalog import CatalogManager, summarize_envelope_for_catalog
 from armbackup.config import Config
 from armbackup.contracts import (
     Archive,
     Arm,
     BackupError,
+    BrowseArchive,
     Events,
     JsonObject,
     digest,
@@ -19,6 +21,14 @@ from armbackup.contracts import (
     utc_now,
 )
 from armbackup.discovery import ApiResolver, Resource, discover, subscriptions
+from armbackup.pack_format import PACK_VERSION, build_pack
+
+
+def _is_browse_archive(archive: Archive) -> bool:
+    return all(
+        callable(getattr(archive, method, None))
+        for method in ("list_entries", "read_pointer", "replace_mutable", "delete_managed")
+    )
 
 
 def new_run_id() -> str:
@@ -26,12 +36,29 @@ def new_run_id() -> str:
 
 
 class Backup:
-    def __init__(self, config: Config, arm: Arm, archive: Archive, events: Events) -> None:
+    def __init__(
+        self,
+        config: Config,
+        arm: Arm,
+        archive: Archive,
+        events: Events,
+        *,
+        format_version: int = PACK_VERSION,
+        catalog: CatalogManager | None = None,
+        inventory_scope: str = "subscription",
+        lab_id: str = "",
+    ) -> None:
+        if format_version not in {1, PACK_VERSION}:
+            raise BackupError(f"Unsupported backup format_version: {format_version}")
         self.config, self.arm, self.archive, self.events = config, arm, archive, events
+        self.format_version = format_version
+        self.catalog = catalog
+        self.inventory_scope = inventory_scope
+        self.lab_id = lab_id
 
-    def capture_resource(
-        self, resource: Resource, api_version: str, run_id: str, metadata: JsonObject | None = None,
-    ) -> JsonObject:
+    def capture_envelope(
+        self, resource: Resource, api_version: str, metadata: JsonObject | None = None,
+    ) -> tuple[JsonObject, JsonObject, bytes]:
         self.archive.assert_lock()
         collected = utc_now()
         primary = self.arm.request("GET", resource.id, api_version)
@@ -56,19 +83,41 @@ class Backup:
             **({"metadata": metadata} if metadata is not None else {}),
         }
         content = encode_json(envelope)
+        entry: JsonObject = {
+            "id": resource.id,
+            "type": resource.type,
+            "status": "Captured",
+            "sha256": digest(content),
+            "bytes": len(content),
+            "captureApiVersion": api_version,
+            "restoreStatus": "Unverified",
+        }
+        return entry, envelope, content
+
+    def capture_resource(
+        self, resource: Resource, api_version: str, run_id: str, metadata: JsonObject | None = None,
+    ) -> JsonObject:
+        entry, _, content = self.capture_envelope(resource, api_version, metadata)
         name = f"runs/{run_id}/resources/{digest(resource.id.lower().encode())}.json"
         self.archive.put(name, content)
         self.events.emit("resource_captured", resource_id=resource.id, status="Succeeded",
                          bytes=len(content), apiVersion=api_version)
-        return {"id": resource.id, "type": resource.type, "status": "Captured",
-                "blob": name, "sha256": digest(content), "bytes": len(content),
-                "captureApiVersion": api_version, "restoreStatus": "Unverified"}
+        return {**entry, "blob": name}
+
+    def _capture_for_pack(
+        self, resource: Resource, api_version: str, metadata: JsonObject | None = None,
+    ) -> tuple[JsonObject, JsonObject]:
+        entry, envelope, content = self.capture_envelope(resource, api_version, metadata)
+        self.events.emit("resource_captured", resource_id=resource.id, status="Succeeded",
+                         bytes=len(content), apiVersion=api_version)
+        return entry, envelope
 
     def run(
         self, run_id: str, *, inventory: list[Resource] | None = None,
         inventory_source: str = "azure-resource-graph", selection: JsonObject | None = None,
         resource_metadata: dict[str, JsonObject] | None = None,
         bundle: JsonObject | None = None, kind: str | None = None,
+        label: str = "",
         verify_capture: Callable[[JsonObject, set[str]], None] | None = None,
         allow_partial: bool = False,
         required_any_ids: set[str] | None = None,
@@ -81,6 +130,7 @@ class Backup:
             "inventorySource": inventory_source, "selection": selection,
             **({"kind": "bundle", "bundle": bundle} if bundle is not None
                else {"kind": kind} if kind else {}),
+            **({"label": label} if label else {}),
             "coverage": "ARG-visible subscription scopes and configured supplemental GETs; not all control-plane settings",
             "configurationSha256": digest(encode_json({
                 "tables": self.config.tables, "groups": self.config.resource_groups,
@@ -111,11 +161,13 @@ class Backup:
                     raise BackupError("Explicit inventory contains duplicates or resources outside configured scope")
                 resources, failures = inventory, []
             manifest["discoveryFailures"] = failures
-            self.archive.put(f"runs/{run_id}/discovery.json", encode_json({
+            discovery_doc: JsonObject = {
                 "schemaVersion": 1, "runId": run_id, "subscriptions": scope,
                 "tables": self.config.tables, "resources": [vars(r) for r in resources],
                 "failures": failures, "inventorySource": inventory_source, "selection": selection,
-            }))
+            }
+            if self.format_version == 1:
+                self.archive.put(f"runs/{run_id}/discovery.json", encode_json(discovery_doc))
             resolver = ApiResolver(self.arm, self.config)
             jobs: list[tuple[Resource, str]] = []
             entries: list[JsonObject] = manifest["resources"]
@@ -146,54 +198,97 @@ class Backup:
                     self.events.emit("capture_version_failed", level="Error",
                                      resource_id=resource.id, status="Failed",
                                      code=type(exc).__name__)
-            with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
-                pending: dict[Future[JsonObject], Resource] = {}
-                remaining = iter(jobs)
-                exhausted = False
-                while pending or not exhausted:
-                    while len(pending) < self.config.workers * 2 and not exhausted:
-                        job = next(remaining, None)
-                        if job is None:
-                            exhausted = True
+
+            envelopes_by_id: dict[str, JsonObject] = {}
+            if self.format_version == 1:
+                with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
+                    pending_v1: dict[Future[JsonObject], Resource] = {}
+                    remaining = iter(jobs)
+                    exhausted = False
+                    while pending_v1 or not exhausted:
+                        while len(pending_v1) < self.config.workers * 2 and not exhausted:
+                            job = next(remaining, None)
+                            if job is None:
+                                exhausted = True
+                                break
+                            resource, api = job
+                            pending_v1[pool.submit(
+                                self.capture_resource, resource, api, run_id,
+                                (resource_metadata or {}).get(resource.id.lower()),
+                            )] = resource
+                        if not pending_v1:
                             break
-                        resource, api = job
-                        pending[pool.submit(self.capture_resource, resource, api, run_id,
-                                            (resource_metadata or {}).get(resource.id.lower()))] = resource
-                    if not pending:
-                        break
-                    finished, _ = wait(pending, return_when=FIRST_COMPLETED)
-                    for future in finished:
-                        resource = pending.pop(future)
-                        try:
-                            entries.append(future.result())
-                        except BackupError as exc:
-                            errors.append({"id": resource.id, "error": str(exc)})
-                            self.events.emit("capture_failed", level="Error",
-                                             resource_id=resource.id, status="Failed",
-                                             code=type(exc).__name__)
+                        finished_v1, _ = wait(pending_v1, return_when=FIRST_COMPLETED)
+                        for future in finished_v1:
+                            resource = pending_v1.pop(future)
+                            try:
+                                entries.append(future.result())
+                            except BackupError as exc:
+                                errors.append({"id": resource.id, "error": str(exc)})
+                                self.events.emit("capture_failed", level="Error",
+                                                 resource_id=resource.id, status="Failed",
+                                                 code=type(exc).__name__)
+            else:
+                with ThreadPoolExecutor(max_workers=self.config.workers) as pool:
+                    pending_v2: dict[Future[tuple[JsonObject, JsonObject]], Resource] = {}
+                    remaining = iter(jobs)
+                    exhausted = False
+                    while pending_v2 or not exhausted:
+                        while len(pending_v2) < self.config.workers * 2 and not exhausted:
+                            job = next(remaining, None)
+                            if job is None:
+                                exhausted = True
+                                break
+                            resource, api = job
+                            pending_v2[pool.submit(
+                                self._capture_for_pack, resource, api,
+                                (resource_metadata or {}).get(resource.id.lower()),
+                            )] = resource
+                        if not pending_v2:
+                            break
+                        finished_v2, _ = wait(pending_v2, return_when=FIRST_COMPLETED)
+                        for fut_v2 in finished_v2:
+                            resource = pending_v2.pop(fut_v2)
+                            try:
+                                cap_entry, cap_env = fut_v2.result()
+                                entries.append(cap_entry)
+                                envelopes_by_id[resource.id.lower()] = cap_env
+                            except BackupError as exc:
+                                errors.append({"id": resource.id, "error": str(exc)})
+                                self.events.emit("capture_failed", level="Error",
+                                                 resource_id=resource.id, status="Failed",
+                                                 code=type(exc).__name__)
+
             if verify_capture is not None:
                 # Re-verify iteratively so if a companion/pool fails validation, any dependent root is re-checked.
                 while True:
-                    captured_ids = {entry["id"].lower() for entry in entries if entry["status"] == "Captured"}
+                    captured_ids = {item["id"].lower() for item in entries if item["status"] == "Captured"}
                     invalid_ids: set[str] = set()
-                    for entry in list(entries):
-                        if entry["status"] != "Captured":
+                    for item in list(entries):
+                        if item["status"] != "Captured":
                             continue
                         try:
-                            content = self.archive.get(entry["blob"])
-                            if digest(content) != entry["sha256"]:
-                                raise BackupError("Capture readback hash mismatch")
-                            verify_capture(json.loads(content), captured_ids)
+                            if self.format_version == 1:
+                                content = self.archive.get(item["blob"])
+                                if digest(content) != item["sha256"]:
+                                    raise BackupError("Capture readback hash mismatch")
+                                parsed_env = json.loads(content)
+                            else:
+                                parsed_env = envelopes_by_id[str(item["id"]).lower()]
+                            verify_capture(parsed_env, captured_ids)
                         except BackupError as exc:
-                            invalid_ids.add(str(entry["id"]).lower())
-                            if str(entry["id"]).lower() not in seen_error_ids:
-                                seen_error_ids.add(str(entry["id"]).lower())
-                                errors.append({"id": entry["id"], "error": str(exc)})
+                            invalid_ids.add(str(item["id"]).lower())
+                            if str(item["id"]).lower() not in seen_error_ids:
+                                seen_error_ids.add(str(item["id"]).lower())
+                                errors.append({"id": item["id"], "error": str(exc)})
                             self.events.emit("capture_validation_failed", level="Error",
-                                             resource_id=entry["id"], status="Failed", code=type(exc).__name__)
+                                             resource_id=item["id"], status="Failed", code=type(exc).__name__)
                     if not invalid_ids:
                         break
-                    entries[:] = [entry for entry in entries if str(entry["id"]).lower() not in invalid_ids]
+                    entries[:] = [item for item in entries if str(item["id"]).lower() not in invalid_ids]
+                    for bad_id in invalid_ids:
+                        envelopes_by_id.pop(bad_id, None)
+
             manifest["resources"] = sorted(entries, key=lambda e: str(e["id"]).lower())
             final_captured_ids = {str(e["id"]).lower() for e in entries if e["status"] == "Captured"}
             captured = len(final_captured_ids)
@@ -212,19 +307,71 @@ class Backup:
             self.events.emit("capture_finished", status=manifest["status"],
                              discovered=discovered_total, captured=captured, failed=len(errors),
                              discoveryFailed=len(failures))
-            self.archive.put(f"runs/{run_id}/manifest.json", encode_json(manifest))
-            # The success marker requires both durable capture and accepted log ingestion.
-            self.events.flush()
-            if manifest["status"] == "Captured":
+
+            if self.format_version == 1:
+                self.archive.put(f"runs/{run_id}/manifest.json", encode_json(manifest))
+                # The success marker requires both durable capture and accepted log ingestion.
+                self.events.flush()
+                if manifest["status"] == "Captured":
+                    ingestion = (
+                        "Degraded" if getattr(self.events, "degraded", False)
+                        else ("Accepted" if self.config.logging_enabled else "Disabled")
+                    )
+                    self.archive.put(f"runs/{run_id}/COMPLETE.json", encode_json({
+                        "runId": run_id, "manifestSha256": digest(encode_json(manifest)),
+                        "completedAt": utc_now(),
+                        "logsIngestion": ingestion,
+                        "restoreStatus": "Unverified",
+                        **({"partial": True, "failedCount": len(errors)} if partial_captured else {}),
+                    }))
+                return manifest
+
+            # Format v2: flush logs first so completion status is known before writing the single atomic .pack.
+            flush_error: BaseException | None = None
+            try:
+                self.events.flush()
+            except BaseException as exc:
+                flush_error = exc
+
+            complete_doc: JsonObject | None = None
+            if manifest["status"] == "Captured" and flush_error is None:
                 ingestion = (
                     "Degraded" if getattr(self.events, "degraded", False)
                     else ("Accepted" if self.config.logging_enabled else "Disabled")
                 )
-                self.archive.put(f"runs/{run_id}/COMPLETE.json", encode_json({
-                    "runId": run_id, "manifestSha256": digest(encode_json(manifest)),
+                complete_doc = {
+                    "runId": run_id,
                     "completedAt": utc_now(),
                     "logsIngestion": ingestion,
                     "restoreStatus": "Unverified",
                     **({"partial": True, "failedCount": len(errors)} if partial_captured else {}),
-                }))
-            return manifest
+                }
+
+            ordered_envelopes = [envelopes_by_id[rid] for rid in sorted(envelopes_by_id)]
+            chunk_summaries = {
+                str(env["resourceId"]).lower(): summarize_envelope_for_catalog(
+                    env, inventory_scope=self.inventory_scope, lab_id=self.lab_id,
+                )
+                for env in ordered_envelopes
+            }
+            pack_name, pack_bytes, final_manifest = build_pack(
+                run_id,
+                manifest,
+                ordered_envelopes,
+                complete=complete_doc,
+                discovery=discovery_doc,
+                chunk_summaries=chunk_summaries,
+            )
+            self.archive.put(pack_name, pack_bytes)
+            active_catalog = self.catalog
+            if active_catalog is None and _is_browse_archive(self.archive):
+                browse_archive: BrowseArchive = self.archive  # type: ignore[assignment]
+                active_catalog = CatalogManager(
+                    browse_archive, inventory_scope=self.inventory_scope, lab_id=self.lab_id,
+                )
+            if active_catalog is not None:
+                active_catalog.record_pack(pack_name, pack_bytes, locked=True)
+
+            if flush_error is not None:
+                raise flush_error
+            return final_manifest

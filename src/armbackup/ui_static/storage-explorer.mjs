@@ -62,8 +62,10 @@ export function classifyDirectory(path, configuredPrefix = "") {
   if (configuredPrefix && path === configuredPrefix) return "기본 백업 경로";
   const rel = stripConfiguredPrefix(path, configuredPrefix);
   if (rel === "runs") return "백업 실행 보관소";
+  if (rel === "runs/v2" || /^runs\/v2\/\d{4}(?:\/\d{2})?$/.test(rel)) return "백업 패키지 보관소 (v2)";
   if (/^runs\/[^/]+$/.test(rel)) return "백업 실행";
   if (/^runs\/[^/]+\/resources$/.test(rel)) return "리소스 원본 스냅샷";
+  if (rel === "catalog" || rel === "catalog/v2" || rel === "catalog/v2/months") return "백업 달력 카탈로그";
   if (rel === "console") return "콘솔 운영 데이터";
   if (rel === "console/views" || rel.startsWith("console/views/")) return "화면 상태 캐시";
   if (rel === "console/jobs" || rel.startsWith("console/jobs/")) return "작업 실행 기록";
@@ -72,6 +74,9 @@ export function classifyDirectory(path, configuredPrefix = "") {
   if (rel === "console/plans" || rel === "console/bundle-plans") return "복원·복제 검토 계획";
   if (rel === "console/claims" || rel === "console/bundle-claims") return "복원 일회 승인 기록";
   if (rel === "console/agent-memory" || rel.startsWith("console/agent-memory/")) return "에이전트 진화 메모리";
+  if (rel === "console/maintenance") return "보존 정리 실행 요약";
+  if (rel === "console/migrations") return "포맷 마이그레이션 기록";
+  if (rel === "console/pins") return "보존 만료 제외 핀";
   if (rel.startsWith("console/schedule-")) return "일일 백업 예약";
   if (rel === "locks") return "동시 실행 잠금";
   return "디렉터리";
@@ -79,18 +84,26 @@ export function classifyDirectory(path, configuredPrefix = "") {
 
 export function classifyBlob(name, configuredPrefix = "") {
   const rel = stripConfiguredPrefix(name, configuredPrefix);
+  if (/^runs\/v2\/\d{4}\/\d{2}\/[^/]+\.pack$/.test(rel)) return { label: "백업 실행 패키지 (v2)", icon: "box" };
+  if (rel === "catalog/v2/head.json") return { label: "카탈로그 헤드 포인터", icon: "clock" };
+  if (/^catalog\/v2\/months\/[^/]+\.json\.gz$/.test(rel)) return { label: "월별 백업·변경 카탈로그", icon: "calendar" };
   if (/^runs\/[^/]+\/manifest\.json$/.test(rel)) return { label: "실행 매니페스트", icon: "logs" };
   if (/^runs\/[^/]+\/COMPLETE\.json$/.test(rel)) return { label: "완료·무결성 표식", icon: "check" };
   if (/^runs\/[^/]+\/discovery\.json$/.test(rel)) return { label: "ARG 발견 목록", icon: "search" };
   if (/^runs\/[^/]+\/resources\/[^/]+\.json$/.test(rel)) return { label: "리소스 형상 원본", icon: "box" };
   if (/^console\/views\/objects\/[^/]+\.json$/.test(rel)) return { label: "화면 캐시 스냅샷", icon: "grid" };
   if (/^console\/views\/(?:heads|status|complete)\/[^/]+\.json$/.test(rel)) return { label: "화면 캐시 포인터", icon: "clock" };
+  if (rel === "console/retention-policy.json") return { label: "데이터·백업 보존 정책", icon: "sliders" };
+  if (rel === "console/storage-format.json") return { label: "저장소 포맷 메타데이터", icon: "sliders" };
+  if (rel === "console/maintenance/latest.json") return { label: "보존 정리 최근 요약", icon: "check" };
+  if (/^console\/migrations\/[^/]+\.json$/.test(rel)) return { label: "포맷 마이그레이션 보고서", icon: "logs" };
+  if (/^console\/pins\/[^/]+\.json$/.test(rel)) return { label: "백업 영구 보존 핀", icon: "shield" };
   if (/^console\/policies\/[^/]+\.json$/.test(rel)) return { label: "백업 대상 정책", icon: "sliders" };
   if (/^console\/labels\/[^/]+\.json$/.test(rel)) return { label: "백업 설명 라벨", icon: "logs" };
   if (/^console\/jobs\/[^/]+\/[^/]+\.json$/.test(rel)) return { label: "작업 이력 레코드", icon: "logs" };
   if (/^console\/(?:plans|bundle-plans|claims|bundle-claims)\/[^/]+\.json$/.test(rel)) return { label: "복원 계획·승인", icon: "restore" };
   if (/^console\/agent-memory\/[^/]+\.json$/.test(rel)) return { label: "에이전트 진화 메모리", icon: "spark" };
-  if (/^console\/schedule-[^/]+\/[^/]+\.json$/.test(rel)) return { label: "일일 백업 예약", icon: "calendar" };
+  if (rel.startsWith("console/schedule-")) return { label: "일일 백업 예약", icon: "calendar" };
   if (rel.startsWith("locks/") || rel.endsWith(".lock")) return { label: "범위 잠금", icon: "shield" };
   return { label: "Blob", icon: "logs" };
 }

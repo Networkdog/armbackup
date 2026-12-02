@@ -474,8 +474,19 @@ class ConsoleHandler(PreviewHandler):
                 ))
             elif path == "/api/admin/schedule":
                 self._json(console.save_schedule(payload))
-            elif path in {"/api/backup", "/api/policy", "/api/restore", "/api/bundle-backup", "/api/bundle-restore",
-                          "/api/purge"}:
+            elif path == "/api/admin/retention":
+                self._json(console.save_retention(payload))
+            elif path == "/api/admin/maintenance/preview":
+                self._json(console.preview_maintenance(payload))
+            elif path == "/api/admin/migration/preview":
+                self._json(console.preview_migration(payload))
+            elif path == "/api/admin/pin":
+                self._json(console.set_backup_pin(payload))
+            elif path in {
+                "/api/backup", "/api/policy", "/api/restore",
+                "/api/bundle-backup", "/api/bundle-restore",
+                "/api/purge", "/api/maintenance", "/api/migration",
+            }:
                 self._json(console.submit(path.rsplit("/", 1)[1], payload), 202)
             else:
                 self._json({"error": "Unknown operation"}, 404)

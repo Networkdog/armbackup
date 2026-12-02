@@ -217,4 +217,10 @@ test("LiveClient.storage encodes optional prefix and previewStorageData derives 
   const uiStatic = readFileSync(new URL("../src/armbackup/ui_static/storage-explorer.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(uiStatic, /\sstyle="/);
   assert.doesNotMatch(uiStatic.toLowerCase(), /\bdemo\b/);
+
+  const demoIndex = buildStorageIndex(demo);
+  assert.ok(demoIndex.dirs.has("armbackup/runs/v2"));
+  assert.ok(demoIndex.dirs.has("armbackup/catalog/v2"));
+  assert.match(demoIndex.dirs.get("armbackup/runs/v2").roleLabel, /v2/);
+  assert.match(demoIndex.dirs.get("armbackup/catalog/v2").roleLabel, /카탈로그/);
 });

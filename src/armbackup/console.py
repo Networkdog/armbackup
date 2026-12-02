@@ -18,7 +18,8 @@ from azure.core.exceptions import AzureError
 
 from armbackup.archive import BlobArchive
 from armbackup.backup import Backup, new_run_id
-from armbackup.change_history import captured_time, history_detail, history_records
+from armbackup.catalog import CatalogManager, summarize_envelope_for_catalog
+from armbackup.change_history import captured_time, history_detail
 from armbackup.comparison import NETWORK_TYPES, TYPE_LABELS, compare, configuration
 from armbackup.config import (
     LOG_ENV_KEYS,
@@ -59,6 +60,13 @@ from armbackup.foundry_agent import (
 from armbackup.http import ArmClient
 from armbackup.local_archive import LocalArchive
 from armbackup.monitoring import LogsReader, activity_changes, resource_actor
+from armbackup.pack_format import (
+    build_pack,
+    pack_blob_name,
+    read_pack_chunk,
+    read_pack_full,
+    read_pack_header,
+)
 from armbackup.resource_profiles import (
     AFD,
     AFD_ENDPOINT,
@@ -86,6 +94,7 @@ from armbackup.state_view import (
     StateRefresher,
     StateView,
 )
+from armbackup.storage_manager import StorageManager, validate_retention_policy
 from armbackup.support import (
     CATALOG,
     OFFICIAL_TYPES,
@@ -450,6 +459,17 @@ class LiveConsole:
         self.tenant_id = ""
         self.seed_dir: Path | None = None
         self.on_state_change: Callable[[], None] = lambda: None
+        self.catalog = CatalogManager(
+            archive,
+            inventory_scope=config.inventory_scope,
+            lab_id=config.lab_id,
+        )
+        self.storage_manager = StorageManager(
+            archive,
+            self.catalog,
+            inventory_scope=config.inventory_scope,
+            lab_id=config.lab_id,
+        )
         self.agent_memory = AgentMemoryStore(archive)
         self.agent_orchestrator = RestoreAgentOrchestrator(
             config=config.foundry,
@@ -846,9 +866,29 @@ class LiveConsole:
             tag["operator"] == "exists" or tags[tag["key"].lower()] == tag["value"]
         ) for tag in policy["tags"])
 
+    def _has_archive_blob(self, name: str, names: set[str] | None = None) -> bool:
+        if names is not None:
+            return name in names
+        return self.archive.read_pointer(name) is not None
+
     def read_run(self, run_id: str, names: set[str] | None = None) -> JsonObject:
         if not RUN_ID.fullmatch(run_id):
             raise BackupError("Invalid backup run ID")
+        pack_name = pack_blob_name(run_id)
+        if self._has_archive_blob(pack_name, names):
+            pack_data = read_pack_full(self.archive, pack_name, expected_run_id=run_id)
+            for envelope in pack_data["envelopes"]:
+                resource = self.config.read_resource(envelope.get("resourceId", ""))
+                if envelope.get("resourceType") != resource.type:
+                    raise BackupError("Snapshot resource identity mismatch")
+            return {
+                "manifest": pack_data["manifest"],
+                "envelopes": pack_data["envelopes"],
+                "verified": pack_data["verified"],
+                **({"complete": pack_data["complete"]} if pack_data.get("complete") else {}),
+            }
+
+        # Dual-Read fallback for unmigrated v1 backup runs.
         root = f"runs/{run_id}"
         manifest_raw = self.archive.get(root + "/manifest.json")
         manifest = json_document(manifest_raw, "manifest")
@@ -879,6 +919,39 @@ class LiveConsole:
                 raise BackupError("Snapshot resource identity mismatch")
             envelopes.append(envelope)
         return {"manifest": manifest, "envelopes": envelopes, "verified": verified}
+
+    def read_run_resource(self, run_id: str, resource_id: str) -> JsonObject:
+        """Reads only one resource snapshot from a v2 .pack run via Range GET (with v1 fallback)."""
+        if not RUN_ID.fullmatch(run_id):
+            raise BackupError("Invalid backup run ID")
+        pack_name = pack_blob_name(run_id)
+        if self._has_archive_blob(pack_name):
+            header = read_pack_header(self.archive, pack_name, expected_run_id=run_id)
+            target_key = resource_id.lower()
+            chunk = next(
+                (item for item in header["chunks"] if str(item.get("resourceIdKey", "")).lower() == target_key),
+                None,
+            )
+            envelopes: list[JsonObject] = []
+            if chunk is not None:
+                resource = self.config.read_resource(str(chunk["resourceId"]))
+                env = read_pack_chunk(
+                    self.archive,
+                    pack_name,
+                    offset=int(chunk["offset"]),
+                    length=int(chunk["length"]),
+                    compressed_sha256=str(chunk["compressedSha256"]),
+                    envelope_sha256=str(chunk["envelopeSha256"]),
+                    expected_resource_id=resource.id,
+                    expected_resource_type=resource.type,
+                )
+                envelopes.append(env)
+            return {
+                "manifest": header["manifest"],
+                "envelopes": envelopes,
+                "verified": header["verified"],
+            }
+        return self.read_run(run_id)
 
     def collect_state(self) -> JsonObject:
         state = self.state()
@@ -917,31 +990,91 @@ class LiveConsole:
     def state(self) -> JsonObject:
         started = utc_now()
         inventory = self.inventory()
-        names = set(self.archive.names("runs", limit=10000))
-        run_ids = sorted({name.split("/")[1] for name in names
-                          if re.fullmatch(r"runs/\d{8}T\d{6}Z-[a-f0-9]{12}/manifest\.json", name)},
-                         reverse=True)
-        runs: list[JsonObject] = []
         warnings: list[str] = []
         resources = {str(raw["id"]).lower(): raw for raw in inventory}
-        for run_id in run_ids[:30]:
-            try:
-                run = self.read_run(run_id, names)
-            except BackupError as exc:
-                warnings.append(f"Backup {run_id}: {exc}")
-                runs.append({"manifest": {"runId": run_id, "status": "IntegrityError"},
-                             "envelopes": [], "verified": False, "error": str(exc)})
-                continue
-            runs.append(run)
-            for envelope in run["envelopes"]:
-                rid_key = str(envelope["resourceId"]).lower()
-                raw = {**envelope["raw"], "tags": snapshot_tags(envelope)}
-                existing = resources.setdefault(rid_key, raw)
-                if not resource_created_at(existing):
-                    envelope_created = resource_created_at(raw)
-                    if envelope_created:
-                        existing["createdTime"] = envelope_created
+
+        # Reconcile v2 catalog in O(1) listing + load any unmigrated legacy v1 runs (Dual-Read).
+        v2_catalog_runs = self.catalog.reconcile(locked=False)
+        v2_run_ids = {str(item["runId"]) for item in v2_catalog_runs}
+
+        all_run_names = set(self.archive.names("runs", limit=10000))
+        legacy_v1_ids = sorted(
+            {
+                name.split("/")[1]
+                for name in all_run_names
+                if re.fullmatch(r"runs/\d{8}T\d{6}Z-[a-f0-9]{12}/manifest\.json", name)
+            }
+            - v2_run_ids,
+        )
+
+        combined_candidates: list[tuple[str, str, JsonObject | None]] = [
+            (str(item["runId"]), "v2", item) for item in v2_catalog_runs
+        ] + [(rid, "v1", None) for rid in legacy_v1_ids]
+        combined_candidates.sort(key=lambda item: item[0], reverse=True)
+        total_run_count = len(combined_candidates)
+
+        loaded_v1_runs: dict[str, JsonObject] = {}
+        effective_candidates: list[tuple[str, str, JsonObject | None]] = []
+        for run_id, source_kind, cat_item in combined_candidates[:30]:
+            if source_kind == "v2" and cat_item is not None:
+                if cat_item.get("status") == "IntegrityError":
+                    warnings.append(f"Backup {run_id}: {cat_item.get('error', 'IntegrityError')}")
+                    effective_candidates.append((run_id, source_kind, cat_item))
+                    continue
+                validated_item = cat_item
+                for res_item in cat_item.get("resources", []):
+                    try:
+                        self.config.read_resource(str(res_item["resourceId"]))
+                    except BackupError as exc:
+                        warnings.append(f"Backup {run_id}: {exc}")
+                        validated_item = {
+                            **cat_item,
+                            "status": "IntegrityError",
+                            "verified": False,
+                            "error": str(exc),
+                            "resources": [],
+                        }
+                        break
+                if validated_item.get("status") != "IntegrityError":
+                    for res_item in validated_item.get("resources", []):
+                        rid_key = str(res_item["resourceId"]).lower()
+                        synthetic_raw: JsonObject = {
+                            "id": res_item["resourceId"],
+                            "name": res_item["name"],
+                            "type": res_item["resourceType"],
+                            "location": res_item.get("location", ""),
+                            "tags": dict(res_item.get("tags") or {}),
+                            **({"createdTime": res_item["createdAt"]} if res_item.get("createdAt") else {}),
+                        }
+                        existing = resources.setdefault(rid_key, synthetic_raw)
+                        if not resource_created_at(existing) and res_item.get("createdAt"):
+                            existing["createdTime"] = res_item["createdAt"]
+                effective_candidates.append((run_id, source_kind, validated_item))
+            else:
+                effective_candidates.append((run_id, source_kind, None))
+                try:
+                    v1_run = self.read_run(run_id, all_run_names)
+                except BackupError as exc:
+                    warnings.append(f"Backup {run_id}: {exc}")
+                    loaded_v1_runs[run_id] = {
+                        "manifest": {"runId": run_id, "status": "IntegrityError"},
+                        "envelopes": [],
+                        "verified": False,
+                        "error": str(exc),
+                    }
+                    continue
+                loaded_v1_runs[run_id] = v1_run
+                for envelope in v1_run["envelopes"]:
+                    rid_key = str(envelope["resourceId"]).lower()
+                    raw = {**envelope["raw"], "tags": snapshot_tags(envelope)}
+                    existing = resources.setdefault(rid_key, raw)
+                    if not resource_created_at(existing):
+                        envelope_created = resource_created_at(raw)
+                        if envelope_created:
+                            existing["createdTime"] = envelope_created
+
         observations: dict[str, JsonObject] = {}
+
         def observe_resource(item: tuple[str, JsonObject]) -> tuple[str, JsonObject]:
             rid, raw = item
             resource = self.config.read_resource(raw["id"])
@@ -979,9 +1112,172 @@ class LiveConsole:
         failed_groups = sum(bool(error) for _, error in activity)
         if failed_groups:
             activity_status = "Unavailable" if failed_groups == len(activity) else "Partial"
+
+        # Precompute canonical live configuration bodies & SHA-256 once so unchanged historical
+        # snapshots in the 30-run window require zero Blob Range GETs.
+        live_configs: dict[str, tuple[JsonObject | None, str, list[str], bool]] = {}
+        for rid, observed in observations.items():
+            kind = self.config.read_resource(resources[rid]["id"]).type
+            observed_raw = observed.get("raw")
+            cfg_body: JsonObject | None = None
+            cfg_sha = ""
+            res_warnings: list[str] = []
+            settled = False
+            if observed.get("status") == "present" and isinstance(observed_raw, dict):
+                settled = not is_in_progress_provisioning(
+                    (observed_raw.get("properties") or {}).get("provisioningState")
+                    if isinstance(observed_raw.get("properties"), dict) else None,
+                )
+                try:
+                    cfg_body = configuration(observed_raw, kind)
+                    cfg_sha = digest(encode_json(cfg_body))
+                except BackupError as exc:
+                    res_warnings.append(str(exc))
+            live_configs[rid] = (cfg_body, cfg_sha, res_warnings, settled)
+
         dto_runs: list[JsonObject] = []
         label_names = set(self.archive.names("console/labels"))
-        for run in runs:
+        chunk_env_cache: dict[str, JsonObject] = {}
+
+        for run_id, source_kind, cat_item in effective_candidates:
+            if source_kind == "v2" and cat_item is not None:
+                label = str(cat_item.get("label") or "")
+                label_name = f"console/labels/{run_id}.json"
+                if not label and label_name in label_names:
+                    label = json_document(self.archive.get(label_name), "backup label").get("label", "")
+                    if not isinstance(label, str) or len(label) > 120:
+                        raise BackupError("Stored backup label is invalid")
+                if cat_item.get("status") == "IntegrityError":
+                    dto_runs.append({
+                        "id": run_id,
+                        "kind": cat_item.get("kind", "manual"),
+                        "capturedAt": cat_item.get("capturedAt", ""),
+                        "status": "IntegrityError",
+                        "partial": False,
+                        "captureFailures": [],
+                        "snapshots": [],
+                        "absences": [],
+                        "label": label,
+                        "error": str(cat_item.get("error") or "IntegrityError"),
+                        "inventorySource": cat_item.get("inventorySource", ""),
+                        "selection": cat_item.get("selection"),
+                        "resourceAttempts": [],
+                    })
+                    continue
+                verified = bool(cat_item.get("verified"))
+                snapshots: list[JsonObject] = []
+                pack_corrupt_error = ""
+                for res_item in cat_item.get("resources", []):
+                    rid = str(res_item["resourceId"]).lower()
+                    kind = str(res_item["resourceType"]).lower()
+                    live_cfg_body, live_cfg_sha, _, live_settled = live_configs.get(
+                        rid, (None, "", [], False),
+                    )
+                    obs = observations[rid]
+                    blocked_reason = str(res_item.get("blockedReason") or "")
+                    if not blocked_reason:
+                        try:
+                            self.config.resource(str(res_item["resourceId"]))
+                        except BackupError as exc:
+                            blocked_reason = str(exc)
+
+                    if (
+                        verified
+                        and bool(res_item.get("validConfig"))
+                        and not is_in_progress_provisioning(res_item.get("provisioningState"))
+                        and live_cfg_body is not None
+                        and live_settled
+                        and res_item.get("captureApiVersion") == obs.get("apiVersion")
+                        and res_item.get("configSha256")
+                        and res_item.get("configSha256") == live_cfg_sha
+                    ):
+                        body = deepcopy(live_cfg_body)
+                        result: JsonObject = {
+                            "diffs": [],
+                            "truncated": False,
+                            "profile": "network-v1",
+                            "status": "same",
+                            "reason": "비교 범위 내 동일",
+                        }
+                    else:
+                        try:
+                            env_sha = str(res_item.get("envelopeSha256") or "")
+                            envelope = chunk_env_cache.get(env_sha) if env_sha else None
+                            if envelope is None:
+                                envelope = read_pack_chunk(
+                                    self.archive,
+                                    str(cat_item["packBlob"]),
+                                    offset=int(res_item["offset"]),
+                                    length=int(res_item["length"]),
+                                    compressed_sha256=str(res_item["compressedSha256"]),
+                                    envelope_sha256=env_sha,
+                                    expected_resource_id=str(res_item["resourceId"]),
+                                    expected_resource_type=kind,
+                                )
+                                if env_sha:
+                                    chunk_env_cache[env_sha] = envelope
+                        except BackupError as exc:
+                            pack_corrupt_error = str(exc)
+                            warnings.append(f"Backup {run_id}: {exc}")
+                            break
+                        result = compare(envelope, obs, kind, complete=verified)
+                        try:
+                            body = configuration(envelope["raw"], kind)
+                        except BackupError:
+                            body = {}
+
+                    snapshots.append({
+                        "resourceId": res_item["resourceId"],
+                        "apiVersion": res_item["captureApiVersion"],
+                        "complete": verified,
+                        "capturedAt": res_item["capturedAt"],
+                        "raw": body,
+                        "comparison": result,
+                        "restoreSupported": not blocked_reason,
+                        "blockedReason": blocked_reason,
+                        "omittedCount": int(res_item.get("omittedCount") or 0),
+                    })
+
+                if pack_corrupt_error:
+                    dto_runs.append({
+                        "id": run_id,
+                        "kind": cat_item.get("kind", "manual"),
+                        "capturedAt": cat_item.get("capturedAt", ""),
+                        "status": "IntegrityError",
+                        "partial": False,
+                        "captureFailures": [],
+                        "snapshots": [],
+                        "absences": [],
+                        "label": label,
+                        "error": pack_corrupt_error,
+                        "inventorySource": cat_item.get("inventorySource", ""),
+                        "selection": cat_item.get("selection"),
+                        "resourceAttempts": [],
+                    })
+                else:
+                    raw_status = str(cat_item.get("status") or "Incomplete")
+                    dto_runs.append({
+                        "id": run_id,
+                        "kind": cat_item.get("kind", "manual"),
+                        "capturedAt": cat_item.get("capturedAt", ""),
+                        "status": (
+                            "Captured" if verified
+                            else (raw_status if raw_status != "Captured" else "Unverified")
+                        ),
+                        "partial": bool(cat_item.get("partial")),
+                        "captureFailures": cat_item.get("captureFailures", []),
+                        "snapshots": snapshots,
+                        "absences": cat_item.get("absences", []),
+                        "label": label,
+                        "error": cat_item.get("error", ""),
+                        "inventorySource": cat_item.get("inventorySource", ""),
+                        "selection": cat_item.get("selection"),
+                        "resourceAttempts": cat_item.get("resourceAttempts", []),
+                    })
+                continue
+
+            # Legacy v1 run path
+            run = loaded_v1_runs[run_id]
             manifest = run["manifest"]
             label = manifest.get("label", "")
             label_name = f"console/labels/{manifest['runId']}.json"
@@ -1037,19 +1333,20 @@ class LiveConsole:
                     for entry in manifest.get("captureFailures", []) if isinstance(entry.get("id"), str)
                 ],
             })
+
         dto_current: JsonObject = {}
         for rid, observed in observations.items():
-            kind = self.config.read_resource(resources[rid]["id"]).type
             observed_raw = observed.get("raw")
+            live_cfg_body, _, resource_warnings, _ = live_configs[rid]
             current_body: JsonObject | None = None
-            resource_warnings: list[str] = []
-            if observed_raw is not None:
-                try:
-                    current_body = configuration(observed_raw, kind)
-                except BackupError as exc:
-                    resource_warnings.append(str(exc))
-                if current_body is not None:
-                    current_body = {**current_body, "id": observed_raw["id"], "name": observed_raw["name"], "type": observed_raw["type"]}
+            if observed_raw is not None and live_cfg_body is not None:
+                current_body = {
+                    **deepcopy(live_cfg_body),
+                    "id": observed_raw["id"],
+                    "name": observed_raw["name"],
+                    "type": observed_raw["type"],
+                }
+            kind = self.config.read_resource(resources[rid]["id"]).type
             dto_current[rid] = {key: value for key, value in observed.items()
                                 if key not in {"raw", "fingerprint"}}
             dto_current[rid].update({"raw": current_body, "actor": resource_actor(actors, rid, kind),
@@ -1116,8 +1413,8 @@ class LiveConsole:
             "runs": dto_runs, "current": dto_current, "warnings": warnings, "journal": journal,
             "latestView": latest_view,
             "activeOperations": [self.job(identifier) for identifier in active_ids],
-            "activityStatus": activity_status, "totalRuns": len(run_ids),
-            "historyLimited": len(run_ids) > 30, "logSource": "Log Analytics",
+            "activityStatus": activity_status, "totalRuns": total_run_count,
+            "historyLimited": total_run_count > 30, "logSource": "Log Analytics",
         }
 
     def scope_tree(self, warnings: list[str]) -> list[JsonObject]:
@@ -1261,31 +1558,46 @@ class LiveConsole:
 
     def archive_history(self) -> JsonObject:
         self.guard_scope()
-        names = set(self.archive.names("runs", limit=10000))
-        identifiers = sorted({name.split("/")[1] for name in names
-                              if re.fullmatch(r"runs/\d{8}T\d{6}Z-[a-f0-9]{12}/manifest\.json", name)})
-        runs: list[JsonObject] = []
-        for run_id in identifiers[-500:]:
+        all_names = set(self.archive.names("runs", limit=10000))
+        v2_runs = self.catalog.reconcile(locked=False)
+        v2_ids = {str(item["runId"]) for item in v2_runs}
+        legacy_ids = sorted(
+            {
+                name.split("/")[1]
+                for name in all_names
+                if re.fullmatch(r"runs/\d{8}T\d{6}Z-[a-f0-9]{12}/manifest\.json", name)
+            }
+            - v2_ids,
+        )
+        legacy_runs: list[JsonObject] = []
+        for run_id in legacy_ids[-500:]:
             try:
                 manifest = json_document(self.archive.get(f"runs/{run_id}/manifest.json"), "history manifest")
                 if manifest.get("kind") == "safety":
                     continue
-                runs.append(self.read_run(run_id, names))
+                legacy_runs.append(self.read_run(run_id, all_names))
             except BackupError as exc:
                 at = datetime.strptime(run_id[:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC).isoformat()
-                runs.append({"manifest": {"runId": run_id, "startedAt": at},
-                             "verified": False, "envelopes": [], "error": str(exc)})
-        result = history_records(runs)
-        return {**result, "generatedAt": utc_now(), "source": self.public_context()["archiveLabel"],
-                "totalRuns": len(identifiers), "historyLimited": len(identifiers) > 500,
-                "runLimit": 500, "mode": "live-lab"}
+                legacy_runs.append({
+                    "manifest": {"runId": run_id, "startedAt": at},
+                    "verified": False,
+                    "envelopes": [],
+                    "error": str(exc),
+                })
+        result = self.catalog.build_history_records(legacy_runs=legacy_runs, run_limit=500)
+        return {
+            **result,
+            "generatedAt": utc_now(),
+            "source": self.public_context()["archiveLabel"],
+            "mode": "live-lab",
+        }
 
     def change_detail(self, before_run: str, after_run: str, resource_id: str) -> JsonObject:
         if not self.snapshot_only:
             self.guard_scope()
         self.config.read_resource(resource_id)
-        before = self.read_run(before_run) if before_run else None
-        after = self.read_run(after_run)
+        before = self.read_run_resource(before_run, resource_id) if before_run else None
+        after = self.read_run_resource(after_run, resource_id)
         return history_detail(before, after, resource_id)
 
     def agent_status(self) -> JsonObject:
@@ -1510,7 +1822,12 @@ class LiveConsole:
         capture_config = replace(self.config.capture,
                                  resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
                                  api_versions={**PROFILE_APIS, **self.config.capture.api_versions, **active_learned_api_versions()})
-        manifest = Backup(capture_config, self.arm, self.archive, events).run(
+        manifest = Backup(
+            capture_config, self.arm, self.archive, events,
+            catalog=self.catalog,
+            inventory_scope=self.config.inventory_scope,
+            lab_id=self.config.lab_id,
+        ).run(
             run_id, inventory=selected, inventory_source="ARM allowed-scope list reconciled with ARG",
             selection=selection,
             resource_metadata={str(raw["id"]).lower(): {"tags": raw.get("tags", {}),
@@ -1521,6 +1838,7 @@ class LiveConsole:
                 if official else None
             ),
             kind="scheduled" if job.get("scheduled") else None,
+            label=label,
             allow_partial=True,
             required_any_ids=required_roots,
             extra_failures=pre_capture_failures,
@@ -1536,7 +1854,6 @@ class LiveConsole:
             "capturedCount": int(manifest.get("capturedCount", 0)),
             "failedCount": len(cap_failures),
         }
-        self.archive.put(f"console/labels/{run_id}.json", encode_json({"label": label}))
         if manifest["status"] != "Captured":
             sample = ""
             if cap_failures:
@@ -1581,10 +1898,14 @@ class LiveConsole:
         }
         if self.config.archive_mode == "local" and self.config.local_archive is not None:
             storage["path"] = str(self.config.local_archive)
-        return {"schedule": schedule_status(self.archive, datetime.now(UTC)),
-                "runnerActive": self.scheduler_active,
-                "storage": storage,
-                "purge": {"confirmGroup": self.config.confirmation, "phrase": PURGE_PHRASE}}
+        active_ids = {op["id"] for op in self.active_operations()}
+        return {
+            "schedule": schedule_status(self.archive, datetime.now(UTC)),
+            "runnerActive": self.scheduler_active,
+            "storage": storage,
+            "storageManagement": self.storage_manager.overview(active_job_ids=active_ids),
+            "purge": {"confirmGroup": self.config.confirmation, "phrase": PURGE_PHRASE},
+        }
 
     def storage_explorer(self, prefix: str = "") -> JsonObject:
         listing = self.archive.explore(prefix)
@@ -1625,6 +1946,93 @@ class LiveConsole:
         write_schedule(self.archive, schedule, operation_id)
         return self.admin_status()
 
+    def save_retention(self, payload: JsonObject) -> JsonObject:
+        policy = validate_retention_policy(payload)
+        self.guard_scope()
+        operation_id = str(uuid.uuid4())
+        events = self.events(operation_id, operation_id)
+        events.emit("console_retention_saved", status="Succeeded", resource_id=self.config.scope,
+                    retentionSha256=digest(encode_json(policy)))
+        events.flush()
+        self.storage_manager.save_policy(policy, operation_id)
+        return self.admin_status()
+
+    def preview_maintenance(self, payload: JsonObject) -> JsonObject:
+        keys(payload, {"scope"}, "maintenance preview")
+        scope = str(payload.get("scope") or "all")
+        active_ids = {op["id"] for op in self.active_operations()}
+        return self.storage_manager.maintain(
+            scope=scope, dry_run=True, active_job_ids=active_ids,
+        )
+
+    def preview_migration(self, payload: JsonObject) -> JsonObject:
+        keys(payload, {"pruneLegacy"}, "migration preview")
+        prune_legacy = payload.get("pruneLegacy", True)
+        if type(prune_legacy) is not bool:
+            raise BackupError("pruneLegacy must be boolean")
+        return self.storage_manager.migration.run(dry_run=True, prune_legacy=prune_legacy)
+
+    def set_backup_pin(self, payload: JsonObject) -> JsonObject:
+        keys(payload, {"runId", "pinned"}, "backup pin")
+        run_id = payload.get("runId")
+        pinned = payload.get("pinned")
+        if not isinstance(run_id, str) or type(pinned) is not bool:
+            raise BackupError("runId (string) and pinned (boolean) are required")
+        self.guard_scope()
+        with self.archive.guard("capture"):
+            return self.storage_manager.backups.set_pin(run_id, pinned)
+
+    def run_maintenance_job(self, job: JsonObject, payload: JsonObject) -> JsonObject:
+        keys(payload, {"scope"}, "storage maintenance")
+        scope = str(payload.get("scope") or "all")
+        self.guard_scope()
+        job["phase"] = "maintaining-storage"
+        events = self.events(job["id"], job["id"])
+        active_ids = {op["id"] for op in self.active_operations()} | {job["id"]}
+        outcome = self.storage_manager.maintain(
+            scope=scope,
+            dry_run=False,
+            active_job_ids=active_ids,
+            events=events,
+            scope_resource_id=self.config.scope,
+        )
+        return outcome
+
+    def run_migration_job(self, job: JsonObject, payload: JsonObject) -> JsonObject:
+        keys(payload, {"pruneLegacy"}, "storage migration")
+        prune_legacy = payload.get("pruneLegacy", True)
+        if type(prune_legacy) is not bool:
+            raise BackupError("pruneLegacy must be boolean")
+        self.guard_scope()
+        job["phase"] = "migrating-format"
+        events = self.events(job["id"], job["id"])
+        outcome = self.storage_manager.migration.run(dry_run=False, prune_legacy=prune_legacy)
+        events.emit(
+            "storage_format_migrated",
+            status="Succeeded",
+            resource_id=self.config.scope,
+            migratedCount=int(outcome.get("migratedCount", 0)),
+            legacyBlobsRemoved=int(outcome.get("legacyBlobsRemoved", 0)),
+        )
+        events.flush()
+        return outcome
+
+    def run_scheduled_maintenance(self, now: datetime | None = None) -> JsonObject | None:
+        policy_rec = self.storage_manager.read_policy()
+        if not policy_rec["policy"].get("enabled", True):
+            return None
+        op_id = new_run_id()
+        events = self.events(op_id, op_id)
+        active_ids = {op["id"] for op in self.active_operations()}
+        return self.storage_manager.maintain(
+            scope="all",
+            dry_run=False,
+            now=now,
+            active_job_ids=active_ids,
+            events=events,
+            scope_resource_id=self.config.scope,
+        )
+
     def purge(self, job: JsonObject, payload: JsonObject) -> JsonObject:
         keys(payload, {"confirmGroup", "confirmPhrase"}, "backup purge")
         if payload.get("confirmGroup") != self.config.confirmation or payload.get("confirmPhrase") != PURGE_PHRASE:
@@ -1639,6 +2047,8 @@ class LiveConsole:
             try:
                 for prefix in PURGE_PREFIXES:
                     deleted[prefix] = self.archive.purge(prefix)
+                with self.catalog._mem_lock:
+                    self.catalog._month_cache.clear()
             finally:
                 job["deleted"] = dict(deleted)
             events.emit("console_backups_purged", status="Succeeded", resource_id=self.config.scope,
@@ -1748,9 +2158,15 @@ class LiveConsole:
             "label": f"Pre-restore safety · {plan['ticket']}",
             "selection": {"scope": self.config.scope}, "captureFailures": [],
         }
-        capture = Backup(self.config.capture, self.arm, self.archive, events)
+        capture = Backup(
+            self.config.capture, self.arm, self.archive, events,
+            catalog=self.catalog,
+            inventory_scope=self.config.inventory_scope,
+            lab_id=self.config.lab_id,
+        )
         identifiers = list(dict.fromkeys([plan["armPlan"]["sourceResourceId"],
                                          plan["armPlan"]["targetResourceId"]]))
+        envelopes: list[JsonObject] = []
         for identifier in identifiers:
             resource = self.config.resource(identifier)
             observed = self.observe(resource, plan["armPlan"]["apiVersion"])
@@ -1761,21 +2177,18 @@ class LiveConsole:
             if observed.get("fingerprint") != expected:
                 raise BackupError("Current resource changed after review; no restore was applied")
             if observed["status"] == "present":
-                entry = capture.capture_resource(resource, plan["armPlan"]["apiVersion"], run_id)
-                captured_raw = self.archive.get(entry["blob"])
-                if digest(captured_raw) != entry["sha256"]:
-                    raise BackupError("Safety snapshot could not be read back with matching integrity")
-                captured = json_document(captured_raw, "safety snapshot")
-                if digest(encode_json(captured["raw"])) != expected:
+                entry, envelope, content = capture.capture_envelope(resource, plan["armPlan"]["apiVersion"])
+                events.emit("resource_captured", resource_id=resource.id, status="Succeeded",
+                            bytes=len(content), apiVersion=plan["armPlan"]["apiVersion"])
+                if digest(encode_json(envelope["raw"])) != expected:
                     raise BackupError("Current configuration changed while capturing safety backup; restore blocked")
                 manifest["resources"].append(entry)
+                envelopes.append(envelope)
             else:
                 manifest["absences"].append({"resourceId": identifier, "observedAt": observed["observedAt"],
                                              "status": "ConfirmedAbsent", "source": "ARM GET"})
         manifest.update({"finishedAt": utc_now(), "capturedCount": len(manifest["resources"]),
                          "discoveredCount": len(identifiers)})
-        content = encode_json(manifest)
-        self.archive.put(f"runs/{run_id}/manifest.json", content)
         events.emit("pre_restore_backup_completed", resource_id=plan["armPlan"]["targetResourceId"],
                     status="Succeeded", safetyRunId=run_id, planId=plan["id"],
                     captured=len(manifest["resources"]), absences=len(manifest["absences"]))
@@ -1784,12 +2197,23 @@ class LiveConsole:
             "Degraded" if getattr(events, "degraded", False)
             else ("Accepted" if self.config.capture.logging_enabled else "Disabled")
         )
-        self.archive.put(f"runs/{run_id}/COMPLETE.json", encode_json({
-            "runId": run_id, "manifestSha256": digest(content), "completedAt": utc_now(),
-            "logsIngestion": ingestion,
-            "kind": "safety",
-        }))
-        self.read_run(run_id)
+        chunk_summaries = {
+            str(env["resourceId"]).lower(): summarize_envelope_for_catalog(
+                env, inventory_scope=self.config.inventory_scope, lab_id=self.config.lab_id,
+            )
+            for env in envelopes
+        }
+        pack_name, pack_bytes, _ = build_pack(
+            run_id,
+            manifest,
+            envelopes,
+            complete={"completedAt": utc_now(), "logsIngestion": ingestion, "kind": "safety"},
+            chunk_summaries=chunk_summaries,
+        )
+        self.archive.put(pack_name, pack_bytes)
+        self.catalog.record_pack(pack_name, pack_bytes, locked=True)
+        if not self.read_run(run_id)["verified"]:
+            raise BackupError("Safety snapshot could not be read back with matching integrity")
         job["safetyRunId"] = run_id
         return run_id
 
@@ -1896,7 +2320,10 @@ class LiveConsole:
                     "ticket": plan["ticket"], "mode": mode, "comparison": result}
 
     def submit(self, action: str, payload: JsonObject, *, scheduled: bool = False) -> JsonObject:
-        if action not in {"backup", "policy", "restore", "bundle-backup", "bundle-restore", "purge"}:
+        if action not in {
+            "backup", "policy", "restore", "bundle-backup", "bundle-restore",
+            "purge", "maintenance", "migration",
+        }:
             raise BackupError("Unsupported console operation")
         with self.jobs_lock:
             if any(not future.done() for future in self.futures.values()):
@@ -1931,9 +2358,16 @@ class LiveConsole:
             if self.snapshot_only:
                 self.verify_connection()
             with self.agent_memory.evolution_scope():
-                result = {"backup": self.backup, "policy": self.save_policy,
-                          "restore": self.restore, "bundle-backup": self.bundle_backup,
-                          "bundle-restore": self.bundle_restore, "purge": self.purge}[action](job, payload)
+                result = {
+                    "backup": self.backup,
+                    "policy": self.save_policy,
+                    "restore": self.restore,
+                    "bundle-backup": self.bundle_backup,
+                    "bundle-restore": self.bundle_restore,
+                    "purge": self.purge,
+                    "maintenance": self.run_maintenance_job,
+                    "migration": self.run_migration_job,
+                }[action](job, payload)
             with self.jobs_lock:
                 job.update({"status": "Succeeded", "phase": "complete", "result": deepcopy(result)})
         except (BackupError, AzureError, OSError, ValueError) as exc:

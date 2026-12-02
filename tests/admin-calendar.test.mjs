@@ -164,6 +164,64 @@ test("navigation drops the relations workbench, renames restore and adds an admi
   assert.match(live, /admin: "관리"/);
 });
 
+test("admin retention and migration panels validate ranges, track dirty state and escape previews", async () => {
+  const {
+    defaultRetentionFields,
+    maintenancePreviewDialogHtml,
+    migrationPreviewDialogHtml,
+    retentionDirty,
+    validRetentionForm,
+  } = await import("../src/armbackup/ui_static/admin-panel.mjs");
+
+  const admin = {
+    schedule: { schedule: { time: "02:00", enabled: true }, today: "waiting", nextRunAt: "", last: null, retryMinutes: 15, maxAttempts: 3, catchUpHours: 3 },
+    runnerActive: true,
+    storage: { account: "https://sa.blob.core.windows.net", container: "armbackup", archive: "blob" },
+    storageManagement: {
+      retention: {
+        policy: {
+          enabled: true,
+          internal: { viewOrphanGraceMinutes: 15, planRetentionHours: 24, claimRetentionDays: 7, jobRetentionDays: 90, jobMaxCount: 100, scheduleRunRetentionDays: 90, configHistoryMaxRevisions: 10, agentMemoryMaxCount: 200 },
+          backup: { dailyKeepDays: 30, weeklyKeepDays: 90, monthlyKeepDays: 365, safetyKeepDays: 14, incompleteKeepDays: 7, minVerifiedRuns: 3, protectLatestPerResource: true, coolTierAfterDays: 30 },
+        },
+        revision: 1,
+      },
+      format: { currentFormatVersion: 2, v2RunCount: 12, v2Bytes: 245760, legacyV1RunCount: 2, legacyV1BlobCount: 84, legacyV1Bytes: 655360, catalogHealthy: true, catalogMonthCount: 2, lastMigratedAt: "" },
+      internalSummary: { totalBlobs: 18, totalBytes: 65536, reclaimableBlobs: 4, reclaimableBytes: 12288, categories: [] },
+      backupSummary: { totalRuns: 14, keptRuns: 12, expiredRuns: 2, expiredBytes: 40960, coolTierCandidates: 3, pinnedRuns: 1 },
+      lastMaintenance: null,
+    },
+    purge: { confirmGroup: "sub-id", phrase: "모든 백업 삭제" },
+  };
+
+  const form = { time: "02:00", enabled: true, confirmGroup: "", confirmPhrase: "", ...defaultRetentionFields(admin) };
+  assert.equal(validRetentionForm(form), true);
+  assert.equal(retentionDirty(admin, form), false);
+  assert.equal(validRetentionForm({ ...form, coolTierAfterDays: 15 }), false);
+  assert.equal(validRetentionForm({ ...form, dailyKeepDays: 120, weeklyKeepDays: 90 }), false);
+  assert.equal(retentionDirty(admin, { ...form, dailyKeepDays: 14 }), true);
+
+  const html = adminHtml(admin, form, helpers);
+  assert.match(html, /저장소 보존 관리/);
+  assert.match(html, /백업 포맷 마이그레이션/);
+  assert.match(html, /data-action="admin-save-retention" disabled/);
+  assert.doesNotMatch(html, /data-action="admin-run-migration" disabled/);
+  assert.doesNotMatch(html, /\sstyle="/);
+
+  const prevHtml = maintenancePreviewDialogHtml({
+    internal: { candidateCount: 2, candidateBytes: 4096, categories: [{ category: "viewCache", candidateCount: 2, candidateBytes: 4096, keptCount: 3 }] },
+    backup: { totalRuns: 5, keptRunCount: 4, expiredRunCount: 1, expiredBytes: 8192, coolTierCandidateCount: 1, pinnedRunCount: 1, expiredRuns: [{ runId: "<bad>", kind: "safety", ageDays: 20, bytes: 8192, reason: "safety-expired" }], protectedRuns: [] },
+  }, { esc });
+  assert.match(prevHtml, /&lt;bad&gt;/);
+  assert.doesNotMatch(prevHtml, /\sstyle="/);
+
+  const migHtml = migrationPreviewDialogHtml({
+    legacyRunCount: 2, legacyBytes: 10240, migratedCount: 2, estimatedV2Bytes: 3072, alreadyPackedCount: 0, legacyBlobsRemoved: 24, corruptSkippedCount: 1, corruptSkipped: [{ runId: "r1", error: "<err>" }],
+  }, { esc });
+  assert.match(migHtml, /&lt;err&gt;/);
+  assert.doesNotMatch(migHtml, /\sstyle="/);
+});
+
 test("current resources outside the saved policy never appear as unbacked red rows", async () => {
   const { rowsFor, currentOnly } = await import("../src/armbackup/ui_static/live-client.mjs");
   const resource = (id, inPolicy) => ({ id, name: id, type: "t", typeLabel: "t", tags: {}, ...(inPolicy === undefined ? {} : { inPolicy }) });

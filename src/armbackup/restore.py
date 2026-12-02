@@ -137,13 +137,41 @@ def build_plan(
     }
 
 
+def _archive_has_blob(archive: Archive, name: str) -> bool:
+    data_map = getattr(archive, "data", None)
+    if isinstance(data_map, dict):
+        return name in data_map
+    names_fn = getattr(archive, "names", None)
+    if callable(names_fn):
+        try:
+            found = names_fn(name, limit=1)
+            return isinstance(found, list) and name in found
+        except BackupError:
+            return False
+    try:
+        archive.get(name)
+        return True
+    except BackupError:
+        return False
+
+
 def load_snapshot(
     archive: Archive, run_id: str, resource_id: str,
 ) -> JsonObject:
     import json
 
+    from armbackup.pack_format import pack_blob_name, read_pack_resource
+
     if not re.fullmatch(r"\d{8}T\d{6}Z-[a-f0-9]{12}", run_id):
         raise BackupError("Invalid run ID")
+    pack_name = pack_blob_name(run_id)
+    try:
+        return read_pack_resource(archive, pack_name, resource_id, require_verified=True)
+    except BackupError as pack_exc:
+        if _archive_has_blob(archive, pack_name):
+            raise pack_exc
+
+    # Dual-Read fallback for unmigrated v1 backup runs.
     manifest_raw = archive.get(f"runs/{run_id}/manifest.json")
     manifest = object_value(json.loads(manifest_raw), "manifest")
     complete = object_value(json.loads(archive.get(f"runs/{run_id}/COMPLETE.json")), "complete")

@@ -6,8 +6,9 @@ from conftest import RID, SID, CaptureArm, MemoryArchive, MemoryEvents
 
 from armbackup.backup import Backup
 from armbackup.config import Collection
-from armbackup.contracts import BackupError, digest
+from armbackup.contracts import BackupError, digest, encode_json
 from armbackup.discovery import ApiResolver, Resource, discover, subscriptions
+from armbackup.pack_format import pack_blob_name, read_pack_header
 from armbackup.restore import load_snapshot
 
 RUN = "20261031T000000Z-abcdef123456"
@@ -18,8 +19,10 @@ def test_capture_and_manifest_and_marker(config):
     manifest = Backup(config, arm, archive, events).run(RUN)
     assert manifest["status"] == "Captured"
     assert manifest["capturedCount"] == 1
-    complete = json.loads(archive.data[f"runs/{RUN}/COMPLETE.json"])
-    assert complete["manifestSha256"] == digest(archive.data[f"runs/{RUN}/manifest.json"])
+    assert list(archive.data) == [pack_blob_name(RUN)]
+    header = read_pack_header(archive, pack_blob_name(RUN))
+    assert header["verified"] is True
+    assert header["complete"]["manifestSha256"] == digest(encode_json(header["manifest"]))
     envelope = load_snapshot(archive, RUN, RID)
     assert envelope["captureApiVersion"] == "2024-05-01"
     assert envelope["restoreStatus"] == "Unverified"
@@ -33,7 +36,8 @@ def test_capture_failure_is_incomplete(config):
     result = Backup(config, arm, archive, events).run(RUN)
     assert result["status"] == "Incomplete"
     assert len(result["captureFailures"]) == 1
-    assert f"runs/{RUN}/COMPLETE.json" not in archive.data
+    header = read_pack_header(archive, pack_blob_name(RUN))
+    assert header["verified"] is False and header["complete"] is None
     with pytest.raises(BackupError):
         load_snapshot(archive, RUN, RID)
 
@@ -44,7 +48,8 @@ def test_discovery_failure_not_complete(config):
     result = Backup(config, arm, archive, events).run(RUN)
     assert result["discoveryFailures"]
     assert result["status"] == "Incomplete"
-    assert f"runs/{RUN}/COMPLETE.json" not in archive.data
+    header = read_pack_header(archive, pack_blob_name(RUN))
+    assert header["verified"] is False and header["complete"] is None
 
 
 def test_log_failure_no_success_marker(config):
@@ -52,8 +57,11 @@ def test_log_failure_no_success_marker(config):
     events.fail_at = 2
     with pytest.raises(BackupError, match="log ingestion"):
         Backup(config, CaptureArm(), archive, events).run(RUN)
-    assert f"runs/{RUN}/manifest.json" in archive.data
-    assert f"runs/{RUN}/COMPLETE.json" not in archive.data
+    header = read_pack_header(archive, pack_blob_name(RUN))
+    assert header["manifest"]["runId"] == RUN
+    assert header["verified"] is False and header["complete"] is None
+    with pytest.raises(BackupError):
+        load_snapshot(archive, RUN, RID)
 
 
 def test_storage_failure_is_fatal(config):

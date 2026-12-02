@@ -35,6 +35,18 @@ def parser() -> argparse.ArgumentParser:
     apply.add_argument("--plan", type=Path, required=True)
     apply.add_argument("--confirm-sha256", required=True)
     apply.add_argument("--allow-existing", action="store_true")
+    maintain = commands.add_parser(
+        "storage-maintain",
+        help="Evaluate or execute internal cache/metadata and backup GFS retention",
+    )
+    maintain.add_argument("--scope", choices=("all", "internal", "backup"), default="all")
+    maintain.add_argument("--dry-run", action="store_true")
+    migrate = commands.add_parser(
+        "storage-migrate",
+        help="Migrate legacy v1 multi-blob backups to verified v2 single-blob packs",
+    )
+    migrate.add_argument("--dry-run", action="store_true")
+    migrate.add_argument("--keep-legacy", action="store_true")
     return result
 
 
@@ -72,6 +84,23 @@ def main(argv: list[str] | None = None) -> int:
             manifest = Backup(config, arm, store, events).run(run_id)
             print(json.dumps({"runId": run_id, "status": manifest["status"]}))
             return 0 if manifest["status"] == "Captured" else 2
+        if args.command in {"storage-maintain", "storage-migrate"}:
+            from armbackup.catalog import CatalogManager
+            from armbackup.storage_manager import StorageManager
+
+            store = BlobArchive(config, auth)
+            catalog = CatalogManager(store)
+            manager = StorageManager(store, catalog)
+            if args.command == "storage-maintain":
+                report = manager.maintain(
+                    scope=args.scope, dry_run=args.dry_run, events=events,
+                )
+            else:
+                report = manager.migration.run(
+                    dry_run=args.dry_run, prune_legacy=not args.keep_legacy,
+                )
+            print(json.dumps(report, ensure_ascii=False))
+            return 0
         if args.command == "restore-plan":
             store = BlobArchive(config, auth)
             envelope = load_snapshot(store, args.run_id, args.resource_id)

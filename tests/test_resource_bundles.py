@@ -296,8 +296,9 @@ def test_official_backup_does_not_publish_complete_when_a_dependency_changes_dur
     job = {"id": "changed-during-capture"}
     with pytest.raises(BackupError, match="incomplete"):
         console.backup(job, {})
-    assert not console.archive.names(f"runs/{job['runId']}/COMPLETE.json")
-    manifest = json.loads(console.archive.get(f"runs/{job['runId']}/manifest.json"))
+    run_info = console.read_run(job["runId"])
+    assert run_info["verified"] is False
+    manifest = run_info["manifest"]
     assert manifest["status"] == "Incomplete"
     assert any("required related" in item["error"] for item in manifest["captureFailures"])
 
