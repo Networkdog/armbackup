@@ -208,7 +208,8 @@ class ArmClient:
                 data = self._object(response)
                 status = data.get("status")
                 if status in {"Failed", "Canceled", "Cancelled"}:
-                    err_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
+                    raw_err = data.get("error")
+                    err_obj = raw_err if isinstance(raw_err, dict) else {}
                     raw_code = err_obj.get("code", "")
                     safe_code = (
                         raw_code

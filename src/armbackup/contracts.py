@@ -259,6 +259,8 @@ def _candidate_uami_resource_ids(
         return []
     names: list[str] = []
     for candidate in (
+        f"umi-{slug}",
+        f"umi-{lower_site}",
         f"id-{slug}",
         f"id-{lower_site}",
         f"mi-{slug}",

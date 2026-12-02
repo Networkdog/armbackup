@@ -1919,7 +1919,7 @@ def test_shared_appservice_env_config_keyvault_grace_and_container_autocreate():
     uami_res = (
         "/subscriptions/85917d52-02ad-493b-a2f7-d6180b0750aa"
         "/resourceGroups/rg-az01-og084902-stg-cloudwiz-msp-configvault-01"
-        "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-az01-stg-cloudwiz-msp-configvault-01"
+        "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/umi-az01-stg-cloudwiz-msp-configvault-01"
     )
     appservice_env = {
         "WEBSITE_SITE_NAME": "app-az01-stg-cloudwiz-msp-configvault-01",
@@ -1998,15 +1998,15 @@ def test_shared_appservice_env_config_keyvault_grace_and_container_autocreate():
         assert chain_cred.get_token("https://management.azure.com/.default") == "system-token"
         mi_cls.assert_called_once_with()
 
-    # Shared KT deployment kit metadata check (4 shared resources, Disabled-first App Service, 211.47.20.25/26, Disabled-only Storage, Key Vault secret disabled, SystemAssigned disabled + UAMI default).
+    # Shared KT deployment kit metadata check (4 shared resources, Disabled-first App Service -> Enabled with 211.47.20.25/26, Disabled-only Storage, Key Vault secret disabled, SystemAssigned disabled + UAMI umi-* default).
     kit_cfg = json.loads(Path(ROOT / "infra" / "appservice" / "deploy.config.example.json").read_text(encoding="utf-8"))
     assert kit_cfg["subscriptionId"] == "85917d52-02ad-493b-a2f7-d6180b0750aa"
     assert kit_cfg["storageAccount"].endswith("/staz01stgcloudwizmsp01")
     assert kit_cfg["appServicePlan"].endswith("/asp-az01-stg-cloudwiz-msp-web-01")
     assert kit_cfg["logAnalyticsWorkspace"].endswith("/law-az01-stg-cloudwiz-msp")
-    assert kit_cfg["webAppPublicNetworkAccess"] == "Disabled"
+    assert kit_cfg["webAppPublicNetworkAccess"] == "Enabled"
     assert kit_cfg["allowedIpCidrs"] == ["211.47.20.25/32", "211.47.20.26/32"]
-    assert kit_cfg["managedIdentityName"] == "id-az01-stg-cloudwiz-msp-configvault-01"
+    assert kit_cfg["managedIdentityName"] == "umi-az01-stg-cloudwiz-msp-configvault-01"
     assert kit_cfg["existingManagedIdentityId"] == ""
     assert kit_cfg["useKeyVaultSecret"] is False
     assert kit_cfg["adminUsername"] == "admin"
@@ -2014,6 +2014,7 @@ def test_shared_appservice_env_config_keyvault_grace_and_container_autocreate():
     compiled_arm = json.loads(Path(ROOT / "infra" / "appservice" / "azuredeploy.json").read_text(encoding="utf-8"))
     assert "webAppName" in compiled_arm["parameters"]
     assert "existingManagedIdentityId" in compiled_arm["parameters"]
+    assert compiled_arm["parameters"]["webAppPublicNetworkAccess"]["defaultValue"] == "Disabled"
     assert compiled_arm["parameters"]["useKeyVaultSecret"]["defaultValue"] is False
     assert compiled_arm["parameters"]["adminPasswordHash"]["defaultValue"].startswith("scrypt:")
     webapp_res = next(r for r in compiled_arm["resources"] if r.get("type") == "Microsoft.Web/sites")
