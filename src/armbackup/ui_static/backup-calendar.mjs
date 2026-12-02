@@ -1,3 +1,19 @@
+function childDiffPrefix(parentId, childId) {
+  const rel = childId.length > parentId.length + 1
+    ? childId.slice(parentId.length + 1)
+    : childId.split("/").at(-1) || childId;
+  const parts = rel.split("/").filter(Boolean);
+  if (parts.length === 2) {
+    return parts[1].toLowerCase() === "default" ? parts[0] : `${parts[0]}[${parts[1]}]`;
+  }
+  if (parts.length === 4) {
+    const left = parts[1].toLowerCase() === "default" ? parts[0] : `${parts[0]}[${parts[1]}]`;
+    const right = parts[3].toLowerCase() === "default" ? parts[2] : `${parts[2]}[${parts[3]}]`;
+    return `${left}.${right}`;
+  }
+  return parts.join(".");
+}
+
 function countBodyDiffs(before, after, limit = 201) {
   let total = 0;
   function visit(left, right) {
@@ -117,8 +133,7 @@ export function backupCalendarData(
       record.propertyCount = 0;
       record.truncated = false;
     } else if (
-      (prev.snapshot.apiVersion || "") !== (snapshot.apiVersion || "")
-      || !prev.snapshot.raw || !snapshot.raw
+      !prev.snapshot.raw || !snapshot.raw
       || typeof prev.snapshot.raw !== "object" || typeof snapshot.raw !== "object"
     ) {
       record.kind = "unknown";
@@ -127,7 +142,7 @@ export function backupCalendarData(
     } else if (typeof compareFn === "function") {
       const stepComp = compareFn(
         prev.snapshot,
-        { status: "present", apiVersion: snapshot.apiVersion, raw: snapshot.raw },
+        { status: "present", apiVersion: prev.snapshot.apiVersion || snapshot.apiVersion, raw: snapshot.raw },
         record.resourceType,
         "Captured",
       );
@@ -151,6 +166,78 @@ export function backupCalendarData(
       record.truncated = diffCount > 200;
     }
     previous.set(rid, { record, snapshot });
+  }
+
+  // Roll up contained child resource diffs (e.g. Storage blobServices/fileServices, FW ruleCollectionGroups,
+  // LB backendAddressPools) onto their parent root calendar records so selecting a parent resource in
+  // #restore surfaces intra-resource child changes in both the calendar and the current-state Diff table.
+  const recordsByRun = new Map();
+  for (const record of records) {
+    let bucket = recordsByRun.get(record.afterRunId);
+    if (!bucket) {
+      bucket = [];
+      recordsByRun.set(record.afterRunId, bucket);
+    }
+    bucket.push(record);
+  }
+  const statusRank = { critical: 4, warning: 3, minor: 2, same: 1, unknown: 0 };
+  for (const runRecords of recordsByRun.values()) {
+    for (const parentRec of runRecords) {
+      const parentRes = resources.get(parentRec.resourceId.toLowerCase());
+      if (!parentRes || parentRes.ownershipParent || String(parentRes.type || "").split("/").length > 2) continue;
+      const prefixKey = `${parentRec.resourceId.toLowerCase()}/`;
+      const children = runRecords.filter((item) => item.resourceId.toLowerCase().startsWith(prefixKey));
+      if (!children.length) continue;
+
+      if (parentRec.currentComparison && parentRec.currentComparison.status !== "unknown") {
+        const mergedDiffs = [...(parentRec.currentComparison.diffs || [])];
+        let mergedTruncated = Boolean(parentRec.currentComparison.truncated);
+        let maxStatus = parentRec.currentComparison.status || "same";
+        for (const childRec of children) {
+          const childComp = childRec.currentComparison;
+          if (!childComp || childComp.status === "unknown") continue;
+          const prefix = childDiffPrefix(parentRec.resourceId, childRec.resourceId);
+          if ((statusRank[childComp.status] || 0) > (statusRank[maxStatus] || 0)) {
+            maxStatus = childComp.status;
+          }
+          for (const d of childComp.diffs || []) {
+            if (mergedDiffs.length >= 200) {
+              mergedTruncated = true;
+              break;
+            }
+            const subPath = String(d.path || "");
+            mergedDiffs.push({
+              ...d,
+              path: subPath === "(resource)" ? prefix : `${prefix}.${subPath}`,
+            });
+          }
+          mergedTruncated = mergedTruncated || Boolean(childComp.truncated);
+        }
+        if (mergedDiffs.length !== (parentRec.currentComparison.diffs || []).length) {
+          const finalStatus = maxStatus === "same" ? "warning" : maxStatus;
+          parentRec.currentComparison = {
+            ...parentRec.currentComparison,
+            status: finalStatus,
+            diffs: mergedDiffs,
+            truncated: mergedTruncated,
+            reason: `${mergedDiffs.length}${mergedTruncated ? "+" : ""}개 속성 차이 · 하위 구성 포함`,
+          };
+        }
+      }
+
+      if (parentRec.runKind !== "safety" && parentRec.kind !== "unknown") {
+        const changedChildren = children.filter(
+          (c) => c.kind === "changed" || c.kind === "inventory_added" || c.kind === "inventory_removed",
+        );
+        if (changedChildren.length) {
+          const extraProps = changedChildren.reduce((sum, c) => sum + (c.propertyCount || 1), 0);
+          const totalProps = (parentRec.propertyCount || 0) + extraProps;
+          if (parentRec.kind === "unchanged") parentRec.kind = "changed";
+          parentRec.propertyCount = Math.min(200, totalProps);
+          parentRec.truncated = Boolean(parentRec.truncated || totalProps > 200 || changedChildren.some((c) => c.truncated));
+        }
+      }
+    }
   }
   const resourcesMeta = {};
   for (const [rid, resource] of resources.entries()) {

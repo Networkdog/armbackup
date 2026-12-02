@@ -32,7 +32,7 @@ from armbackup.azure_semantics import (
 from armbackup.backup import Backup, new_run_id
 from armbackup.catalog import summarize_envelope_for_catalog
 from armbackup.comparison import compare
-from armbackup.config import UUID, keys
+from armbackup.config import API_VERSION, UUID, keys
 from armbackup.contracts import (
     ArmHttpError,
     BackupError,
@@ -594,7 +594,7 @@ class BundleConsole:
                 raise BackupError(f"{node['name']}: bundle source lacks approved LAB workload ownership")
             learned_apis = active_learned_api_versions()
             configured_api = self.config.api_version(resource.type)
-            api = node["captureApiVersion"]
+            api = str(node["captureApiVersion"] or "")
             if resource.type in learned_apis and api != configured_api:
                 adjustments.append({
                     "path": "apiVersion",
@@ -603,7 +603,12 @@ class BundleConsole:
                 })
                 api = configured_api
             elif api != configured_api:
-                raise BackupError("Bundle API version differs from the reviewed configuration")
+                if (
+                    resource.type in self.config.capture.api_versions
+                    or not API_VERSION.fullmatch(api)
+                    or api.endswith("-preview")
+                ):
+                    raise BackupError("Bundle API version differs from the reviewed configuration")
             observed = self.console.observe(resource, api, target_scope=target_scope)
             if (self.config.inventory_scope == "lab" and observed["status"] == "present"
                     and observed["metadataTags"].get("armbackupWorkload") != "true"):

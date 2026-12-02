@@ -216,11 +216,18 @@ def activity_changes(
 def resource_actor(
     actors: dict[str, JsonObject], resource_id: str, resource_type: str,
 ) -> JsonObject | None:
-    children = {"microsoft.network/networksecuritygroups": "securityRules",
-                "microsoft.network/routetables": "routes",
-                "microsoft.network/virtualnetworks": "subnets"}
+    children: dict[str, tuple[str, ...]] = {
+        "microsoft.network/networksecuritygroups": ("securityRules",),
+        "microsoft.network/routetables": ("routes",),
+        "microsoft.network/virtualnetworks": ("subnets",),
+        "microsoft.network/firewallpolicies": ("ruleCollectionGroups",),
+        "microsoft.network/loadbalancers": ("backendAddressPools",),
+        "microsoft.storage/storageaccounts": ("blobServices", "fileServices", "managementPolicies"),
+    }
     key = resource_id.lower()
-    child = children.get(resource_type)
-    candidates = [actor for identifier, actor in actors.items()
-                  if identifier == key or (child and identifier.startswith(key + "/" + child.lower() + "/"))]
+    child_prefixes = tuple(f"{key}/{segment.lower()}/" for segment in children.get(resource_type, ()))
+    candidates = [
+        actor for identifier, actor in actors.items()
+        if identifier == key or (child_prefixes and identifier.startswith(child_prefixes))
+    ]
     return max(candidates, key=lambda actor: str(actor["at"])) if candidates else None

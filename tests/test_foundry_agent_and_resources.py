@@ -23,6 +23,8 @@ from armbackup.resource_profiles import (
     KEY_VAULT,
     NIC,
     STORAGE_ACCOUNT,
+    STORAGE_BLOB_SERVICE,
+    STORAGE_FILE_SERVICE,
     VM,
     VM_EXT,
     VNET,
@@ -53,7 +55,12 @@ class MultiTypeArm:
         elif "Microsoft.Insights/eventtypes/" in path:
             return
         else:
-            for suffix, child_kind in (("/extensions", VM_EXT), ("/rulecollectiongroups", FW_RCG)):
+            for suffix, child_kind in (
+                ("/extensions", VM_EXT),
+                ("/rulecollectiongroups", FW_RCG),
+                ("/blobservices", STORAGE_BLOB_SERVICE),
+                ("/fileservices", STORAGE_FILE_SERVICE),
+            ):
                 if path.lower().endswith(suffix):
                     parent_prefix = path[: -len(suffix)].lower() + suffix + "/"
                     for raw in list(self.resources.values()):
@@ -782,4 +789,100 @@ def test_evolved_api_version_accepts_newly_introduced_default_fields_and_foundry
     assert "?" not in post_calls[0][1]
     assert post_calls[0][2]["agent_reference"] == {"name": "armbackup-restore-agent", "type": "agent_reference"}
     assert "agent" not in post_calls[0][2]
+
+
+def test_storage_account_data_protection_and_static_website_backup_diff_and_restore(tmp_path: Any) -> None:
+    console = make_console(tmp_path)
+    sa_id = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/alertbotdatast"
+    blob_svc_id = f"{sa_id}/blobServices/default"
+    file_svc_id = f"{sa_id}/fileServices/default"
+
+    sa = {
+        "id": sa_id,
+        "name": "alertbotdatast",
+        "type": STORAGE_ACCOUNT,
+        "location": "koreacentral",
+        "sku": {"name": "Standard_LRS", "tier": "Standard"},
+        "kind": "StorageV2",
+        "properties": {"provisioningState": "Succeeded", "minimumTlsVersion": "TLS1_2"},
+    }
+    blob_svc = {
+        "id": blob_svc_id,
+        "name": "default",
+        "type": STORAGE_BLOB_SERVICE,
+        "sku": {"name": "Standard_LRS", "tier": "Standard"},
+        "properties": {
+            "changeFeed": {"enabled": False},
+            "isVersioningEnabled": False,
+            "deleteRetentionPolicy": {"enabled": True, "days": 7},
+            "staticWebsite": {"enabled": False},
+        },
+    }
+    file_svc = {
+        "id": file_svc_id,
+        "name": "default",
+        "type": STORAGE_FILE_SERVICE,
+        "sku": {"name": "Standard_LRS", "tier": "Standard"},
+        "properties": {
+            "shareDeleteRetentionPolicy": {"enabled": True, "days": 7},
+        },
+    }
+    for raw in (sa, blob_svc, file_svc):
+        console.arm.resources[str(raw["id"]).lower()] = copy.deepcopy(raw)
+
+    console.save_policy(
+        {"id": "sa-pol"},
+        {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT], "tags": []}},
+    )
+    cap1 = console.backup({"id": "sa-cap-1"}, {})
+    assert cap1["capturedCount"] == 3
+
+    # Manual backup #2: user toggles Data Protection (Change Feed + Soft Delete days)
+    console.arm.resources[blob_svc_id.lower()]["properties"]["changeFeed"] = {"enabled": True}
+    console.arm.resources[blob_svc_id.lower()]["properties"]["deleteRetentionPolicy"] = {"enabled": True, "days": 14}
+    cap2 = console.backup({"id": "sa-cap-2"}, {})
+
+    # Manual backup #3: user enables Static Website
+    console.arm.resources[blob_svc_id.lower()]["properties"]["staticWebsite"] = {
+        "enabled": True,
+        "indexDocument": "index.html",
+        "errorDocument404Path": "404.html",
+    }
+    cap3 = console.backup({"id": "sa-cap-3"}, {})
+
+    detail_1_2 = console.change_detail(cap1["runId"], cap2["runId"], sa_id)
+    assert detail_1_2["comparison"]["status"] == "warning"
+    paths_1_2 = {d["path"] for d in detail_1_2["comparison"]["diffs"]}
+    assert "blobServices.properties.changeFeed.enabled" in paths_1_2
+    assert "blobServices.properties.deleteRetentionPolicy.days" in paths_1_2
+
+    detail_2_3 = console.change_detail(cap2["runId"], cap3["runId"], sa_id)
+    paths_2_3 = {d["path"] for d in detail_2_3["comparison"]["diffs"]}
+    assert "blobServices.properties.staticWebsite.enabled" in paths_2_3
+    assert "blobServices.properties.staticWebsite.indexDocument" in paths_2_3
+
+    # Restoring parent Storage Account to cap1 restores blobServices/default & fileServices/default too!
+    plan = console.bundle_review({
+        "runId": cap1["runId"],
+        "resourceIds": [sa_id],
+        "mode": "update",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    assert [act["resourceType"] for act in plan["actions"]] == [
+        STORAGE_ACCOUNT,
+        STORAGE_BLOB_SERVICE,
+        STORAGE_FILE_SERVICE,
+    ]
+    job: JsonObject = {"id": "sa-restore-exec", "writeAttempted": False}
+    outcome = console.bundle_restore(job, {
+        "planId": plan["id"],
+        "approvalSha256": plan["approvalSha256"],
+        "confirmGroup": SID,
+    })
+    assert outcome["status"] == "Succeeded"
+    restored_blob_svc = console.arm.resources[blob_svc_id.lower()]
+    assert restored_blob_svc["properties"]["changeFeed"] == {"enabled": False}
+    assert restored_blob_svc["properties"]["staticWebsite"] == {"enabled": False}
+
 

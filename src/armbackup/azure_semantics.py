@@ -48,6 +48,8 @@ from armbackup.resource_profiles import (
     PRIVATE_DNS,
     PRIVATE_DNS_LINK,
     STORAGE_ACCOUNT,
+    STORAGE_BLOB_SERVICE,
+    STORAGE_FILE_SERVICE,
     UAMI,
     VM,
     VM_EXT,
@@ -247,10 +249,17 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
     ),
     STORAGE_ACCOUNT: ResourceTypeSpec(
         resource_type=STORAGE_ACCOUNT, category="network", exposure="top-level", stage="official",
+        contained_types=(STORAGE_BLOB_SERVICE, STORAGE_FILE_SERVICE),
         shared_infra_types=(SUBNET_TYPE,),
         immutable_paths=(
             ("properties.isHnsEnabled", "Storage Account의 계층적 네임스페이스(Data Lake Gen2) 설정은 만든 뒤에 바꿀 수 없습니다."),
         ),
+    ),
+    STORAGE_BLOB_SERVICE: ResourceTypeSpec(
+        resource_type=STORAGE_BLOB_SERVICE, category="network", exposure="parent-blade", stage="companion",
+    ),
+    STORAGE_FILE_SERVICE: ResourceTypeSpec(
+        resource_type=STORAGE_FILE_SERVICE, category="network", exposure="parent-blade", stage="companion",
     ),
     UAMI: ResourceTypeSpec(
         resource_type=UAMI, category="compute", exposure="top-level", stage="companion",

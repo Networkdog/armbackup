@@ -32,7 +32,13 @@ function engineBadgeHtml(agent, { esc, icon }) {
   return `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(label)}</span>`;
 }
 
-export function renderAgentPlanCard(agentPlan, { esc, icon, actions = [], clone = false }) {
+export function renderAgentPlanCard(agentPlan, {
+  esc,
+  icon,
+  actions = [],
+  clone = false,
+  optionNotesBySource = null,
+}) {
   if (!agentPlan || typeof agentPlan !== "object") return "";
   const steps = Array.isArray(agentPlan.steps) ? agentPlan.steps : [];
   const recalled = Array.isArray(agentPlan.recalledMemories) ? agentPlan.recalledMemories : [];
@@ -75,12 +81,17 @@ export function renderAgentPlanCard(agentPlan, { esc, icon, actions = [], clone 
               const opText = step.operation === "clone" ? "복제 생성" : (step.operation === "update" ? "업데이트" : "생성");
               const act = actionByKey.get(String(step.resourceId || "").toLowerCase());
               const targetName = step.name || act?.name || String(step.resourceId || "").split("/").at(-1);
-              const srcName = String(step.sourceResourceId || act?.sourceResourceId || "").split("/").at(-1);
+              const srcId = String(step.sourceResourceId || act?.sourceResourceId || "");
+              const srcKey = srcId.toLowerCase();
+              const srcName = srcId.split("/").at(-1);
+              const previewAttr = srcKey ? ` data-preview-for="${esc(srcKey)}"` : "";
               const mappingHtml = clone && srcName && srcName !== targetName
-                ? `<span class="plan-item-mapping">${esc(srcName)} ${icon("arrow")} <strong>${esc(targetName)}</strong></span>`
-                : `<strong>${esc(targetName)}</strong>`;
+                ? `<span class="plan-item-mapping">${esc(srcName)} ${icon("arrow")} <strong${previewAttr}>${esc(targetName)}</strong></span>`
+                : `<strong${previewAttr}>${esc(targetName)}</strong>`;
               const precond = Array.isArray(step.preconditions) && step.preconditions.length ? step.preconditions[0] : "";
+              const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(srcKey) : "";
               const checkParts = [
+                optNote || "",
                 precond ? `사전 점검: ${precond}` : "",
                 step.verification ? `검증: ${step.verification}` : "",
               ].filter(Boolean).join(" · ");
@@ -107,7 +118,7 @@ export function renderAgentPlanCard(agentPlan, { esc, icon, actions = [], clone 
   return `<div class="plan-subsection agent-plan-block" role="region" aria-label="Foundry 에이전트 동적 작업 계획">
     <div class="plan-subsection-head">
       <div class="plan-subsection-title-group">
-        <h3 class="plan-subsection-title">실행 계획 및 단계별 전략</h3>
+        <h3 class="plan-subsection-title">단계별 실행 계획</h3>
         ${engineBadgeHtml(agentPlan, { esc, icon })}
         <span class="count-pill">계획 v${version}</span>
       </div>

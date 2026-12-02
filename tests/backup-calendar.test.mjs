@@ -161,6 +161,62 @@ test("diff workbench classifies modified, added, and removed properties with gro
   assert.equal(parsed.scopeTrail, "[allow-https]");
   assert.equal(parsed.leaf, "sourceAddressPrefix");
 
+  const storageStaticParsed = parseDiffPath("blobServices.properties.staticWebsite.indexDocument");
+  assert.equal(storageStaticParsed.groupLabel, "Blob 데이터 보호 · 정적 웹");
+  assert.equal(storageStaticParsed.scopeTrail, "staticWebsite");
+  assert.equal(storageStaticParsed.leaf, "indexDocument");
+
+  // Contained child diffs (Storage Account blobServices/default Data Protection & Static Website) roll up onto parent calendar record
+  const saId = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-app/providers/Microsoft.Storage/storageAccounts/alertbotdatast";
+  const blobSvcId = `${saId}/blobServices/default`;
+  const saState = {
+    workspace: { archiveLabel: "Azure Blob" },
+    resources: [
+      { id: saId, name: "alertbotdatast", type: "microsoft.storage/storageaccounts", typeLabel: "Storage Account", tags: {} },
+      { id: blobSvcId, name: "default", type: "microsoft.storage/storageaccounts/blobservices", typeLabel: "Blob Service", ownershipParent: saId, tags: {} },
+    ],
+    current: {
+      [saId.toLowerCase()]: { status: "present", apiVersion: "2025-08-01" },
+      [blobSvcId.toLowerCase()]: { status: "present", apiVersion: "2025-08-01" },
+    },
+    runs: [
+      {
+        id: "sa-r3", capturedAt: "2026-12-02T03:00:00Z", status: "Captured", kind: "manual",
+        snapshots: [
+          { resourceId: saId, apiVersion: "2025-08-01", complete: true, restoreSupported: true, comparison: { status: "same", diffs: [] }, raw: { properties: { minimumTlsVersion: "TLS1_2" } } },
+          { resourceId: blobSvcId, apiVersion: "2025-08-01", complete: true, restoreSupported: true, comparison: { status: "same", diffs: [] }, raw: { properties: { changeFeed: { enabled: true }, staticWebsite: { enabled: true, indexDocument: "index.html" } } } },
+        ],
+      },
+      {
+        id: "sa-r2", capturedAt: "2026-12-02T02:00:00Z", status: "Captured", kind: "manual",
+        snapshots: [
+          { resourceId: saId, apiVersion: "2025-08-01", complete: true, restoreSupported: true, comparison: { status: "same", diffs: [] }, raw: { properties: { minimumTlsVersion: "TLS1_2" } } },
+          { resourceId: blobSvcId, apiVersion: "2025-08-01", complete: true, restoreSupported: true, comparison: { status: "warning", diffs: [{ path: "properties.staticWebsite.enabled", before: false, after: true, beforePresent: true, afterPresent: true }] }, raw: { properties: { changeFeed: { enabled: true }, staticWebsite: { enabled: false } } } },
+        ],
+      },
+      {
+        id: "sa-r1", capturedAt: "2026-12-02T01:00:00Z", status: "Captured", kind: "manual",
+        snapshots: [
+          { resourceId: saId, apiVersion: "2023-05-01", complete: true, restoreSupported: true, comparison: { status: "same", diffs: [] }, raw: { properties: { minimumTlsVersion: "TLS1_2" } } },
+          { resourceId: blobSvcId, apiVersion: "2023-05-01", complete: true, restoreSupported: true, comparison: { status: "warning", diffs: [{ path: "properties.changeFeed.enabled", before: false, after: true, beforePresent: true, afterPresent: true }, { path: "properties.staticWebsite.enabled", before: false, after: true, beforePresent: true, afterPresent: true }] }, raw: { properties: { changeFeed: { enabled: false }, staticWebsite: { enabled: false } } } },
+        ],
+      },
+    ],
+  };
+  const saCal = backupCalendarData(saState, allowed, "2026-12-02T04:00:00Z");
+  const parentRecords = saCal.records.filter((r) => r.resourceId === saId);
+  assert.deepEqual(parentRecords.map((r) => [r.afterRunId, r.kind]), [
+    ["sa-r3", "changed"],
+    ["sa-r2", "changed"],
+    ["sa-r1", "baseline"],
+  ]);
+  const r1Parent = parentRecords.find((r) => r.afterRunId === "sa-r1");
+  assert.equal(r1Parent.currentComparison.status, "warning");
+  assert.deepEqual(r1Parent.currentComparison.diffs.map((d) => d.path), [
+    "blobServices.properties.changeFeed.enabled",
+    "blobServices.properties.staticWebsite.enabled",
+  ]);
+
   const armVal = formatDiffSideValue({
     beforePresent: true,
     before: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-prod-network/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-agw",

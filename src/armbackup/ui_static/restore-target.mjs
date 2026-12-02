@@ -223,14 +223,30 @@ export function formatRestoreBackupSummary(state, targetId, restoreState, { esc,
   const snap = run?.snapshots?.find((item) => key(item.resourceId) === key(info.resource.id)) || null;
   const obs = state.current?.[key(info.resource.id)] || null;
   const comp = snap?.comparison || (snap && typeof compareFn === "function" ? compareFn(snap, obs, info.resource.type, run?.status || "Captured") : null);
+  const childSnaps = (run?.snapshots || []).filter((item) => key(item.resourceId).startsWith(`${key(info.resource.id)}/`));
+  let childDiffCount = 0;
+  let childTruncated = false;
+  for (const cSnap of childSnaps) {
+    const cObs = state.current?.[key(cSnap.resourceId)] || null;
+    const cResource = state.resources?.find((r) => key(r.id) === key(cSnap.resourceId));
+    const cComp = cSnap?.comparison || (cSnap && cResource && typeof compareFn === "function"
+      ? compareFn(cSnap, cObs, cResource.type, run?.status || "Captured")
+      : null);
+    if (Array.isArray(cComp?.diffs) && cComp.diffs.length > 0) {
+      childDiffCount += cComp.diffs.length;
+      childTruncated = childTruncated || Boolean(cComp.truncated);
+    }
+  }
+  const totalDiffs = (Array.isArray(comp?.diffs) ? comp.diffs.length : 0) + childDiffCount;
+  const anyTruncated = Boolean(comp?.truncated) || childTruncated;
   const capturedText = formatStepDateTime(snap?.capturedAt || run?.capturedAt || "", timezone) || (runId === "current" ? "현재 기준" : runId);
   const runLabel = run?.label || STEP_RUN_LABELS[run?.kind] || "선택된 백업";
   const diffText = obs?.status === "missing" && obs.confirmed
     ? "현재 리소스 부재"
-    : comp?.status === "same"
-      ? "현재와 차이 없음"
-      : Array.isArray(comp?.diffs) && comp.diffs.length > 0
-        ? `Diff ${comp.diffs.length}${comp.truncated ? "+" : ""}개`
+    : totalDiffs > 0
+      ? `Diff ${totalDiffs}${anyTruncated ? "+" : ""}개`
+      : comp?.status === "same"
+        ? "현재와 차이 없음"
         : "시점 지정됨";
   const summaryText = `${intentLabel} · ${capturedText} · ${runLabel} · ${diffText}`;
   return {
@@ -264,26 +280,16 @@ export function restoreBackupStepHtml(state, targetId, restoreState, { expanded 
 
 export function restoreUpcomingStepsHtml(hasResource, { esc, icon }) {
   const step3Msg = hasResource
-    ? "2단계에서 백업 시점을 확인하고 ‘복원’ 또는 ‘복제’를 선택하면 열립니다"
+    ? "2단계에서 백업 시점을 확인하고 ‘복원’ 또는 ‘복제’를 선택하면 단계별 실행 계획과 맞춤 옵션이 열립니다"
     : "백업 대상 리소스와 백업 시점을 먼저 지정하세요";
-  const step4Msg = "3단계에서 옵션을 지정한 뒤 복원·복제 계획을 생성하고 검토합니다";
-  return `${restoreStepSectionHtml({
+  return restoreStepSectionHtml({
     step: 3,
-    title: "복원·복제 옵션",
-    ariaLabel: "3단계 · 복원·복제 옵션",
+    title: "복원·복제 계획 및 옵션",
+    ariaLabel: "3단계 · 복원·복제 계획 및 옵션",
     state: "upcoming",
     expanded: false,
     canToggle: false,
     summaryHtml: `<span>${esc(step3Msg)}</span>`,
     summaryTitle: step3Msg,
-  }, { esc, icon })}${restoreStepSectionHtml({
-    step: 4,
-    title: "복원·복제 계획 검토",
-    ariaLabel: "4단계 · 복원·복제 계획 검토",
-    state: "upcoming",
-    expanded: false,
-    canToggle: false,
-    summaryHtml: `<span>${esc(step4Msg)}</span>`,
-    summaryTitle: step4Msg,
-  }, { esc, icon })}`;
+  }, { esc, icon });
 }

@@ -411,15 +411,13 @@ class CatalogManager:
                     merged_customers = sorted(set(merged_customers) | set(old_res.get("customers") or []))
                     old_api = str(old_res.get("captureApiVersion") or "")
                     new_api = str(res.get("captureApiVersion") or "")
-                    if old_api != new_api:
-                        status = "unknown"
-                        reason = "API 버전이 달라 비교할 수 없습니다."
-                    elif (
+                    if (
                         res.get("configSha256")
                         and res.get("configSha256") == old_res.get("configSha256")
                     ):
                         status = "same"
-                        reason = "비교 범위 내 동일"
+                        api_note = f" · API {old_api} → {new_api} 정규화 비교" if old_api and new_api and old_api != new_api else ""
+                        reason = f"비교 범위 내 동일{api_note}"
                     else:
                         try:
                             old_env = self._load_envelope_from_entry(old_run, old_res, envelope_cache)

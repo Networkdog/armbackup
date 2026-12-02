@@ -42,6 +42,23 @@ const GROUP_LABELS = {
   hardwareprofile: "하드웨어 크기",
   networkacls: "네트워크 ACL",
   encryption: "암호화",
+  blobservices: "Blob 데이터 보호 · 정적 웹",
+  fileservices: "File 공유 보호 · 프로토콜",
+  staticwebsite: "정적 웹 사이트",
+  deleteretentionpolicy: "Blob 일시 삭제",
+  containerdeleteretentionpolicy: "컨테이너 일시 삭제",
+  changefeed: "변경 피드",
+  restorepolicy: "시점 복원",
+  isversioningenabled: "버전 관리",
+  sharedeleteretentionpolicy: "파일 공유 일시 삭제",
+  protocolsettings: "파일 프로토콜",
+  rulecollectiongroups: "규칙 컬렉션 그룹",
+  virtualnetworklinks: "VNet 링크",
+  extensions: "확장(Extension)",
+  afdendpoints: "AFD 엔드포인트",
+  origingroups: "오리진 그룹",
+  rulesets: "규칙 세트",
+  securitypolicies: "보안 정책",
 };
 
 export function classifyDiffEntry(diff) {

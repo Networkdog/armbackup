@@ -102,13 +102,16 @@ def test_argument_count_variation_does_not_change_policy_scope():
     assert selection_key({}) is None
 
 
-def test_api_mismatch_is_unconfirmed_and_establishes_a_new_comparable_baseline():
+def test_api_version_upgrade_preserves_normalized_comparison_without_false_drift():
     runs = [
         run("a", "2026-10-29T00:00:00Z", [snapshot("2026-10-29T00:00:00Z")]),
         run("b", "2026-10-30T00:00:00Z", [snapshot("2026-10-30T00:00:00Z", api="2025-01-01")]),
-        run("c", "2026-10-31T00:00:00Z", [snapshot("2026-10-31T00:00:00Z", api="2025-01-01")]),
+        run("c", "2026-10-31T00:00:00Z", [snapshot("2026-10-31T00:00:00Z", api="2025-01-01", port="8443")]),
     ]
-    assert [item["kind"] for item in history_records(runs)["records"]] == ["baseline", "unknown", "unchanged"]
+    records = history_records(runs)["records"]
+    assert [item["kind"] for item in records] == ["baseline", "unchanged", "changed"]
+    assert "API 2024-05-01 → 2025-01-01 정규화 비교" in records[1]["reason"]
+    assert records[2]["propertyCount"] == 1
 
 
 def test_customers_use_both_sides_of_a_tag_change_and_sources_are_not_mutated():

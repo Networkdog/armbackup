@@ -431,24 +431,30 @@
       "icon": "storage",
       "category": "network",
       "exposure": "top-level",
-      "scope": "SKU/계층 · 최소 TLS · 네트워크 방화벽 ACL · 암호화 정책",
-      "apiVersion": "2023-05-01",
+      "scope": "SKU/계층 · 최소 TLS · 네트워크 방화벽 ACL · 암호화 · 데이터 보호(Blob/File) · 정적 웹 사이트",
+      "apiVersion": "2025-08-01",
       "inlineComponents": [
         "SKU",
         "Encryption",
         "Network ACL",
-        "TLS Policy"
+        "TLS Policy",
+        "Data Protection",
+        "Static Website"
       ],
       "relatedTypes": [],
-      "containedTypes": [],
+      "containedTypes": [
+        "microsoft.storage/storageaccounts/blobservices",
+        "microsoft.storage/storageaccounts/fileservices"
+      ],
       "exclusiveTypes": [],
       "shareableTypes": [],
       "sharedInfraTypes": ["microsoft.network/virtualnetworks/subnets"],
       "stateRules": [
         "계정 종류(kind)와 위치는 생성 후 불변 규칙을 적용합니다.",
+        "Data Protection(변경 피드·버전 관리·일시 삭제·시점 복원) 및 Static Website 설정은 하위 blobServices/default·fileServices/default로 함께 수집·비교·복원합니다.",
         "복제 시 하이픈 없는 소문자·숫자 3~24자 전역 고유 이름으로 자동 변환합니다."
       ],
-      "excluded": "Blob·파일·큐·테이블에 저장된 실제 객체 데이터와 액세스 키는 제어 평면 복원 범위 밖입니다."
+      "excluded": "Blob·파일·큐·테이블에 저장된 실제 객체 데이터($web 정적 파일 포함)와 액세스 키는 제어 평면 복원 범위 밖입니다."
     }
   ],
   "companions": [
@@ -598,6 +604,20 @@
       "exposure": "parent-blade",
       "relationClass": "contained",
       "summary": "Front Door 하위 라우트"
+    },
+    {
+      "type": "microsoft.storage/storageaccounts/blobservices",
+      "label": "Blob Service",
+      "exposure": "parent-blade",
+      "relationClass": "contained",
+      "summary": "Storage Account 하위 Blob 서비스 (데이터 보호 · 변경 피드 · 버전 관리 · 정적 웹 사이트)"
+    },
+    {
+      "type": "microsoft.storage/storageaccounts/fileservices",
+      "label": "File Service",
+      "exposure": "parent-blade",
+      "relationClass": "contained",
+      "summary": "Storage Account 하위 File 서비스 (파일 공유 일시 삭제 · SMB/NFS 프로토콜)"
     },
     {
       "type": "microsoft.cdn/profiles/rulesets",

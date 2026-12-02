@@ -46,6 +46,8 @@ CONTAINER_ENV = "microsoft.app/managedenvironments"
 AKS = "microsoft.containerservice/managedclusters"
 KEY_VAULT = "microsoft.keyvault/vaults"
 STORAGE_ACCOUNT = "microsoft.storage/storageaccounts"
+STORAGE_BLOB_SERVICE = STORAGE_ACCOUNT + "/blobservices"
+STORAGE_FILE_SERVICE = STORAGE_ACCOUNT + "/fileservices"
 UAMI = "microsoft.managedidentity/userassignedidentities"
 
 CONTAINED_PARENT_PREFIXES = (
@@ -53,6 +55,7 @@ CONTAINED_PARENT_PREFIXES = (
     LB + "/",
     FW_POLICY + "/",
     PRIVATE_DNS + "/",
+    STORAGE_ACCOUNT + "/",
     VM + "/",
     VMSS + "/",
 )
@@ -78,6 +81,8 @@ PROFILE_LABELS = {
     AKS: ("AKS Cluster", "layers"),
     KEY_VAULT: ("Key Vault", "shield"),
     STORAGE_ACCOUNT: ("Storage Account", "storage"),
+    STORAGE_BLOB_SERVICE: ("Blob Service (데이터 보호·정적 웹)", "storage"),
+    STORAGE_FILE_SERVICE: ("File Service (파일 공유 보호)", "storage"),
     UAMI: ("Managed Identity", "shield"),
 }
 SUPPORTED_TYPES = set(PROFILE_LABELS)
@@ -101,7 +106,7 @@ def _default_api_version(kind: str) -> str:
     if kind.startswith("microsoft.keyvault/"):
         return "2023-07-01"
     if kind.startswith("microsoft.storage/"):
-        return "2023-05-01"
+        return "2025-08-01"
     if kind.startswith("microsoft.managedidentity/"):
         return "2023-01-31"
     return "2024-05-01"
@@ -297,6 +302,7 @@ _UNIVERSAL_READONLY_KEYS = {
     "changedTime",
     "lastModifiedTime",
     "lastEnabledTime",
+    "minRestoreTime",
     "timeCreated",
     "instanceView",
     "statuses",
@@ -584,12 +590,13 @@ def _project_adaptive(raw: JsonObject, resource_type: str, omissions: list[JsonO
     kind = resource_type.lower()
     own_id = str(raw.get("id", "")).lower()
     body: JsonObject = {}
-    for top_key in ("location", "extendedLocation", "zones", "sku", "kind", "plan", "tags"):
-        if top_key in raw and raw[top_key] is not None:
-            body[top_key] = deepcopy(raw[top_key])
-    cleaned_identity = _clean_identity(raw.get("identity"))
-    if cleaned_identity is not None:
-        body["identity"] = cleaned_identity
+    if kind not in {STORAGE_BLOB_SERVICE, STORAGE_FILE_SERVICE}:
+        for top_key in ("location", "extendedLocation", "zones", "sku", "kind", "plan", "tags"):
+            if top_key in raw and raw[top_key] is not None:
+                body[top_key] = deepcopy(raw[top_key])
+        cleaned_identity = _clean_identity(raw.get("identity"))
+        if cleaned_identity is not None:
+            body["identity"] = cleaned_identity
     if "properties" in raw and raw["properties"] is not None:
         props = object_value(raw["properties"], "properties")
         projected_props = object_value(

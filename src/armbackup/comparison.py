@@ -3,6 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Literal
 
+from armbackup.config import API_VERSION
 from armbackup.contracts import (
     BackupError,
     JsonObject,
@@ -121,14 +122,27 @@ def compare(
         return {**base, "status": "unknown", "reason": "현재 존재·형상을 확인하지 못했습니다."}
     if is_in_progress_provisioning(current.get("raw", {}).get("properties", {}).get("provisioningState")):
         return {**base, "status": "unknown", "reason": "현재 프로비저닝이 진행 중입니다. 완료 후 다시 조회해 주세요."}
-    if snapshot.get("captureApiVersion") != current.get("apiVersion"):
+    before_api = str(snapshot.get("captureApiVersion") or "")
+    after_api = str(current.get("apiVersion") or "")
+    if before_api != after_api and (not API_VERSION.fullmatch(before_api) or not API_VERSION.fullmatch(after_api)):
         return {**base, "status": "unknown", "reason": "API 버전이 달라 비교할 수 없습니다."}
+    api_changed = bool(before_api and after_api and before_api != after_api)
     try:
         before = configuration(object_value(snapshot.get("raw"), "snapshot raw"), resource_type)
         after = configuration(object_value(current.get("raw"), "current raw"), resource_type)
         diffs, truncated = differences(before, after)
     except BackupError as exc:
         return {**base, "status": "unknown", "reason": str(exc)}
+    if api_changed and before_api < after_api and diffs:
+        diffs = [
+            item for item in diffs
+            if not (
+                item.get("beforePresent") is False
+                and item.get("afterPresent") is True
+                and item.get("after") in (False, {}, [])
+                and not str(item.get("path", "")).startswith("tags")
+            )
+        ]
     status: ComparisonStatus = "same"
     if diffs:
         paths = [str(item["path"]) for item in diffs]
@@ -147,7 +161,17 @@ def compare(
             status = "warning"
     if truncated:
         status = "critical" if status == "critical" else "warning"
-    return {**base, "status": status, "diffs": diffs, "truncated": truncated,
-            "reason": "비교 범위 내 동일" if status == "same"
-            else f"{len(diffs)}개 이상의 차이 · network-v1 분류" if truncated
-            else f"{len(diffs)}개 속성 차이 · network-v1 분류"}
+    api_note = f" · API {before_api} → {after_api} 정규화 비교" if api_changed else ""
+    reason = (
+        f"비교 범위 내 동일{api_note}" if status == "same"
+        else f"{len(diffs)}개 이상의 차이 · network-v1 분류{api_note}" if truncated
+        else f"{len(diffs)}개 속성 차이 · network-v1 분류{api_note}"
+    )
+    return {
+        **base,
+        "status": status,
+        "diffs": diffs,
+        "truncated": truncated,
+        "reason": reason,
+        **({"apiVersionChanged": True} if api_changed else {}),
+    }

@@ -62,7 +62,31 @@ export function recentResourceDays(
   { missingNow = false, createdAt = "", absentTimestamps = [] } = {},
 ) {
   const end = dateNumber(dateKey(now, timezone)), id = resourceId.toLowerCase();
-  const records = data?.records.filter((record) => record.resourceId.toLowerCase() === id) || [];
+  const isTopResource = id.startsWith("/subscriptions/") ? id.split("/").length <= 9 : true;
+  const rawRecords = data?.records || [];
+  const ownRecords = rawRecords.filter((record) => record.resourceId.toLowerCase() === id);
+  const childByRun = new Map();
+  if (isTopResource) {
+    const childPrefix = `${id}/`;
+    for (const rec of rawRecords) {
+      const rLow = rec.resourceId.toLowerCase();
+      if (!rLow.startsWith(childPrefix) || !rec.afterRunId) continue;
+      let list = childByRun.get(rec.afterRunId);
+      if (!list) {
+        list = [];
+        childByRun.set(rec.afterRunId, list);
+      }
+      list.push(rec);
+    }
+  }
+  const records = ownRecords.map((rec) => {
+    const kids = rec.afterRunId ? childByRun.get(rec.afterRunId) : null;
+    if (!kids?.length || rec.kind !== "unchanged") return rec;
+    if (kids.some((k) => isMutation(k))) {
+      return { ...rec, kind: "changed" };
+    }
+    return rec;
+  });
   const existedFromDate = createdAt && Number.isFinite(Date.parse(createdAt)) ? dateKey(createdAt, timezone) : "";
   const absentDates = new Set(
     (absentTimestamps || []).filter((at) => Number.isFinite(Date.parse(at))).map((at) => dateKey(at, timezone)),

@@ -22,6 +22,7 @@ from armbackup.catalog import CatalogManager, summarize_envelope_for_catalog
 from armbackup.change_history import captured_time, history_detail
 from armbackup.comparison import NETWORK_TYPES, TYPE_LABELS, compare, configuration
 from armbackup.config import (
+    API_VERSION,
     LOG_ENV_KEYS,
     TABLES,
     UUID,
@@ -77,6 +78,9 @@ from armbackup.resource_profiles import (
     LB,
     PRIVATE_DNS,
     PROFILE_APIS,
+    STORAGE_ACCOUNT,
+    STORAGE_BLOB_SERVICE,
+    STORAGE_FILE_SERVICE,
     SUPPORTED_TYPES,
     VM,
     VMSS,
@@ -712,6 +716,30 @@ class LiveConsole:
                     if child["id"].lower() not in seen:
                         result.append(child)
                         seen.add(child["id"].lower())
+        for parent in [raw for raw in result if str(raw["type"]).lower() == STORAGE_ACCOUNT]:
+            acct_kind = str(parent.get("kind") or "").lower()
+            parent_created = resource_created_at(parent)
+            storage_subservices: list[tuple[str, str]] = []
+            if acct_kind != "filestorage":
+                storage_subservices.append(("blobServices", self.config.api_version(STORAGE_BLOB_SERVICE)))
+            if acct_kind not in {"blobstorage", "blockblobstorage"}:
+                storage_subservices.append(("fileServices", self.config.api_version(STORAGE_FILE_SERVICE)))
+            for collection_name, svc_api in storage_subservices:
+                try:
+                    svc_children = children(parent, collection_name, svc_api, strict_404=False)
+                except ArmHttpError as exc:
+                    if exc.status in {400, 404, 405} and self.config.inventory_scope == "subscription":
+                        svc_children = []
+                    else:
+                        raise
+                for child in svc_children:
+                    self.config.read_resource(child.get("id", ""))
+                    child_created = resource_created_at(child) or parent_created
+                    child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
+                             **({"createdTime": child_created} if child_created else {})}
+                    if child["id"].lower() not in seen:
+                        result.append(child)
+                        seen.add(child["id"].lower())
         for profile in roots:
             profile_created = resource_created_at(profile)
             for collection in ("afdEndpoints", "originGroups", "ruleSets", "securityPolicies"):
@@ -928,12 +956,13 @@ class LiveConsole:
         if self._has_archive_blob(pack_name):
             header = read_pack_header(self.archive, pack_name, expected_run_id=run_id)
             target_key = resource_id.lower()
-            chunk = next(
-                (item for item in header["chunks"] if str(item.get("resourceIdKey", "")).lower() == target_key),
-                None,
-            )
+            matching_chunks = [
+                item for item in header["chunks"]
+                if str(item.get("resourceIdKey", "")).lower() == target_key
+                or str(item.get("resourceIdKey", "")).lower().startswith(target_key + "/")
+            ]
             envelopes: list[JsonObject] = []
-            if chunk is not None:
+            for chunk in matching_chunks:
                 resource = self.config.read_resource(str(chunk["resourceId"]))
                 env = read_pack_chunk(
                     self.archive,
@@ -1181,23 +1210,29 @@ class LiveConsole:
                         except BackupError as exc:
                             blocked_reason = str(exc)
 
+                    cap_api = str(res_item.get("captureApiVersion") or "")
+                    obs_api = str(obs.get("apiVersion") or "")
                     if (
                         verified
                         and bool(res_item.get("validConfig"))
                         and not is_in_progress_provisioning(res_item.get("provisioningState"))
                         and live_cfg_body is not None
                         and live_settled
-                        and res_item.get("captureApiVersion") == obs.get("apiVersion")
                         and res_item.get("configSha256")
                         and res_item.get("configSha256") == live_cfg_sha
                     ):
                         body = deepcopy(live_cfg_body)
+                        api_changed = bool(cap_api and obs_api and cap_api != obs_api)
                         result: JsonObject = {
                             "diffs": [],
                             "truncated": False,
                             "profile": "network-v1",
                             "status": "same",
-                            "reason": "비교 범위 내 동일",
+                            "reason": (
+                                f"비교 범위 내 동일 · API {cap_api} → {obs_api} 정규화 비교"
+                                if api_changed else "비교 범위 내 동일"
+                            ),
+                            **({"apiVersionChanged": True} if api_changed else {}),
                         }
                     else:
                         try:

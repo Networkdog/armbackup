@@ -57,6 +57,8 @@ export function diffValues(before, after, path = "", beforePresent = true, after
   return [{ path: path || "(전체)", before, after, beforePresent, afterPresent }];
 }
 
+const VALID_API_VERSION_RE = /^\d{4}-\d{2}-\d{2}(?:-preview)?$/;
+
 export function compareResource(snapshot, observation, type, runStatus = "Captured") {
   const unknown = (reason) => ({ status: "unknown", reason, diffs: [] });
   if (runStatus !== "Captured" || !snapshot?.complete || !snapshot.raw) return unknown("백업이 불완전하거나 형상이 수집되지 않았습니다.");
@@ -68,7 +70,12 @@ export function compareResource(snapshot, observation, type, runStatus = "Captur
       : unknown("현재 목록에 없지만 부재는 확인하지 못했습니다.");
   }
   if (observation.status !== "present" || !observation.raw) return unknown("현재 형상을 확인할 수 없습니다.");
-  if (snapshot.apiVersion !== observation.apiVersion) return unknown("API 버전이 달라 비교 규칙 검증이 필요합니다.");
+  if (
+    snapshot.apiVersion !== observation.apiVersion
+    && (!VALID_API_VERSION_RE.test(String(snapshot.apiVersion || "")) || !VALID_API_VERSION_RE.test(String(observation.apiVersion || "")))
+  ) {
+    return unknown("API 버전이 달라 비교 규칙 검증이 필요합니다.");
+  }
   if (snapshot.redacted || observation.redacted) return unknown("마스킹·미수집 필드는 동일 여부를 판정할 수 없습니다.");
   let diffs;
   try {
