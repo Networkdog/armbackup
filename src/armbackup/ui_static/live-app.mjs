@@ -8,6 +8,7 @@ import { HistoryPanel } from "./history-panel.mjs";
 import { backupCalendarData } from "./backup-calendar.mjs";
 import { BundlePanel, portalTargetLinks } from "./bundle-panel.mjs";
 import { BACKUP_STATUS, backupHealth, recentDaysHtml, recentLegendHtml, recentResourceDays, relativeTime } from "./backup-view.mjs";
+import { renderDiffWorkbenchHtml } from "./diff-view.mjs";
 import { adminHtml, purgeReady } from "./admin-panel.mjs";
 import {
   createStorageState, buildStorageIndex, defaultCollapsedDirs, defaultExpandedTableDirs, defaultInitialScope,
@@ -21,7 +22,11 @@ import { createNotifications } from "./notifications.mjs";
 import { analyzeIssue, copyDiagnosticText, renderIssueDialogHtml } from "./issue-diagnostics.mjs";
 import { initActionTooltips, syncTooltipTarget } from "./action-tooltip.mjs";
 import { initSidebarCollapse } from "./sidebar-collapse.mjs";
-import { backupItems, restoreItem, restorePickerMetaHtml, restoreTargetHtml } from "./restore-target.mjs";
+import {
+  backupItems, formatRestoreBackupSummary, formatRestoreTargetSummary,
+  restoreBackupStepHtml, restoreItem, restorePickerMetaHtml,
+  restoreTargetStepHtml, restoreUpcomingStepsHtml, scrollRestoreSectionIntoView,
+} from "./restore-target.mjs";
 import { openPolicyScopePicker, openResourcePicker, pickerTriggerHtml } from "./resource-picker.mjs";
 import {
   LiveClient, ConsoleError, rowsFor, initialRun, restoreAvailability,
@@ -77,7 +82,7 @@ const ui = {
   grouping: "hierarchy", typeGroupsInitialized: false,
   loading: false, viewRefreshing: false, busy: false, stale: false, job: null, policy: null,
   scopesInitialized: false,
-  restore: null, restoreTarget: "", restoreQuery: "", logs: null, logFilters: { days: 7, level: "", search: "" },
+  restore: null, restoreTarget: "", restoreQuery: "", restoreStepOverrides: {}, logs: null, logFilters: { days: 7, level: "", search: "" },
   logTab: "analytics", timezone: "Asia/Seoul",
   admin: { data: null, loading: false, loadedAt: 0, error: "", form: { time: "02:00", enabled: true, confirmGroup: "", confirmPhrase: "" } },
   storage: createStorageState(),
@@ -358,7 +363,10 @@ function flushRefreshedView() {
   renderRefreshedView();
 }
 function restoreTargetPanel() {
-  return restoreTargetHtml(state, ui.restoreTarget, { esc, icon, relativeTime, symbol: resourceSymbol, busy: ui.busy });
+  const step1Open = Boolean(ui.restoreStepOverrides?.[1]);
+  return restoreTargetStepHtml(state, ui.restoreTarget, {
+    expanded: step1Open, esc, icon, relativeTime, symbol: resourceSymbol, busy: ui.busy,
+  });
 }
 function renderBundleWorkbench(intent = ui.restore?.intent || "restore") {
   const slot = $("#restore-plan-section");
@@ -623,15 +631,18 @@ function openRestoreResourcePicker() {
     returnFocusSelector: '[data-action="open-resource-picker"]',
     helpers: { esc, icon, symbol: resourceSymbol },
     onSelect: (chosenId) => {
-      browseBackups(chosenId);
+      browseBackups(chosenId, "", "", { scrollToStep: 2 });
     },
   });
 }
 function closeRestorePlan() {
   if (bundlePanel) { bundlePanel.destroy(); bundlePanel = null; }
   ui.restore = null;
+  if (ui.restoreStepOverrides) delete ui.restoreStepOverrides[2];
   historyPanel?.setActiveAction("");
-  $("#restore-plan-section")?.replaceChildren();
+  const slot = $("#restore-plan-section");
+  if (slot) slot.innerHTML = restoreUpcomingStepsHtml(Boolean(ui.restoreTarget), { esc, icon });
+  syncLiveRestoreSteps();
 }
 function selectRestoreAction(record, intent = "restore") {
   const row = rowsFor(state, record.afterRunId).find((item) => item.resource.id.toLowerCase() === record.resourceId.toLowerCase());
@@ -642,8 +653,11 @@ function selectRestoreAction(record, intent = "restore") {
   const mode = intent === "clone" ? "clone" : defaultRestoreMode;
   ui.restoreTarget = row.resource.id;
   ui.restore = { bundle: true, intent, runId: record.afterRunId, resourceId: row.resource.id };
+  ui.restoreStepOverrides = {};
   historyPanel?.setActiveAction(intent);
+  syncLiveRestoreSteps();
   if (bundlePanel && $("#restore-plan-section")?.contains(bundlePanel.root)) {
+    if (bundlePanel.model?.stepOverrides) delete bundlePanel.model.stepOverrides;
     bundlePanel.setPlanContext({ runId: record.afterRunId, resourceIds: [row.resource.id], intent, defaultRestoreMode }).catch(showError);
   } else {
     bundlePreferences = {
@@ -660,19 +674,111 @@ function selectRestoreAction(record, intent = "restore") {
     };
     renderBundleWorkbench(intent);
   }
-  $("#restore-plan-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  scrollRestoreSectionIntoView("#restore-step-3, #restore-plan-section");
 }
 function openBundle(row, sourceRunId = row?.snapshot.sourceRunId || ui.runId, intent = "restore") {
   bundlePreferences = { runId: row ? sourceRunId : "current",
     selected: row ? [row.resource.id] : [], includeRelated: intent === "clone",
     mode: intent === "clone" ? "clone" : (row?.observation?.status === "missing" ? "create" : "update") };
   if (row) ui.restoreTarget = row.resource.id;
+  if (ui.restoreStepOverrides) ui.restoreStepOverrides = {};
   ui.restore = { bundle: true, intent, runId: row ? sourceRunId : "current" };
   if (location.hash === "#restore") render(); else location.hash = "restore";
 }
+function isLiveStepOpen(stepNum) {
+  const chosen = Boolean(restoreItem(state, ui.restoreTarget));
+  if (stepNum === 1) return !chosen ? true : Boolean(ui.restoreStepOverrides?.[1]);
+  if (!chosen) return false;
+  if (ui.restoreStepOverrides && Object.hasOwn(ui.restoreStepOverrides, 2)) {
+    return Boolean(ui.restoreStepOverrides[2]);
+  }
+  return !ui.restore?.bundle;
+}
+function syncLiveRestoreSteps() {
+  if (!state) return;
+  const step1El = $("#restore-step-1");
+  if (step1El) {
+    const info1 = formatRestoreTargetSummary(state, ui.restoreTarget, { esc });
+    const open1 = isLiveStepOpen(1);
+    step1El.dataset.stepState = info1.completed ? "completed" : "active";
+    step1El.classList.toggle("is-completed", info1.completed);
+    step1El.classList.toggle("is-active", !info1.completed);
+    step1El.classList.toggle("is-open", open1);
+    step1El.classList.toggle("is-collapsed", !open1);
+    const btn1 = step1El.querySelector("[data-restore-step-toggle='1']");
+    if (btn1) {
+      btn1.disabled = !info1.completed;
+      btn1.setAttribute("aria-expanded", String(open1));
+    }
+    const num1 = step1El.querySelector(".restore-step-num");
+    if (num1) num1.innerHTML = info1.completed && !open1 ? icon("check") : "01";
+    const sum1 = $("#restore-step-summary-1");
+    if (sum1) { sum1.innerHTML = info1.summaryHtml; sum1.setAttribute("title", info1.summaryText); }
+    const badge1 = step1El.querySelector(".restore-step-meta .side-badge");
+    if (badge1) { badge1.className = `side-badge ${info1.badgeClass}`; badge1.textContent = info1.badgeText; }
+    let actions1 = step1El.querySelector(".restore-step-actions");
+    if (info1.completed && !open1) {
+      if (!actions1) {
+        actions1 = document.createElement("div");
+        actions1.className = "restore-step-actions";
+        const chev = step1El.querySelector(".restore-step-chevron");
+        if (chev) chev.before(actions1);
+        else step1El.querySelector(".restore-step-meta")?.append(actions1);
+      }
+      actions1.innerHTML = `<button class="button small" type="button" data-action="open-resource-picker" ${ui.busy ? "disabled" : ""}>대상 변경</button>`;
+    } else if (actions1) {
+      actions1.remove();
+    }
+    const body1 = $("#restore-step-body-1");
+    if (body1) body1.hidden = !open1;
+  }
+  const step2El = $("#restore-step-2");
+  if (step2El) {
+    const info2 = formatRestoreBackupSummary(state, ui.restoreTarget, ui.restore?.bundle ? ui.restore : null, { esc, timezone: ui.timezone });
+    const open2 = isLiveStepOpen(2);
+    step2El.dataset.stepState = info2.state;
+    step2El.classList.remove("is-completed", "is-active", "is-upcoming");
+    step2El.classList.add(`is-${info2.state}`);
+    step2El.classList.toggle("is-open", open2);
+    step2El.classList.toggle("is-collapsed", !open2);
+    const btn2 = step2El.querySelector("[data-restore-step-toggle='2']");
+    if (btn2) {
+      btn2.disabled = info2.state === "upcoming";
+      btn2.setAttribute("aria-expanded", String(open2));
+    }
+    const num2 = step2El.querySelector(".restore-step-num");
+    if (num2) num2.innerHTML = info2.completed && !open2 ? icon("check") : "02";
+    const sum2 = $("#restore-step-summary-2");
+    if (sum2) { sum2.innerHTML = info2.summaryHtml; sum2.setAttribute("title", info2.summaryText); }
+    const badge2 = step2El.querySelector(".restore-step-meta .side-badge");
+    if (badge2) { badge2.className = `side-badge ${info2.badgeClass}`; badge2.textContent = info2.badgeText; }
+    const body2 = $("#restore-step-body-2");
+    if (body2) body2.hidden = !open2;
+    if (open2 && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        const scroller = $("#restore-calendar .calendar-scroll");
+        if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+      });
+    }
+  }
+}
+function toggleLiveRestoreStep(stepNum) {
+  if (stepNum !== 1 && stepNum !== 2) return;
+  ui.restoreStepOverrides ||= {};
+  const nextOpen = !isLiveStepOpen(stepNum);
+  ui.restoreStepOverrides[stepNum] = nextOpen;
+  syncLiveRestoreSteps();
+  $(`[data-restore-step-toggle="${stepNum}"]`)?.focus({ preventScroll: true });
+  if (nextOpen) scrollRestoreSectionIntoView(`#restore-step-${stepNum}`);
+}
 function renderRestoreCalendar(resourceId = "") {
   if (historyPanel) { historyPreferences = historyPanel.snapshot(); historyPanel.destroy(); }
-  $("#page-content").insertAdjacentHTML("beforeend", '<div id="restore-calendar" class="panel change-history-panel"></div><div id="restore-plan-section"></div>');
+  const stepper = $("#restore-stepper") || $("#page-content");
+  const step2Open = isLiveStepOpen(2);
+  stepper.insertAdjacentHTML(
+    "beforeend",
+    `${restoreBackupStepHtml(state, resourceId, ui.restore?.bundle ? ui.restore : null, { expanded: step2Open, esc, icon, timezone: ui.timezone })}<div id="restore-plan-section" class="restore-plan-steps">${ui.restore?.bundle ? "" : restoreUpcomingStepsHtml(true, { esc, icon })}</div>`,
+  );
   const initial = {
     ...(historyPreferences || { weeks: 53, metric: "backups", showAll: true }),
     filters: { customer: "", type: "", query: "" },
@@ -706,6 +812,7 @@ function renderRestoreCalendar(resourceId = "") {
         return;
       }
       ui.restore.runId = record.afterRunId;
+      syncLiveRestoreSteps();
       const defaultRestoreMode = state.current?.[record.resourceId.toLowerCase()]?.status === "missing" ? "create" : "update";
       bundlePanel?.setPlanContext({
         runId: record.afterRunId,
@@ -720,15 +827,21 @@ function renderRestoreCalendar(resourceId = "") {
     },
   });
 }
-function browseBackups(resourceId = "", selectedDate = "", selectedRunId = "") {
+function browseBackups(resourceId = "", selectedDate = "", selectedRunId = "", options = {}) {
   ui.restore = null;
+  ui.restoreStepOverrides = {};
   bundlePreferences = null;
   if (resourceId) ui.restoreTarget = resourceId;
   historyPreferences = { weeks: 53, metric: "backups", showAll: true, selectedDate, selectedRunId,
     activeAction: "", filters: { customer: "", type: "", query: "" } };
   if (historyPanel) { historyPanel.destroy(); historyPanel = null; }
   if (bundlePanel) { bundlePanel.destroy(); bundlePanel = null; }
-  if (location.hash === "#restore") render(); else location.hash = "restore";
+  if (location.hash === "#restore") {
+    render();
+    if (options.scrollToStep) scrollRestoreSectionIntoView(`#restore-step-${options.scrollToStep}`);
+  } else {
+    location.hash = "restore";
+  }
 }
 function renderOperation() {
   const running = ["Queued", "Running"].includes(ui.job?.status);
@@ -1164,8 +1277,12 @@ function healthSignature() {
   return Object.keys(BACKUP_STATUS).map((status) => all.filter((row) => backupHealth(state, row.resource.id).status === status).length).join(",");
 }
 function diffTable(diffs, truncated = false) {
-  const value = (diff, side) => diff[`${side}Present`] ? JSON.stringify(diff[side]) : "필드 없음";
-  return `<div class="table-scroll"><table class="diff-table"><thead><tr><th>속성 경로</th><th>선택한 백업 · 복원 목표</th><th>현재 관측값</th></tr></thead><tbody>${diffs.map((diff) => `<tr><td class="mono">${esc(diff.path)}</td><td class="diff-before mono">${esc(value(diff, "before"))}</td><td class="diff-after mono">${esc(value(diff, "after"))}</td></tr>`).join("")}</tbody></table></div>${truncated ? '<div class="notice warning" data-persist>차이가 많아 처음 200개만 표시합니다. 전체 일치로 해석하지 마세요.</div>' : ""}`;
+  return renderDiffWorkbenchHtml(diffs, {
+    truncated,
+    leftTitle: "선택한 백업 · 복원 목표",
+    rightTitle: "현재 관측값",
+    ariaLabel: "선택한 백업과 현재 관측값의 변경 속성 비교",
+  });
 }
 function policyMatches(resource, policy) {
   const contained = resource.type.startsWith("microsoft.cdn/profiles/") || resource.type.startsWith("microsoft.network/loadbalancers/");
@@ -1304,12 +1421,6 @@ function renderRestore() {
     ) || available[0];
     if (preferred) ui.restoreTarget = preferred.resource.id;
   }
-  const chosen = restoreItem(state, ui.restoreTarget)?.resource.id || "";
-  target.innerHTML = `${restoreHeading()}${restoreTargetPanel()}`;
-  if (!chosen) {
-    return;
-  }
-  renderRestoreCalendar(chosen);
   if (!ui.restore?.bundle && ["Queued", "Running"].includes(ui.job?.status)
       && ["bundle-restore", "bundle-backup"].includes(ui.job?.action)) {
     ui.restore = {
@@ -1317,7 +1428,18 @@ function renderRestore() {
       intent: ui.job.operationMode === "clone" ? "clone" : "restore",
       runId: ui.job.sourceRunId || "current",
     };
+    ui.restoreStepOverrides = {};
   }
+  const chosen = restoreItem(state, ui.restoreTarget)?.resource.id || "";
+  target.innerHTML = `${restoreHeading()}<div class="restore-stepper" id="restore-stepper">${restoreTargetPanel()}</div>`;
+  if (!chosen) {
+    $("#restore-stepper")?.insertAdjacentHTML(
+      "beforeend",
+      `${restoreBackupStepHtml(state, "", null, { expanded: false, esc, icon, timezone: ui.timezone, calendarHtml: "" })}<div id="restore-plan-section" class="restore-plan-steps">${restoreUpcomingStepsHtml(false, { esc, icon })}</div>`,
+    );
+    return;
+  }
+  renderRestoreCalendar(chosen);
   if (ui.restore?.bundle) {
     renderBundleWorkbench(ui.restore.intent || "restore");
   }
@@ -1439,7 +1561,7 @@ async function action(name, target) {
     "storage-refresh", "storage-query-prefix", "storage-dir", "storage-open-dir",
     "storage-toggle-dir", "storage-toggle-row", "storage-clear-search", "storage-inspect-blob",
     "admin-reload", "backup-filter", "recent-day", "browse-backups", "open-resource-picker",
-    "pick-restore-item", "clear-restore", "show-day-changes", "recent-detail", "toggle-scope",
+    "pick-restore-item", "clear-restore", "toggle-restore-step", "show-day-changes", "recent-detail", "toggle-scope",
     "select-resource", "current-only", "restore-status", "restore-logs", "log-tab", "log-detail",
   ]);
   if (ui.loading || (ui.busy && !readOnlyActions.has(name))) {
@@ -1513,6 +1635,7 @@ async function action(name, target) {
     return;
   }
   if (name === "browse-backups") { browseBackups(); return; }
+  if (name === "toggle-restore-step") { toggleLiveRestoreStep(Number(target.dataset.step)); return; }
   if (name === "open-resource-picker") { openRestoreResourcePicker(); return; }
   if (name === "open-policy-scope-picker") { openLivePolicyScopePicker(); return; }
   if (name === "remove-policy-scope") {

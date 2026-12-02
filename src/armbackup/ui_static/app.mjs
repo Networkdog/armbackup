@@ -19,7 +19,12 @@ import { createNotifications } from "./notifications.mjs";
 import { analyzeIssue, copyDiagnosticText, renderIssueDialogHtml } from "./issue-diagnostics.mjs";
 import { initActionTooltips, syncTooltipTarget } from "./action-tooltip.mjs";
 import { initSidebarCollapse } from "./sidebar-collapse.mjs";
-import { backupItems, restoreItem, restorePickerMetaHtml, restoreTargetHtml } from "./restore-target.mjs";
+import {
+  backupItems, formatRestoreBackupSummary, formatRestoreTargetSummary,
+  restoreBackupStepHtml, restoreItem, restorePickerMetaHtml,
+  restoreStepSectionHtml, restoreTargetStepHtml, restoreUpcomingStepsHtml,
+  scrollRestoreSectionIntoView,
+} from "./restore-target.mjs";
 import { openPolicyScopePicker, openResourcePicker, openTargetLocationPicker, pickerTriggerHtml } from "./resource-picker.mjs";
 import { CLONE_NAME_MODES, applySequenceName, azurePortalResourceUrl, nextSequenceToken, stepSequenceToken } from "./bundle-panel.mjs";
 
@@ -196,13 +201,102 @@ function openDemoResourcePicker() {
     returnFocusSelector: '[data-action="open-resource-picker"]',
     helpers: { esc, icon, symbol },
     onSelect: (chosenId) => {
-      browseBackups(chosenId);
+      browseBackups(chosenId, "", "", { scrollToStep: 2 });
     },
   });
 }
+function isDemoStepOpen(stepNum) {
+  const chosen = Boolean(restoreItem(store.state, ui.restoreTarget));
+  const r = ui.restore;
+  const hasIntent = Boolean(r?.resourceId && chosen && r.resourceId.toLowerCase() === ui.restoreTarget.toLowerCase());
+  const hasStage4 = Boolean(hasIntent && (r.plan || r.result || r.busy || r.failed));
+  if (stepNum === 1) return !chosen ? true : Boolean(ui.restoreStepOverrides?.[1]);
+  if (!chosen) return false;
+  if (stepNum === 2) {
+    if (ui.restoreStepOverrides && Object.hasOwn(ui.restoreStepOverrides, 2)) return Boolean(ui.restoreStepOverrides[2]);
+    return !hasIntent;
+  }
+  if (!hasIntent) return false;
+  if (stepNum === 3) {
+    if (ui.restoreStepOverrides && Object.hasOwn(ui.restoreStepOverrides, 3)) return Boolean(ui.restoreStepOverrides[3]);
+    return !hasStage4;
+  }
+  if (stepNum === 4) {
+    if (ui.restoreStepOverrides && Object.hasOwn(ui.restoreStepOverrides, 4)) return Boolean(ui.restoreStepOverrides[4]);
+    return hasStage4;
+  }
+  return false;
+}
+function syncDemoRestoreSteps() {
+  const step1El = $("#restore-step-1");
+  if (step1El) {
+    const info1 = formatRestoreTargetSummary(store.state, ui.restoreTarget, { esc });
+    const open1 = isDemoStepOpen(1);
+    step1El.dataset.stepState = info1.completed ? "completed" : "active";
+    step1El.classList.toggle("is-completed", info1.completed);
+    step1El.classList.toggle("is-active", !info1.completed);
+    step1El.classList.toggle("is-open", open1);
+    step1El.classList.toggle("is-collapsed", !open1);
+    const btn1 = step1El.querySelector("[data-restore-step-toggle='1']");
+    if (btn1) { btn1.disabled = !info1.completed; btn1.setAttribute("aria-expanded", String(open1)); }
+    const num1 = step1El.querySelector(".restore-step-num");
+    if (num1) num1.innerHTML = info1.completed && !open1 ? icon("check") : "01";
+    const sum1 = $("#restore-step-summary-1");
+    if (sum1) { sum1.innerHTML = info1.summaryHtml; sum1.setAttribute("title", info1.summaryText); }
+    const badge1 = step1El.querySelector(".restore-step-meta .side-badge");
+    if (badge1) { badge1.className = `side-badge ${info1.badgeClass}`; badge1.textContent = info1.badgeText; }
+    let actions1 = step1El.querySelector(".restore-step-actions");
+    if (info1.completed && !open1) {
+      if (!actions1) {
+        actions1 = document.createElement("div");
+        actions1.className = "restore-step-actions";
+        const chev = step1El.querySelector(".restore-step-chevron");
+        if (chev) chev.before(actions1);
+        else step1El.querySelector(".restore-step-meta")?.append(actions1);
+      }
+      actions1.innerHTML = `<button class="button small" type="button" data-action="open-resource-picker" ${ui.restore.busy ? "disabled" : ""}>대상 변경</button>`;
+    } else if (actions1) {
+      actions1.remove();
+    }
+    const body1 = $("#restore-step-body-1");
+    if (body1) body1.hidden = !open1;
+  }
+  const step2El = $("#restore-step-2");
+  if (step2El) {
+    const hasIntent = Boolean(ui.restore?.resourceId && ui.restoreTarget && ui.restore.resourceId.toLowerCase() === ui.restoreTarget.toLowerCase());
+    const info2 = formatRestoreBackupSummary(store.state, ui.restoreTarget, hasIntent ? ui.restore : null, { esc, compareFn: compareResource });
+    const open2 = isDemoStepOpen(2);
+    step2El.dataset.stepState = info2.state;
+    step2El.classList.remove("is-completed", "is-active", "is-upcoming");
+    step2El.classList.add(`is-${info2.state}`);
+    step2El.classList.toggle("is-open", open2);
+    step2El.classList.toggle("is-collapsed", !open2);
+    const btn2 = step2El.querySelector("[data-restore-step-toggle='2']");
+    if (btn2) { btn2.disabled = info2.state === "upcoming"; btn2.setAttribute("aria-expanded", String(open2)); }
+    const num2 = step2El.querySelector(".restore-step-num");
+    if (num2) num2.innerHTML = info2.completed && !open2 ? icon("check") : "02";
+    const sum2 = $("#restore-step-summary-2");
+    if (sum2) { sum2.innerHTML = info2.summaryHtml; sum2.setAttribute("title", info2.summaryText); }
+    const badge2 = step2El.querySelector(".restore-step-meta .side-badge");
+    if (badge2) { badge2.className = `side-badge ${info2.badgeClass}`; badge2.textContent = info2.badgeText; }
+    const body2 = $("#restore-step-body-2");
+    if (body2) body2.hidden = !open2;
+    if (open2 && typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => {
+        const scroller = $("#restore-calendar .calendar-scroll");
+        if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+      });
+    }
+  }
+}
 function renderRestoreCalendar(resourceId = "") {
   if (historyPanel) { historyPreferences = historyPanel.snapshot(); historyPanel.destroy(); }
-  $("#main").insertAdjacentHTML("beforeend", '<div id="restore-calendar" class="panel change-history-panel"></div><div id="restore-plan-section"></div>');
+  const stepper = $("#restore-stepper") || $("#main");
+  const hasIntent = Boolean(ui.restore?.resourceId && ui.restore.resourceId.toLowerCase() === resourceId.toLowerCase());
+  stepper.insertAdjacentHTML(
+    "beforeend",
+    `${restoreBackupStepHtml(store.state, resourceId, hasIntent ? ui.restore : null, { expanded: isDemoStepOpen(2), esc, icon, compareFn: compareResource })}<div id="restore-plan-section" class="restore-plan-steps">${hasIntent ? "" : restoreUpcomingStepsHtml(true, { esc, icon })}</div>`,
+  );
   const initial = {
     ...(historyPreferences || { weeks: 53, metric: "backups", showAll: true }),
     filters: { customer: "", type: "", query: "" },
@@ -243,7 +337,9 @@ function renderRestoreCalendar(resourceId = "") {
       if (!ui.restore?.resourceId) return;
       if (!record || !record.restoreAllowed) {
         ui.restore = { resourceId: null, busy: false };
+        if (ui.restoreStepOverrides) delete ui.restoreStepOverrides[2];
         historyPanel?.setActiveAction("");
+        syncDemoRestoreSteps();
         renderRestorePlanSection();
         return;
       }
@@ -255,6 +351,11 @@ function renderRestoreCalendar(resourceId = "") {
         result: null,
         failed: false,
       };
+      if (ui.restoreStepOverrides) {
+        delete ui.restoreStepOverrides[3];
+        delete ui.restoreStepOverrides[4];
+      }
+      syncDemoRestoreSteps();
       renderRestorePlanSection();
     },
     onRestore: (record, intent = "restore") => {
@@ -263,13 +364,19 @@ function renderRestoreCalendar(resourceId = "") {
     },
   });
 }
-function browseBackups(resourceId = "", selectedDate = "", selectedRunId = "") {
+function browseBackups(resourceId = "", selectedDate = "", selectedRunId = "", options = {}) {
   ui.restore = { resourceId: null, busy: false };
+  ui.restoreStepOverrides = {};
   if (resourceId) ui.restoreTarget = resourceId;
   historyPreferences = { weeks: 53, metric: "backups", showAll: true, selectedDate, selectedRunId,
     activeAction: "", filters: { customer: "", type: "", query: "" } };
   if (historyPanel) { historyPanel.destroy(); historyPanel = null; }
-  if (location.hash === "#restore") render(); else location.hash = "restore";
+  if (location.hash === "#restore") {
+    render();
+    if (options.scrollToStep) scrollRestoreSectionIntoView(`#restore-step-${options.scrollToStep}`);
+  } else {
+    location.hash = "restore";
+  }
 }
 
 function renderStatus() {
@@ -283,7 +390,7 @@ function renderStatus() {
     <h1 class="sr-only">백업 현황</h1>
     <section class="panel" aria-labelledby="comparison-title">
       <div class="panel-header"><h2 class="panel-title" id="comparison-title">리소스 형상 비교 <span class="count-pill">${totals.length}개 백업</span></h2><div class="panel-header-actions"><span class="panel-header-note">${icon("clock")}모든 시각 KST · 예시 관측값</span><span class="selection-hint" id="selection-hint">리소스를 선택해 주세요</span><button class="button primary small" type="button" id="restore-selected" data-action="restore-selected" aria-disabled="true" data-tooltip="복원할 백업 항목을 먼저 선택해 주세요.">${icon("restore")}선택 리소스 복원</button></div></div>
-      <div class="toolbar">
+    <div class="toolbar">
         <label class="search-field">${icon("search")}<input type="search" id="resource-search" aria-label="리소스 검색" placeholder="리소스 이름, ID 또는 계층 검색" value="${esc(ui.filters.query)}"></label>
         <select id="status-filter" class="filter-select" aria-label="비교 상태 필터"><option value="all">모든 리소스</option><option value="changed">형상 차이 있음</option><option value="unknown">비교 미확인</option></select>
         <select id="type-filter" class="filter-select" aria-label="리소스 종류 필터"><option value="">모든 리소스 종류</option>${types.map(([type, label]) => `<option value="${esc(type)}" ${ui.filters.type === type ? "selected" : ""}>${esc(label)}</option>`).join("")}</select>
@@ -293,7 +400,7 @@ function renderStatus() {
       <div class="run-strip"><div class="run-meta">${icon("clock")}<span class="run-label">기준 백업</span>
         <select id="baseline-run" class="run-select" aria-label="비교 기준 백업">${store.state.runs.map((item) => `<option value="${esc(item.id)}" ${item.id === ui.runId ? "selected" : ""}>${date(item.capturedAt)} · ${RUN_NAMES[item.kind]} · ${item.snapshots.length}개${item.status !== "Captured" ? " · 불완전" : ""}</option>`).join("")}</select>
         <span class="run-dot"></span><span id="shown-count"></span></div>
-        <label class="check-label"><input type="checkbox" id="target-only" ${ui.filters.targetOnly ? "checked" : ""}>설정한 대상만 보기</label>
+        <label class="check-label"><input type="checkbox" id="target-only" aria-label="설정한 대상만 보기" ${ui.filters.targetOnly ? "checked" : ""}>설정한 대상만 보기</label>
       </div>
       ${run.status !== "Captured" ? `<div class="notice warning">${icon("alert")}불완전한 백업입니다. 동일 여부와 복원 가능 상태를 확정하지 않습니다.</div>` : ""}
       <div class="tree-area" id="tree-area"><aside class="tree-pane" id="tree-pane" aria-label="리소스 계층"></aside>
@@ -568,7 +675,7 @@ function renderSettings() {
   $("#main").innerHTML = `
     <h1 class="sr-only">백업 대상 설정</h1>
     <div class="settings-layout"><div class="settings-sections">
-      <section class="panel" aria-labelledby="types-title"><div class="panel-header"><h2 class="panel-title" id="types-title"><span class="section-number">01</span>수집할 리소스 종류</h2><label class="check-label"><input type="checkbox" id="all-types" ${types.every(([type]) => ui.settings.types.includes(type)) ? "checked" : ""}>전체 선택</label></div><div class="panel-body"><div class="type-grid">${typeCards}</div>${legacyPolicyTypes(ui.settings.types).length ? '<p class="small-text" role="alert">기존 정책은 보존했습니다. 공식 종류를 선택한 뒤 저장하세요.</p>' : ""}</div></section>
+      <section class="panel" aria-labelledby="types-title"><div class="panel-header"><h2 class="panel-title" id="types-title"><span class="section-number">01</span>수집할 리소스 종류</h2><label class="check-label"><input type="checkbox" id="all-types" aria-label="수집할 리소스 종류 전체 선택" ${types.every(([type]) => ui.settings.types.includes(type)) ? "checked" : ""}>전체 선택</label></div><div class="panel-body"><div class="type-grid">${typeCards}</div>${legacyPolicyTypes(ui.settings.types).length ? '<p class="small-text" role="alert">기존 정책은 보존했습니다. 공식 종류를 선택한 뒤 저장하세요.</p>' : ""}</div></section>
       <section class="panel" aria-labelledby="tags-title"><div class="panel-header"><h2 class="panel-title" id="tags-title"><span class="section-number">02</span>태그 조건</h2><span class="panel-header-note">모두 만족 · AND</span></div><div class="panel-body">
         ${ui.settings.tags.length ? ui.settings.tags.map((rule, index) => `<div class="tag-rule"><input type="text" data-tag-index="${index}" data-tag-field="key" aria-label="태그 ${index + 1} 이름" placeholder="태그 이름" value="${esc(rule.key)}"><select data-tag-index="${index}" data-tag-field="operator" aria-label="태그 ${index + 1} 연산자"><option value="equals" ${rule.operator === "equals" ? "selected" : ""}>같음 =</option><option value="exists" ${rule.operator === "exists" ? "selected" : ""}>키 있음</option></select><input type="text" data-tag-index="${index}" data-tag-field="value" aria-label="태그 ${index + 1} 값" placeholder="태그 값" value="${esc(rule.value)}" ${rule.operator === "exists" ? "disabled" : ""}><button class="icon-button" data-action="remove-tag" data-index="${index}" aria-label="태그 조건 ${index + 1} 삭제">${icon("close")}</button></div>`).join("") : ""}
         <button class="button small" data-action="add-tag">${icon("plus")}태그 조건 추가</button>
@@ -637,35 +744,66 @@ function startRestore(id, runId = ui.runId, fromCalendar = false, intent = "rest
     failed: false,
   };
   ui.restoreTarget = resource.id;
+  ui.restoreStepOverrides = {};
   if (location.hash === "#restore" && $("#restore-plan-section")) {
     historyPanel?.setActiveAction(intent);
+    syncDemoRestoreSteps();
     renderRestorePlanSection();
-    $("#restore-plan-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    scrollRestoreSectionIntoView("#restore-step-3, #restore-plan-section");
     return;
   }
   if (location.hash === "#restore") renderRestore();
   else location.hash = "restore";
 }
 function restoreTargetPanel() {
-  return restoreTargetHtml(store.state, ui.restoreTarget, { esc, icon, relativeTime, symbol, busy: ui.restore.busy });
+  return restoreTargetStepHtml(store.state, ui.restoreTarget, {
+    expanded: isDemoStepOpen(1), esc, icon, relativeTime, symbol, busy: ui.restore.busy,
+  });
+}
+function demoOptionsSummary(r, resource, group, subScope) {
+  const hasStage4 = Boolean(r.plan || r.result || r.busy || r.failed);
+  const isClone = r.intent === "clone";
+  if (isClone) {
+    const locText = `${subScope ? `${subScope.name} / ` : ""}${group?.name || "현재 RG"}`;
+    const nameMode = CLONE_NAME_MODES.includes(r.nameMode) ? r.nameMode : "prefix";
+    const namingText = nameMode === "suffix"
+      ? `접미사 "${r.cloneSuffix || "원본 유지"}"`
+      : nameMode === "sequence"
+        ? `일련 번호 "${r.cloneSequence || "자동"}"`
+        : nameMode === "direct"
+          ? `직접 지정 "${r.name}"`
+          : `접두사 "${r.clonePrefix || "원본 유지"}"`;
+    const summaryText = `${locText} · ${namingText} → ${r.name}`;
+    return {
+      state: hasStage4 ? "completed" : "active",
+      badgeText: hasStage4 ? "선택 완료" : "진행 중",
+      badgeClass: hasStage4 ? "verified" : "step-current",
+      summaryText,
+      summaryHtml: `<strong>${esc(locText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(namingText)}</span><span class="step-summary-sep" aria-hidden="true">→</span><strong>${esc(r.name)}</strong>`,
+    };
+  }
+  const observed = store.state.current[resource.id.toLowerCase()];
+  const modeText = observed?.status === "present" ? "기존 설정 업데이트" : "삭제 리소스 재생성";
+  const summaryText = `${modeText} · 예시 안전 백업 후 적용`;
+  return {
+    state: hasStage4 ? "completed" : "active",
+    badgeText: hasStage4 ? "선택 완료" : "진행 중",
+    badgeClass: hasStage4 ? "verified" : "step-current",
+    summaryText,
+    summaryHtml: `<strong>${esc(modeText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>예시 안전 백업 후 적용</span>`,
+  };
 }
 function renderRestorePlanSection() {
   const target = $("#restore-plan-section");
   if (!target) return;
   const r = ui.restore;
   if (!r?.resourceId) {
-    target.replaceChildren();
+    target.innerHTML = restoreUpcomingStepsHtml(Boolean(ui.restoreTarget), { esc, icon });
     return;
   }
   const resource = store.state.resources.find((item) => item.id.toLowerCase() === r.resourceId.toLowerCase());
   if (!resource) {
-    target.replaceChildren();
-    return;
-  }
-  if (r.result) { renderRestoreResult(target); return; }
-  if (r.busy) { renderExecution(target); return; }
-  if (r.failed) {
-    target.innerHTML = `<section class="panel restore-plan-panel"><div class="panel-body"><div class="notice error" data-persist>${icon("alert")}예시 작업을 완료하지 못했습니다. ${esc(r.error)}</div><p class="small-text muted">저장된 안전 백업은 삭제하지 않습니다. 데이터를 다시 확인한 뒤 계획을 새로 검토해 주세요.</p></div><div class="wizard-actions"><a class="button" href="#logs">예시 로그 보기</a><button class="button primary" data-action="retry-restore-review">계획 다시 검토</button></div></section>`;
+    target.innerHTML = restoreUpcomingStepsHtml(false, { esc, icon });
     return;
   }
   const isClone = r.intent === "clone";
@@ -708,6 +846,9 @@ function renderRestorePlanSection() {
           ? `<div class="field"><label for="demo-clone-sequence" class="field-label">일련 번호</label><div class="sequence-input-row"><button type="button" class="button small seq-step-btn" data-action="demo-seq-step" data-step="-1" aria-label="일련 번호 1 감소">−</button><input type="text" id="demo-clone-sequence" inputmode="numeric" maxlength="8" value="${esc(r.cloneSequence ?? "")}" placeholder="예: 02, 001" autocomplete="off"><button type="button" class="button small seq-step-btn" data-action="demo-seq-step" data-step="1" aria-label="일련 번호 1 증가">+</button></div><small class="field-hint">원본 이름 끝의 번호(예: -01)를 바꾸거나, 번호가 없으면 뒤에 붙입니다.</small></div>`
           : `<label class="field"><span class="field-label">새 리소스 이름 (${esc(resource.name)})</span><input type="text" id="target-name" value="${esc(r.directName ?? r.name)}" maxlength="63" placeholder="${esc(`${resource.name}-copy`)}" autocomplete="off"></label>`
   );
+  const step3Expanded = isDemoStepOpen(3);
+  const step4Expanded = isDemoStepOpen(4);
+  const step3ReviewBar = `<div class="step-review-bar" id="demo-step3-review-bar" ${plan || step4Expanded || r.busy || r.result || r.failed ? "hidden" : ""}><span class="step-review-hint">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 옵션 지정을 마쳤다면 계획을 생성하세요." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</span><div class="step-review-cta"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button></div></div>`;
   const settingsBodyHtml = isClone
     ? `<div class="field"><span class="field-label">대상 구독 · 리소스 그룹</span>${cloneTargetBar}</div>
       <div class="clone-naming-block">
@@ -716,42 +857,74 @@ function renderRestorePlanSection() {
       </div>
       <small class="field-hint mono" id="target-id-preview"></small>`
     : `<p class="plan-draft-note">${canUpdate ? "예시 프리뷰 모드입니다. 실환경에서는 연결 리소스 동반 복원과 불변 속성 처리 방식도 여기에서 선택할 수 있습니다." : "현재 부재가 확인된 예시 리소스를 원래 위치·이름으로 재생성합니다."}</p>`;
-  const planBodyHtml = plan
-    ? `<div class="bundle-plan">
+  const planBodyHtml = r.result
+    ? renderRestoreResultHtml()
+    : r.busy
+      ? renderExecutionHtml()
+      : r.failed
+        ? `<div class="notice error" data-persist>${icon("alert")}예시 작업을 완료하지 못했습니다. ${esc(r.error)}</div><p class="small-text muted">저장된 안전 백업은 삭제하지 않습니다. 데이터를 다시 확인한 뒤 계획을 새로 검토해 주세요.</p><div class="wizard-actions"><a class="button" href="#logs">예시 로그 보기</a><button class="button primary" data-action="retry-restore-review">계획 다시 검토</button></div>`
+        : plan
+          ? `<div class="bundle-plan">
         <ol class="plan-action-list"><li><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></li></ol>
         <p class="small-text muted">대상 ID: <code class="mono">${esc(plan.targetId)}</code> (실제 Azure 미호출 · 브라우저 예시)</p>
         ${isClone ? "" : `<label class="check-label"><input type="checkbox" id="restore-confirm" ${r.confirmed ? "checked" : ""}>예시 안전 백업 보관 후 예시 데이터를 복원합니다.</label>`}
         <div class="plan-execute-row"><button class="button primary" type="button" id="execute-restore" data-action="execute-restore" ${isClone || r.confirmed ? "" : "disabled"}>${icon(isClone ? "layers" : "restore")}${isClone ? "예시 복제 실행" : "안전 백업 후 예시 복원"}</button><button class="button ghost small" type="button" data-action="restore-next">${icon("refresh")}다시 검토</button></div>
       </div>`
-    : `<div class="plan-draft">
+          : `<div class="plan-draft">
         <ol class="plan-preview-list" aria-label="${isClone ? "생성될 복제 리소스 목록" : "복원 적용 대상 목록"}">
           <li><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span><span class="relation-label">${isClone ? "주 리소스" : (canUpdate ? "기존 설정 업데이트" : "삭제 리소스 재생성")}</span></li>
         </ol>
         <p class="plan-draft-note">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 실환경에서는 전용 공용 IP 동반 생성과 고유 DNS·사설 IP 자동 보정이 함께 적용됩니다." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</p>
         <div class="plan-review-trigger"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button></div>
       </div>`;
+  const optInfo = demoOptionsSummary(r, resource, group, subScope);
+  const planState = r.result ? "completed" : (r.busy || r.failed || plan) ? "active" : "upcoming";
+  const planBadgeText = r.result ? "실행 완료" : r.busy ? "실행 중" : r.failed ? "실패" : plan ? "검토 완료" : "검토 전";
+  const planBadgeClass = r.result || plan ? "verified" : r.failed ? "status-critical" : r.busy ? "step-current" : "unverified";
+  const planSummaryText = r.result
+    ? `예시 ${isClone ? "복제" : "복원"} 완료 · ${r.result.targetId.split("/").at(-1)}`
+    : r.busy
+      ? `예시 ${isClone ? "복제" : "복원"} 진행 중`
+      : r.failed
+        ? "예시 실행 오류 · 다시 검토 필요"
+        : plan
+          ? `1개 리소스 ${isClone ? "생성" : "적용"} · ${r.name}`
+          : `1개 리소스 ${isClone ? "예정" : "대상"} · 3단계 옵션 확인 후 계획 생성`;
+  const step3Html = restoreStepSectionHtml({
+    step: 3,
+    title: isClone ? "복제 옵션 지정" : "복원 옵션 지정",
+    ariaLabel: isClone ? "복제 설정" : "복원 설정",
+    state: optInfo.state,
+    expanded: step3Expanded,
+    canToggle: !r.busy,
+    summaryHtml: optInfo.summaryHtml,
+    summaryTitle: optInfo.summaryText,
+    badgeText: optInfo.badgeText,
+    badgeClass: optInfo.badgeClass,
+    extraClass: "restore-plan-panel restore-settings-pane",
+    bodyHtml: `<div class="panel-body restore-plan-body"><div class="bundle-review">${settingsBodyHtml}${step3ReviewBar}</div></div>`,
+  }, { esc, icon });
+  const step4Html = restoreStepSectionHtml({
+    step: 4,
+    title: isClone ? "복제 계획 검토" : "복원 계획 검토",
+    ariaLabel: isClone ? "복제 계획" : "복원 계획",
+    state: planState,
+    expanded: step4Expanded,
+    canToggle: !r.busy,
+    summaryHtml: `<strong>${esc(planSummaryText)}</strong>`,
+    summaryTitle: planSummaryText,
+    badgeText: planBadgeText,
+    badgeClass: planBadgeClass,
+    extraClass: "restore-plan-panel restore-plan-pane",
+    bodyHtml: `<div class="panel-body restore-plan-body">${planBodyHtml}</div>`,
+  }, { esc, icon });
   target.innerHTML = `<div class="restore-plan-workspace">
-    <div class="restore-plan-split">
-      <section class="panel restore-plan-panel restore-settings-pane" aria-label="${isClone ? "복제 설정" : "복원 설정"}">
-        <div class="panel-header">
-          <h2 class="panel-title">${icon(isClone ? "layers" : "restore")}${isClone ? "복제 설정" : "복원 설정"} <span class="count-pill">예시</span></h2>
-        </div>
-        <div class="panel-body restore-plan-body">
-          <div class="bundle-review">${settingsBodyHtml}</div>
-        </div>
-      </section>
-      <section class="panel restore-plan-panel restore-plan-pane" aria-label="${isClone ? "복제 계획" : "복원 계획"}">
-        <div class="panel-header">
-          <h2 class="panel-title">${icon("shield")}${isClone ? "복제 계획" : "복원 계획"} <span class="count-pill">1개 리소스 ${isClone ? "생성" : "적용"}</span></h2>
-          <div class="panel-header-actions"><span class="side-badge ${plan ? "verified" : "unverified"}">${plan ? "검토 완료" : "검토 전"}</span></div>
-        </div>
-        <div class="panel-body restore-plan-body">
-          ${planBodyHtml}
-        </div>
-      </section>
+    <div class="restore-plan-steps-stack">
+      ${step3Html}
+      ${step4Html}
     </div>
   </div>`;
-  if (isClone) updateTargetPreview();
+  if (isClone && step3Expanded) updateTargetPreview();
 }
 function renderRestore() {
   if (historyPanel) { historyPreferences = historyPanel.snapshot(); historyPanel.destroy(); historyPanel = null; }
@@ -763,8 +936,12 @@ function renderRestore() {
     if (preferred) ui.restoreTarget = preferred.resource.id;
   }
   const chosen = restoreItem(store.state, ui.restoreTarget)?.resource.id || "";
-  $("#main").innerHTML = `${restoreHeading()}${restoreTargetPanel()}`;
+  $("#main").innerHTML = `${restoreHeading()}<div class="restore-stepper" id="restore-stepper">${restoreTargetPanel()}</div>`;
   if (!chosen) {
+    $("#restore-stepper")?.insertAdjacentHTML(
+      "beforeend",
+      `${restoreBackupStepHtml(store.state, "", null, { expanded: false, esc, icon, compareFn: compareResource, calendarHtml: "" })}<div id="restore-plan-section" class="restore-plan-steps">${restoreUpcomingStepsHtml(false, { esc, icon })}</div>`,
+    );
     return;
   }
   renderRestoreCalendar(chosen);
@@ -775,29 +952,31 @@ function renderRestore() {
 function updateTargetPreview() {
   const previewName = $("[data-demo-target-name]");
   if (previewName) previewName.textContent = ui.restore.name || "—";
+  const targetIdEl = $("#target-id-preview");
+  if (!targetIdEl) return;
   try {
     const resource = store.state.resources.find((item) => item.id === ui.restore.resourceId);
-    $("#target-id-preview").textContent = makeTargetId(store.state, resource, ui.restore.groupId, ui.restore.name);
+    targetIdEl.textContent = makeTargetId(store.state, resource, ui.restore.groupId, ui.restore.name);
   } catch (error) {
     if (!(error instanceof DemoError)) throw error;
-    $("#target-id-preview").textContent = error.message;
+    targetIdEl.textContent = error.message;
   }
 }
-function renderExecution(target) {
+function renderExecutionHtml() {
   const phase = ui.restore.phase;
   const isClone = ui.restore.intent === "clone";
   const index = { checking: 0, safety: 1, applied: 2 }[phase] ?? 0;
-  target.innerHTML = `<section class="panel restore-plan-panel"><div class="panel-header"><h2 class="panel-title">예시 ${isClone ? "복제" : "복원"}를 진행하고 있습니다</h2></div><div class="panel-body"><div class="execution-list" role="status" aria-live="polite">${["현재 상태와 계획 재확인", "적용 전 안전 백업 보관", "예시 형상 적용 및 사후 비교"].map((label, step) => `<div class="execution-item ${step < index ? "complete" : step === index ? "running" : ""}">${step < index ? icon("check") : step === index ? '<span class="spinner"></span>' : icon("clock")}<span>${label}${step < index ? " · 완료" : ""}</span></div>`).join("")}</div></div></section>`;
+  return `<h3 class="panel-title">예시 ${isClone ? "복제" : "복원"}를 진행하고 있습니다</h3><div class="execution-list" role="status" aria-live="polite">${["현재 상태와 계획 재확인", "적용 전 안전 백업 보관", "예시 형상 적용 및 사후 비교"].map((label, step) => `<div class="execution-item ${step < index ? "complete" : step === index ? "running" : ""}">${step < index ? icon("check") : step === index ? '<span class="spinner"></span>' : icon("clock")}<span>${label}${step < index ? " · 완료" : ""}</span></div>`).join("")}</div>`;
 }
-function renderRestoreResult(target) {
+function renderRestoreResultHtml() {
   const result = ui.restore.result;
   const isClone = ui.restore.intent === "clone";
   const safety = store.state.runs.find((run) => run.id === result.safetyId);
   const portalUrl = azurePortalResourceUrl(result.targetId);
   const targetName = String(result.targetId || "").split("/").at(-1) || result.targetId;
-  target.innerHTML = `<section class="panel restore-plan-panel"><div class="panel-body"><div class="result-header"><span class="result-icon">${icon("check")}</span><div><h2>예시 ${isClone ? "복제" : "복원"}를 완료했습니다</h2><p>안전 백업을 먼저 저장하고, 예시 형상 적용 후 일치를 확인했습니다.</p></div></div>
-    <dl class="result-meta"><div><dt>실행 방식</dt><dd>${isClone ? "예시 독립 설정 복제" : (result.mode === "create" ? "예시 부재 재생성" : "예시 기존 업데이트")}</dd></div><div><dt>안전 백업</dt><dd>${date(safety.capturedAt)} KST · 형상 ${safety.snapshots.length}개 · 부재 기록 ${safety.absences.length}개<code class="resource-id">${esc(result.safetyId)}</code></dd></div><div><dt>적용 대상</dt><dd class="mono">${esc(result.targetId)}</dd></div><div><dt>보관 위치</dt><dd>이 브라우저의 localStorage · 실제 Blob·Log Analytics 미연결</dd></div></dl></div>
-    <div class="wizard-actions">${portalUrl ? `<a class="button portal-link" href="${esc(portalUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(`${result.targetId} (실환경에서는 해당 Azure 포털 리소스 화면으로 이동합니다)`)}">${icon("external")}Azure 포털에서 열기 · ${esc(targetName)}</a>` : ""}<button class="button" data-action="restore-view-logs">${icon("logs")}처리 로그 보기</button><button class="button primary" data-action="restore-view-status">형상 비교로 돌아가기 ${icon("arrow")}</button></div></section>`;
+  return `<div class="result-header"><span class="result-icon">${icon("check")}</span><div><h3>예시 ${isClone ? "복제" : "복원"}를 완료했습니다</h3><p>안전 백업을 먼저 저장하고, 예시 형상 적용 후 일치를 확인했습니다.</p></div></div>
+    <dl class="result-meta"><div><dt>실행 방식</dt><dd>${isClone ? "예시 독립 설정 복제" : (result.mode === "create" ? "예시 부재 재생성" : "예시 기존 업데이트")}</dd></div><div><dt>안전 백업</dt><dd>${date(safety.capturedAt)} KST · 형상 ${safety.snapshots.length}개 · 부재 기록 ${safety.absences.length}개<code class="resource-id">${esc(result.safetyId)}</code></dd></div><div><dt>적용 대상</dt><dd class="mono">${esc(result.targetId)}</dd></div><div><dt>보관 위치</dt><dd>이 브라우저의 localStorage · 실제 Blob·Log Analytics 미연결</dd></div></dl>
+    <div class="wizard-actions">${portalUrl ? `<a class="button portal-link" href="${esc(portalUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(`${result.targetId} (실환경에서는 해당 Azure 포털 리소스 화면으로 이동합니다)`)}">${icon("external")}Azure 포털에서 열기 · ${esc(targetName)}</a>` : ""}<button class="button" data-action="restore-view-logs">${icon("logs")}처리 로그 보기</button><button class="button primary" data-action="restore-view-status">형상 비교로 돌아가기 ${icon("arrow")}</button></div>`;
 }
 
 function renderLogs() {
@@ -957,6 +1136,18 @@ async function handleAction(action, target) {
   if (action === "open-resource-picker" || action === "pick-restore-resource" || action === "clear-restore") {
     openDemoResourcePicker();
   }
+  if (action === "toggle-restore-step") {
+    const stepNum = Number(target.dataset.step);
+    ui.restoreStepOverrides ||= {};
+    const nextOpen = !isDemoStepOpen(stepNum);
+    ui.restoreStepOverrides[stepNum] = nextOpen;
+    if (stepNum === 4 && nextOpen && !ui.restore?.plan) ui.restoreStepOverrides[3] = false;
+    if (stepNum === 1 || stepNum === 2) syncDemoRestoreSteps();
+    else renderRestorePlanSection();
+    $(`[data-restore-step-toggle="${stepNum}"]`)?.focus({ preventScroll: true });
+    if (nextOpen) scrollRestoreSectionIntoView(`#restore-step-${stepNum}`);
+    return;
+  }
   if (action === "open-policy-scope-picker") {
     openDemoPolicyScopePicker();
   }
@@ -1000,15 +1191,33 @@ async function handleAction(action, target) {
     const r = ui.restore;
     r.plan = prepareRestore(store.state, { resourceId: r.resourceId, runId: r.runId, mode: r.mode, groupId: r.groupId, name: r.name });
     r.confirmed = false;
+    if (ui.restoreStepOverrides) {
+      delete ui.restoreStepOverrides[3];
+      delete ui.restoreStepOverrides[4];
+    }
     renderRestorePlanSection();
+    scrollRestoreSectionIntoView("#restore-step-4");
   }
-  if (action === "retry-restore-review") { ui.restore.failed = false; ui.restore.plan = null; ui.restore.confirmed = false; renderRestorePlanSection(); }
+  if (action === "retry-restore-review") {
+    ui.restore.failed = false;
+    ui.restore.plan = null;
+    ui.restore.confirmed = false;
+    if (ui.restoreStepOverrides) {
+      delete ui.restoreStepOverrides[3];
+      delete ui.restoreStepOverrides[4];
+    }
+    renderRestorePlanSection();
+    scrollRestoreSectionIntoView("#restore-step-3");
+  }
   if (action === "execute-restore") {
     const r = ui.restore;
     const isClone = r.intent === "clone";
     if ((!isClone && !r.confirmed) || !r.plan) throw new DemoError("계획 검토 및 최종 확인이 필요합니다.");
     r.busy = true; r.phase = "checking";
-    if (ui.page === "restore") renderRestorePlanSection();
+    if (ui.page === "restore") {
+      renderRestorePlanSection();
+      scrollRestoreSectionIntoView("#restore-step-4");
+    }
     notifier.notify({ key: "demo-job", level: "progress", message: `예시 ${isClone ? "복제" : "복원"} 진행 중 · 메뉴를 이동해도 백그라운드에서 완료됩니다.` });
     try {
       r.result = await executeRestore(store, r.plan, async (phase) => {
@@ -1120,8 +1329,23 @@ $("#main").addEventListener("input", (event) => {
     ui.restore[cloneField] = target.value;
     const resource = store.state.resources.find((item) => item.id === ui.restore.resourceId);
     ui.restore.name = computeDemoCloneName(ui.restore, resource);
-    if (ui.restore.plan) { ui.restore.plan = null; renderRestorePlanSection(); $(`#${target.id}`)?.focus(); }
-    else updateTargetPreview();
+    if (ui.restore.plan) {
+      ui.restore.plan = null;
+      if (ui.restoreStepOverrides) {
+        delete ui.restoreStepOverrides[3];
+        delete ui.restoreStepOverrides[4];
+      }
+      renderRestorePlanSection();
+      $(`#${target.id}`)?.focus();
+    } else {
+      updateTargetPreview();
+      const groups = store.state.scopes.filter((scope) => scope.kind === "resourceGroup");
+      const group = groups.find((scope) => scope.id === ui.restore.groupId);
+      const subScope = store.state.scopes.find((scope) => scope.kind === "subscription" && scope.id === group?.parentId);
+      const optInfo = demoOptionsSummary(ui.restore, resource, group, subScope);
+      const sum3 = $("#restore-step-summary-3");
+      if (sum3) { sum3.innerHTML = optInfo.summaryHtml; sum3.setAttribute("title", optInfo.summaryText); }
+    }
   }
 });
 $("#main").addEventListener("submit", (event) => {

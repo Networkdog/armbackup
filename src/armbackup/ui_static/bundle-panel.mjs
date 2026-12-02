@@ -12,6 +12,10 @@ import {
   pickerTriggerHtml,
   resourceHierarchy,
 } from "./resource-picker.mjs";
+import {
+  restoreStepSectionHtml,
+  scrollRestoreSectionIntoView,
+} from "./restore-target.mjs";
 
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
@@ -796,8 +800,14 @@ export class BundlePanel {
   }
 
   setActiveJob(job) {
+    const wasRunning = this.isJobRunning();
     this.activeJob = job && ["Queued", "Running"].includes(job.status) ? job : null;
     if (!this.alive || !this.graph) return;
+    if (this.embedded && wasRunning !== this.isJobRunning()) {
+      if (this.model.stepOverrides) delete this.model.stepOverrides;
+      this.render();
+      return;
+    }
     const existing = this.root?.querySelector?.(".bundle-progress");
     const html = this.activeJobView();
     if (existing && html) {
@@ -805,7 +815,7 @@ export class BundlePanel {
     } else if (existing && !html) {
       existing.remove();
     } else if (!existing && html) {
-      const workspace = this.root?.querySelector?.(".restore-plan-workspace") || this.root;
+      const workspace = this.root?.querySelector?.("#restore-step-body-4") || this.root?.querySelector?.(".restore-plan-workspace") || this.root;
       workspace?.insertAdjacentHTML?.("afterbegin", html);
     }
     this.updateGates();
@@ -935,7 +945,25 @@ export class BundlePanel {
 
   snapshot() { return this.model; }
   destroy() { this.alive = false; this.generation++; this.controller.abort(); if (!this.mutating) this.model.busy = false; }
-  invalidate() { this.model.plan = null; this.model.approved = false; this.model.confirmGroup = ""; }
+  invalidate() {
+    this.model.plan = null;
+    this.model.approved = false;
+    this.model.confirmGroup = "";
+    if (this.model.stepOverrides) delete this.model.stepOverrides;
+  }
+  hasStage4Output() {
+    return Boolean(this.model?.plan || this.model?.result || this.isJobRunning());
+  }
+  isStep3Expanded() {
+    const ov = this.model?.stepOverrides;
+    if (ov && Object.hasOwn(ov, 3)) return Boolean(ov[3]);
+    return !this.hasStage4Output();
+  }
+  isStep4Expanded() {
+    const ov = this.model?.stepOverrides;
+    if (ov && Object.hasOwn(ov, 4)) return Boolean(ov[4]);
+    return this.hasStage4Output();
+  }
   error(error) {
     if (!this.alive) return;
     this.model.error = error instanceof Error ? error.message : "응답을 확인하지 못했습니다.";
@@ -1237,6 +1265,101 @@ export class BundlePanel {
     this.updateGates();
   }
 
+  optionsSummaryInfo() {
+    const m = this.model;
+    const isClone = m.mode === "clone";
+    const { topChosen } = this.relatedContext();
+    const deferredCount = Object.values(m.deferredPortal || {}).filter(Boolean).length;
+    const completed = this.hasStage4Output();
+    if (isClone) {
+      const { sourceRg, effectiveRegion, subLabel } = this.targetContextInfo();
+      const rgLabel = m.targetGroup || sourceRg || "현재 RG";
+      const locSuffix = effectiveRegion ? ` (${effectiveRegion})` : "";
+      const targetText = `${this.isCrossSubscription() ? `${subLabel} / ` : ""}${rgLabel}${locSuffix}`;
+      const nameMode = CLONE_NAME_MODES.includes(m.cloneNameMode) ? m.cloneNameMode : "prefix";
+      const namingText = nameMode === "suffix"
+        ? `접미사 "${m.cloneSuffix || "원본 유지"}"`
+        : nameMode === "sequence"
+          ? `일련 번호 "${m.cloneSequence || "자동"}"`
+          : nameMode === "direct"
+            ? "이름 직접 지정"
+            : `접두사 "${m.clonePrefix || "원본 유지"}"`;
+      const countText = `대상 ${topChosen.length}개${deferredCount ? ` · 포털 후속 ${deferredCount}건` : ""}`;
+      const summaryText = `${targetText} · ${namingText} · ${countText}`;
+      return {
+        completed,
+        state: completed ? "completed" : "active",
+        summaryText,
+        summaryHtml: `<strong>${esc(targetText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(namingText)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(countText)}</span>`,
+        badgeText: completed ? "선택 완료" : "진행 중",
+        badgeClass: completed ? "verified" : "step-current",
+      };
+    }
+    const modeText = m.mode === "create" ? "부재 리소스 재생성" : "기존 설정 업데이트";
+    const countText = `대상 ${topChosen.length}개${deferredCount ? ` · 포털 후속 ${deferredCount}건` : " · 안전 백업 후 적용"}`;
+    const summaryText = `${modeText} · ${countText}`;
+    return {
+      completed,
+      state: completed ? "completed" : "active",
+      summaryText,
+      summaryHtml: `<strong>${esc(modeText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(countText)}</span>`,
+      badgeText: completed ? "선택 완료" : "진행 중",
+      badgeClass: completed ? "verified" : "step-current",
+    };
+  }
+
+  planSummaryInfo() {
+    const m = this.model, plan = m.plan;
+    const isClone = m.mode === "clone";
+    const { topChosen } = this.relatedContext();
+    if (this.isJobRunning()) {
+      const job = this.activeJob;
+      const total = Number(job.totalCount) || (job.steps?.length || 1);
+      const done = Array.isArray(job.appliedResources) ? job.appliedResources.length : (Number(job.completedCount) || 0);
+      const summaryText = `서버 백그라운드 실행 중 (${done}/${total})`;
+      return {
+        state: "active",
+        badgeText: "실행 중",
+        badgeClass: "verified",
+        summaryText,
+        summaryHtml: `<strong>${esc(summaryText)}</strong>`,
+      };
+    }
+    if (m.result) {
+      const rCount = Array.isArray(m.result.resourceIds) ? m.result.resourceIds.length : topChosen.length;
+      const summaryText = `${isClone ? "복제" : "복원"} 완료 · 리소스 ${rCount}개 반영됨`;
+      return {
+        state: "completed",
+        badgeText: "실행 완료",
+        badgeClass: "verified",
+        summaryText,
+        summaryHtml: `<strong>${esc(summaryText)}</strong>`,
+      };
+    }
+    if (plan) {
+      const countLabel = `${plan.actions.length}개 리소스 ${isClone ? "생성" : "적용"}`;
+      const agentLabel = plan.agentPlan?.foundryConfigured ? `Foundry Agent (${plan.agentPlan.model || "gpt-4.1"})` : "";
+      const expiryLabel = `유효 ${this.time(plan.expiresAt)}`;
+      const summaryText = [countLabel, agentLabel, expiryLabel].filter(Boolean).join(" · ");
+      return {
+        state: "active",
+        badgeText: "검토 완료",
+        badgeClass: "verified",
+        summaryText,
+        summaryHtml: `<strong>${esc(countLabel)}</strong>${agentLabel ? `<span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(agentLabel)}</span>` : ""}<span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(expiryLabel)}</span>`,
+      };
+    }
+    const countLabel = `${topChosen.length}개 리소스 ${isClone ? "예정" : "대상"}`;
+    const hintText = "3단계 옵션 확인 후 계획을 생성하세요";
+    return {
+      state: "upcoming",
+      badgeText: "검토 전",
+      badgeClass: "unverified",
+      summaryText: `${countLabel} · ${hintText}`,
+      summaryHtml: `<span>${esc(countLabel)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(hintText)}</span>`,
+    };
+  }
+
   renderEmbedded() {
     const m = this.model, graph = this.graph;
     const isClone = m.mode === "clone";
@@ -1244,23 +1367,43 @@ export class BundlePanel {
     const locked = (m.busy || this.isJobRunning()) ? "disabled" : "";
     const gatewayNode = chosen.find((node) => node.resourceType === "microsoft.network/applicationgateways");
     const gatewayPresent = gatewayNode ? this.state.current?.[key(gatewayNode.id)]?.status : "";
+    const optInfo = this.optionsSummaryInfo();
+    const planInfo = this.planSummaryInfo();
+    const step3Expanded = this.isStep3Expanded();
+    const step4Expanded = this.isStep4Expanded();
+    const diagActionHtml = gatewayNode && !isClone && step3Expanded
+      ? `<button type="button" class="button small" data-bundle="diagnose" data-id="${esc(gatewayNode.id)}" ${m.busy || this.isJobRunning() || gatewayPresent !== "present" ? "disabled" : ""}>${icon("pulse")}백엔드 · WAF 진단</button>`
+      : "";
+    const step3ReviewBar = `<div class="step-review-bar" id="step3-review-bar" ${m.plan || step4Expanded || this.isJobRunning() || m.result ? "hidden" : ""}><span class="step-review-hint">${isClone ? "원본은 변경하지 않습니다. 옵션 지정을 마쳤다면 복제 계획을 생성하세요." : "적용 직전 현재 형상을 안전 백업으로 먼저 보관합니다. 옵션을 확인한 뒤 복원 계획을 생성하세요."}</span><div class="step-review-cta"><button class="button primary" type="button" data-bundle="review" ${locked}>${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button><small class="field-hint" data-gate="review" role="status"></small></div></div>`;
+    const step3Html = restoreStepSectionHtml({
+      step: 3,
+      title: isClone ? "복제 옵션 지정" : "복원 옵션 지정",
+      ariaLabel: isClone ? "복제 설정" : "복원 설정",
+      state: optInfo.state,
+      expanded: step3Expanded,
+      canToggle: true,
+      summaryHtml: optInfo.summaryHtml,
+      summaryTitle: optInfo.summaryText,
+      badgeText: optInfo.badgeText,
+      badgeClass: optInfo.badgeClass,
+      headerActionsHtml: diagActionHtml,
+      extraClass: "restore-plan-panel restore-settings-pane",
+      bodyHtml: `<div class="panel-body restore-plan-body"><div class="bundle-review">${this.settingsFormHtml(locked)}${step3ReviewBar}</div></div>`,
+    }, { esc, icon });
+    const step4Cls = [
+      "panel",
+      "restore-step",
+      `is-${planInfo.state}`,
+      step4Expanded ? "is-open" : "is-collapsed",
+      "restore-plan-panel",
+      "restore-plan-pane",
+    ].join(" ");
+    const step4Html = `<section class="${step4Cls}" id="restore-step-4" data-restore-step="4" data-step-state="${esc(planInfo.state)}" aria-label="${isClone ? "복제 계획" : "복원 계획"}">${this.planPaneInnerHtml(locked)}</section>`;
     this.root.innerHTML = `<div class="restore-plan-workspace">
-      ${this.activeJobView()}
-      ${this.resultView()}
       ${m.error ? `<div class="notice error" role="alert">${icon("alert")}${esc(m.error)}</div>` : ""}
-      <div class="restore-plan-split">
-        <section class="panel restore-plan-panel restore-settings-pane" aria-label="${isClone ? "복제 설정" : "복원 설정"}">
-          <div class="panel-header">
-            <h2 class="panel-title">${icon(isClone ? "layers" : "restore")}${isClone ? "복제 설정" : "복원 설정"}</h2>
-            ${gatewayNode && !isClone ? `<div class="panel-header-actions"><button type="button" class="button small" data-bundle="diagnose" data-id="${esc(gatewayNode.id)}" ${m.busy || this.isJobRunning() || gatewayPresent !== "present" ? "disabled" : ""}>${icon("pulse")}백엔드 · WAF 진단</button></div>` : ""}
-          </div>
-          <div class="panel-body restore-plan-body">
-            <div class="bundle-review">${this.settingsFormHtml(locked)}</div>
-          </div>
-        </section>
-        <section class="panel restore-plan-panel restore-plan-pane" aria-label="${isClone ? "복제 계획" : "복원 계획"}">
-          ${this.planPaneInnerHtml(locked)}
-        </section>
+      <div class="restore-plan-steps-stack">
+        ${step3Html}
+        ${step4Html}
       </div>
       ${this.diagnostics ? this.diagnosticView() : ""}
     </div>`;
@@ -2050,29 +2193,61 @@ export class BundlePanel {
   }
 
   planPaneInnerHtml(locked) {
-    const m = this.model, plan = m.plan;
+    const m = this.model;
     const isClone = m.mode === "clone";
-    const { topChosen } = this.relatedContext();
-    const countLabel = plan
-      ? `${plan.actions.length}개 리소스 ${isClone ? "생성" : "적용"}`
-      : `${topChosen.length}개 리소스 ${isClone ? "예정" : "대상"}`;
-    const stateBadge = plan
-      ? '<span class="side-badge verified">검토 완료</span>'
-      : '<span class="side-badge unverified">검토 전</span>';
-    return `<div class="panel-header">
-      <h2 class="panel-title">${icon("shield")}${isClone ? "복제 계획" : "복원 계획"} <span class="count-pill">${esc(countLabel)}</span></h2>
-      <div class="panel-header-actions">${stateBadge}</div>
-    </div>
-    <div class="panel-body restore-plan-body">
-      ${this.planBodyHtml(locked)}
-    </div>`;
+    const planInfo = this.planSummaryInfo();
+    const expanded = this.isStep4Expanded();
+    const markerInner = planInfo.state === "completed" && !expanded ? icon("check") : "04";
+    const title = isClone ? "복제 계획 검토" : "복원 계획 검토";
+    const bodyInner = this.isJobRunning() || m.result
+      ? `${this.activeJobView()}${this.resultView()}`
+      : this.planBodyHtml(locked);
+    return `<div class="restore-step-head"><h2 class="restore-step-h2"><button type="button" class="restore-step-trigger" data-action="toggle-restore-step" data-restore-step-toggle="4" data-step="4" aria-expanded="${Boolean(expanded)}" aria-controls="restore-step-body-4" aria-describedby="restore-step-summary-4"><span class="section-number restore-step-num" aria-hidden="true">${markerInner}</span><span class="restore-step-title">${esc(title)}</span></button></h2><div class="restore-step-summary" id="restore-step-summary-4" title="${esc(planInfo.summaryText)}">${planInfo.summaryHtml}</div><div class="restore-step-meta"><span class="side-badge ${esc(planInfo.badgeClass)}">${esc(planInfo.badgeText)}</span><span class="restore-step-chevron" aria-hidden="true">${icon("down")}</span></div></div><div class="restore-step-body" id="restore-step-body-4" ${expanded ? "" : "hidden"}><div class="panel-body restore-plan-body">${bodyInner}</div></div>`;
+  }
+
+  syncStep3HeaderInPlace() {
+    if (!this.embedded || !this.root?.querySelector) return;
+    const step3 = this.root.querySelector(".restore-settings-pane");
+    if (!step3) return;
+    const optInfo = this.optionsSummaryInfo();
+    const step3Expanded = this.isStep3Expanded();
+    const step4Expanded = this.isStep4Expanded();
+    if (step3.dataset) step3.dataset.stepState = optInfo.state;
+    step3.classList?.toggle?.("is-completed", optInfo.state === "completed");
+    step3.classList?.toggle?.("is-active", optInfo.state === "active");
+    step3.classList?.toggle?.("is-open", step3Expanded);
+    step3.classList?.toggle?.("is-collapsed", !step3Expanded);
+    const summaryEl = step3.querySelector?.("#restore-step-summary-3");
+    if (summaryEl) {
+      summaryEl.innerHTML = optInfo.summaryHtml;
+      summaryEl.setAttribute?.("title", optInfo.summaryText);
+    }
+    const badgeEl = step3.querySelector?.(".restore-step-meta .side-badge");
+    if (badgeEl) {
+      badgeEl.className = `side-badge ${optInfo.badgeClass}`;
+      badgeEl.textContent = optInfo.badgeText;
+    }
+    const numEl = step3.querySelector?.(".restore-step-num");
+    if (numEl) numEl.innerHTML = optInfo.state === "completed" && !step3Expanded ? icon("check") : "03";
+    const reviewBar = step3.querySelector?.("#step3-review-bar");
+    if (reviewBar) reviewBar.hidden = Boolean(this.model.plan || step4Expanded || this.isJobRunning() || this.model.result);
   }
 
   syncPlanPaneAfterInput(hadPlan) {
     if (this.embedded) {
+      this.syncStep3HeaderInPlace();
       if (hadPlan && !this.model.plan) {
         const planPane = this.root?.querySelector?.(".restore-plan-pane");
-        if (planPane) planPane.innerHTML = this.planPaneInnerHtml(this.model.busy ? "disabled" : "");
+        if (planPane) {
+          const planInfo = this.planSummaryInfo();
+          const expanded = this.isStep4Expanded();
+          if (planPane.dataset) planPane.dataset.stepState = planInfo.state;
+          planPane.classList?.remove?.("is-completed", "is-active", "is-upcoming");
+          planPane.classList?.add?.(`is-${planInfo.state}`);
+          planPane.classList?.toggle?.("is-open", expanded);
+          planPane.classList?.toggle?.("is-collapsed", !expanded);
+          planPane.innerHTML = this.planPaneInnerHtml(this.model.busy ? "disabled" : "");
+        }
       }
     } else if (!this.model.plan) {
       this.root?.querySelector?.(".bundle-plan")?.remove();
@@ -2111,26 +2286,45 @@ export class BundlePanel {
   }
 
   updateGates() {
-    const review = this.root.querySelector('[data-bundle="review"]');
-    const reviewHint = this.root.querySelector('[data-gate="review"]');
-    if (review) {
+    const allMatches = (sel) => {
+      if (typeof this.root?.querySelectorAll === "function") {
+        const list = [...this.root.querySelectorAll(sel)];
+        if (list.length) return list;
+      }
+      const one = this.root?.querySelector?.(sel);
+      return one ? [one] : [];
+    };
+    const reviews = allMatches('[data-bundle="review"]');
+    const reviewHints = allMatches('[data-gate="review"]');
+    if (reviews.length) {
       try {
         const { subnetLookup } = this.networkLookup();
         bundleReviewInput(this.model, this.graph, subnetLookup);
-        review.disabled = this.model.busy || this.isJobRunning();
-        review.title = this.isJobRunning() ? "서버 백그라운드 작업이 진행 중입니다." : "";
-        if (reviewHint && reviewHint !== review) reviewHint.textContent = this.isJobRunning() ? "서버 백그라운드 작업이 진행 중입니다." : "";
+        const runningMsg = this.isJobRunning() ? "서버 백그라운드 작업이 진행 중입니다." : "";
+        for (const review of reviews) {
+          review.disabled = this.model.busy || this.isJobRunning();
+          review.title = runningMsg;
+        }
+        for (const reviewHint of reviewHints) {
+          if (!reviews.includes(reviewHint)) reviewHint.textContent = runningMsg;
+        }
       } catch (error) {
-        review.disabled = true;
-        review.title = error.message;
-        if (reviewHint && reviewHint !== review) reviewHint.textContent = `입력 확인 · ${error.message}`;
+        for (const review of reviews) {
+          review.disabled = true;
+          review.title = error.message;
+        }
+        for (const reviewHint of reviewHints) {
+          if (!reviews.includes(reviewHint)) reviewHint.textContent = `입력 확인 · ${error.message}`;
+        }
       }
     }
-    const executeHint = this.root.querySelector('[data-gate="execute"]');
-    const execute = this.root.querySelector('[data-bundle="execute"]');
+    const executeHints = allMatches('[data-gate="execute"]');
+    const executes = allMatches('[data-bundle="execute"]');
     const execReason = this.executeBlockedReason();
-    if (executeHint && executeHint !== execute) executeHint.textContent = execReason;
-    if (execute) {
+    for (const executeHint of executeHints) {
+      if (!executes.includes(executeHint)) executeHint.textContent = execReason;
+    }
+    for (const execute of executes) {
       execute.disabled = this.executeBlocked();
       execute.title = execReason;
     }
@@ -2574,6 +2768,25 @@ export class BundlePanel {
   }
 
   async click(event) {
+    const stepToggle = event.target.closest?.("[data-restore-step-toggle]");
+    if (stepToggle?.dataset?.restoreStepToggle && !stepToggle.disabled) {
+      const stepNum = Number(stepToggle.dataset.restoreStepToggle);
+      if (stepNum === 3 || stepNum === 4) {
+        event.stopPropagation?.();
+        this.model.stepOverrides ||= {};
+        const currentOpen = stepNum === 3 ? this.isStep3Expanded() : this.isStep4Expanded();
+        this.model.stepOverrides[stepNum] = !currentOpen;
+        if (stepNum === 4 && !currentOpen && !this.model.plan) {
+          this.model.stepOverrides[3] = false;
+        }
+        this.render();
+        this.root.querySelector?.(`[data-restore-step-toggle="${stepNum}"]`)?.focus?.({ preventScroll: true });
+        if (!currentOpen) {
+          scrollRestoreSectionIntoView(this.root.querySelector?.(`#restore-step-${stepNum}`) || this.root);
+        }
+        return;
+      }
+    }
     const nameModeBtn = event.target.closest?.("[data-clone-name-mode]");
     if (nameModeBtn?.dataset?.cloneNameMode && !nameModeBtn.disabled && !this.model.busy) {
       const nextMode = nameModeBtn.dataset.cloneNameMode;
@@ -2725,12 +2938,15 @@ export class BundlePanel {
     if (action === "execute" && this.executeBlocked()) throw new Error(this.executeBlockedReason() || "실행 전 확인 조건을 점검하세요.");
     this.mutating = ["backup", "execute"].includes(action);
     m.busy = true; m.error = ""; this.render();
+    let scrollTargetStep = 0;
     try {
       if (action === "review") {
         const { subnetLookup } = this.networkLookup();
         const plan = await this.api.bundleReview(bundleReviewInput(m, this.graph, subnetLookup));
         if (this.alive) {
           m.plan = plan;
+          if (m.stepOverrides) delete m.stepOverrides;
+          scrollTargetStep = 4;
           const skipped = nonRestorableItems(plan);
           if (skipped.length) {
             const sample = skipped.slice(0, 3).map((item) => `• ${item.name} · ${item.path}: ${item.reason}`).join("\n");
@@ -2765,11 +2981,17 @@ export class BundlePanel {
           this.invalidate();
           this.mutating = false;
           m.busy = false;
-          if (this.alive) this.render();
+          if (this.alive) {
+            this.render();
+            if (this.embedded) {
+              scrollRestoreSectionIntoView(this.root?.querySelector?.("#restore-step-4") || this.root);
+            }
+          }
           return;
         }
         const job = await this.run(actionName, payload);
         m.result = job.result; this.invalidate(); m.busy = false;
+        scrollTargetStep = 4;
         if (action === "backup") m.runId = job.result.runId;
         else {
           const portalPrimary = portalTargetLinks(job.result, job.result?.tenantId || this.state?.workspace?.tenantId || "")[0] || null;
@@ -2809,6 +3031,14 @@ export class BundlePanel {
       if (action === "execute") this.invalidate();
       if (action === "diagnose") this.diagnostics = { error: error.message };
       throw error;
-    } finally { m.busy = false; if (this.alive) this.render(); }
+    } finally {
+      m.busy = false;
+      if (this.alive) {
+        this.render();
+        if (this.embedded && scrollTargetStep) {
+          scrollRestoreSectionIntoView(this.root?.querySelector?.(`#restore-step-${scrollTargetStep}`) || this.root);
+        }
+      }
+    }
   }
 }

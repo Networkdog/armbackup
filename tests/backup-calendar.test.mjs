@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { backupCalendarData } from "../src/armbackup/ui_static/backup-calendar.mjs";
 import { calendarWeeks, dateKey, summarizeHistory, dayLabel } from "../src/armbackup/ui_static/change-calendar.mjs";
+import { classifyDiffEntry, formatDiffSideValue, parseDiffPath, renderDiffWorkbenchHtml } from "../src/armbackup/ui_static/diff-view.mjs";
 import { HistoryPanel } from "../src/armbackup/ui_static/history-panel.mjs";
 
 function fixture() {
@@ -128,3 +129,39 @@ test("hover bar sits above the matrix, handles multiple intra-day backups, and r
   panel.selectRecord(olderRecord);
   assert.match(dayRoot.innerHTML, /Run older/);
 });
+
+test("diff workbench classifies modified, added, and removed properties with group chips, path breakdown, and category filter", () => {
+  assert.equal(classifyDiffEntry({ beforePresent: true, afterPresent: true }).kind, "modified");
+  assert.equal(classifyDiffEntry({ beforePresent: false, afterPresent: true }).kind, "added-now");
+  assert.equal(classifyDiffEntry({ beforePresent: true, afterPresent: false }).kind, "removed-now");
+
+  const parsed = parseDiffPath("properties.securityRules[allow-https].properties.sourceAddressPrefix");
+  assert.equal(parsed.groupLabel, "보안 규칙");
+  assert.equal(parsed.scopeTrail, "[allow-https]");
+  assert.equal(parsed.leaf, "sourceAddressPrefix");
+
+  const armVal = formatDiffSideValue({
+    beforePresent: true,
+    before: "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg-prod-network/providers/Microsoft.Network/virtualNetworks/vnet-hub/subnets/snet-agw",
+  }, "before");
+  assert.equal(armVal.kind, "arm-id");
+  assert.match(armVal.compact, /rg-prod-network › virtualNetworks\/vnet-hub\/subnets\/snet-agw/);
+
+  const sampleDiffs = [
+    { path: "properties.securityRules[allow-https].properties.sourceAddressPrefix", before: "10.20.0.0/16", after: "*", beforePresent: true, afterPresent: true },
+    { path: "tags.costCenter", before: null, after: "cc-900", beforePresent: false, afterPresent: true },
+    { path: "properties.probes[0]", before: { name: "httpProbe" }, after: null, beforePresent: true, afterPresent: false },
+  ];
+  const allHtml = renderDiffWorkbenchHtml(sampleDiffs, { enableFilter: true, filterKind: "all" });
+  assert.match(allHtml, /변경 속성 <strong>3<\/strong>건/);
+  assert.match(allHtml, /값 변경 <strong>1<\/strong>/);
+  assert.match(allHtml, /현재 추가됨 <strong>1<\/strong>/);
+  assert.match(allHtml, /현재 삭제됨 <strong>1<\/strong>/);
+  assert.match(allHtml, /data-diff-filter="removed-now"/);
+  assert.doesNotMatch(allHtml, /\sstyle="/);
+
+  const removedOnly = renderDiffWorkbenchHtml(sampleDiffs, { enableFilter: true, filterKind: "removed-now" });
+  assert.match(removedOnly, /probes\[0\]/);
+  assert.doesNotMatch(removedOnly, /sourceAddressPrefix/);
+});
+

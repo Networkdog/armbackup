@@ -14,6 +14,14 @@ const rule = (selector) => {
 
 test("the default UI reproduces 125% typography without forcing browser zoom", () => {
   assert.match(rule(":root"), /font-size:\s*125%/);
+  assert.match(rule(":root"), /--font-ui:/);
+  assert.match(rule(":root"), /--font-mono:/);
+  assert.match(rule(":root"), /--text-xs:\s*0\.625rem/);
+  assert.match(rule(":root"), /--text-sm:\s*0\.6875rem/);
+  assert.match(rule(":root"), /--text-md:\s*0\.75rem/);
+  assert.match(rule(":root"), /--text-lg:\s*0\.8125rem/);
+  assert.match(rule(":root"), /--diff-backup-bg:/);
+  assert.match(rule(":root"), /--diff-current-bg:/);
   for (const [selector, previousPixels] of [
     ["body", 13],
     [".button", 11],
@@ -284,9 +292,11 @@ test("status table indents scope rows by depth, keeps ordinary rows unindented a
   }
 });
 
-test("restore settings and plan split side-by-side on widescreen and keep vertical spacing above picker controls", () => {
+test("restore stepper stacks collapsible step sections vertically and keeps spacing above picker controls", () => {
   const demo = readFileSync(new URL("../src/armbackup/ui_static/app.mjs", import.meta.url), "utf8");
-  assert.match(rule(".restore-plan-split"), /grid-template-columns:\s*minmax\(0,\s*1\.12fr\)\s+minmax\(22rem,\s*0\.88fr\)/);
+  assert.match(rule(".restore-stepper, .restore-plan-steps, .restore-plan-steps-stack"), /display:\s*flex;[^}]*flex-direction:\s*column/);
+  assert.match(rule(".restore-step"), /scroll-margin-top:\s*3\.25rem/);
+  assert.match(rule(".restore-step-head"), /display:\s*flex;[^}]*align-items:\s*center/);
   assert.match(rule(".bundle-review .field"), /display:\s*flex;[^}]*flex-direction:\s*column;[^}]*gap:\s*0\.4375rem/);
   assert.doesNotMatch(css, /\.bundle-review\s+\.field\s+input\s*,/);
   assert.doesNotMatch(css, /(?:^|\n)\.field\s+input\s*,/);
@@ -294,9 +304,13 @@ test("restore settings and plan split side-by-side on widescreen and keep vertic
   assert.match(rule(".companion-option"), /display:\s*inline-flex;[^}]*min-height:\s*2\.0625rem/);
   assert.match(rule(".advanced-subsection"), /display:\s*flex;[^}]*flex-direction:\s*column;[^}]*gap:\s*0\.4375rem/);
   assert.match(rule(".smart-clone-grid"), /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
-  assert.match(demo, /class="restore-plan-split"/);
+  assert.match(demo, /class="restore-plan-steps-stack"/);
   assert.match(demo, /restore-settings-pane/);
   assert.match(demo, /restore-plan-pane/);
+  assert.match(demo, /toggle-restore-step/);
+  assert.match(liveApp, /toggle-restore-step/);
+  assert.match(demo, /scrollRestoreSectionIntoView\(/);
+  assert.match(liveApp, /scrollRestoreSectionIntoView\(/);
 });
 
 

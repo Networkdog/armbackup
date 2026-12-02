@@ -264,13 +264,26 @@ test("embedded workspace places settings on the left and deduplicated plan on th
   assert.match(planSlice, /copy-agw-web/);
   assert.match(planSlice, /copy-pip-web/);
 
-  // Simulate reviewed plan, then edit prefix -> plan pane resets to draft without replacing settings pane
+  // Simulate reviewed plan -> Step 3 auto-collapses with summary and Step 4 auto-expands; clicking Step 3 header re-expands it!
   panel.model.plan = {
     id: "p1", approvalSha256: "sha", expiresAt: "2026-11-23T00:00:00Z",
     actions: [{ name: "copy-agw-web", sourceResourceId: cloneGraph.nodes[0].id, resourceId: "/new", wasPresent: false }],
   };
+  panel.renderEmbedded();
+  assert.equal(panel.isStep3Expanded(), false);
+  assert.equal(panel.isStep4Expanded(), true);
+  assert.match(root.innerHTML, /id="restore-step-body-3" hidden/);
+  assert.doesNotMatch(root.innerHTML, /id="restore-step-body-4" hidden/);
+
+  panel.click({ target: { closest: (sel) => sel === "[data-restore-step-toggle]" ? { dataset: { restoreStepToggle: "3" }, disabled: false } : null } });
+  assert.equal(panel.isStep3Expanded(), true);
+  assert.doesNotMatch(root.innerHTML, /id="restore-step-body-3" hidden/);
+
+  // Editing prefix invalidates reviewed plan -> resets Step 3 open & Step 4 back to collapsed draft without destroying focus
   panel.input({ target: { id: "bundle-prefix", value: "dr" } });
   assert.equal(panel.model.plan, null);
+  assert.equal(panel.isStep3Expanded(), true);
+  assert.equal(panel.isStep4Expanded(), false);
   assert.match(planPane.innerHTML, /검토 전/);
   assert.match(planPane.innerHTML, /data-bundle="review"/);
   assert.equal(previewNode.textContent, "dr-agw-web");

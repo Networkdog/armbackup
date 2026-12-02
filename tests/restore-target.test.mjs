@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { backupItems, filterBackupItems, restoreItem, restoreTargetHtml } from "../src/armbackup/ui_static/restore-target.mjs";
+import {
+  backupItems,
+  filterBackupItems,
+  formatRestoreBackupSummary,
+  formatRestoreTargetSummary,
+  restoreBackupStepHtml,
+  restoreItem,
+  restoreStepSectionHtml,
+  restoreTargetHtml,
+  restoreTargetStepHtml,
+  restoreUpcomingStepsHtml,
+  scrollRestoreSectionIntoView,
+} from "../src/armbackup/ui_static/restore-target.mjs";
 import {
   buildNetworkHierarchyNodes,
   buildPickerNodes,
@@ -110,11 +122,60 @@ test("restore page keeps target header, backup calendar and bottom plan section 
     const source = readFileSync(new URL(`../src/armbackup/ui_static/${file}`, import.meta.url), "utf8");
     const render = source.slice(source.indexOf("function renderRestore()"));
     assert.ok(render.indexOf("restoreTargetPanel()") < render.indexOf("renderRestoreCalendar("), file);
+    assert.match(source, /id="restore-stepper"/);
     assert.match(source, /id="restore-plan-section"/);
     assert.match(source, /openResourcePicker\(/);
     assert.match(source, /openPolicyScopePicker\(/);
     assert.match(source, /fixedItem: true/);
   }
+});
+
+test("4-step restore stepper collapses completed steps with accurate summaries and re-expands on header toggle", () => {
+  const stepHelpers = { ...helpers, icon: (name) => `<i data-i="${name}"></i>` };
+  // 1) Unselected target stays open as active Step 01
+  const unselectedStep1 = restoreTargetStepHtml(state, "", { ...stepHelpers, expanded: false });
+  assert.match(unselectedStep1, /data-restore-step="1"[^>]*data-step-state="active"/);
+  assert.match(unselectedStep1, /aria-expanded="true"/);
+  assert.match(unselectedStep1, /disabled/);
+
+  // 2) Selected target collapses Step 01 with resource + scope + backup count summary + quick change button, and opens when expanded=true
+  const collapsedStep1 = restoreTargetStepHtml(state, "/a", { ...stepHelpers, expanded: false });
+  assert.match(collapsedStep1, /data-restore-step="1"[^>]*data-step-state="completed"/);
+  assert.match(collapsedStep1, /aria-expanded="false"/);
+  assert.match(collapsedStep1, /id="restore-step-body-1" hidden/);
+  assert.match(collapsedStep1, /alpha.*NSG.*Prod Subscription \/ rg-network.*백업 2회 · 현재 있음/);
+  assert.match(collapsedStep1, /class="restore-step-actions"[^>]*><button[^>]*data-action="open-resource-picker"[^>]*>대상 변경<\/button>/);
+
+  const reopenedStep1 = restoreTargetStepHtml(state, "/a", { ...stepHelpers, expanded: true });
+  assert.match(reopenedStep1, /aria-expanded="true"/);
+  assert.doesNotMatch(reopenedStep1, /id="restore-step-body-1" hidden/);
+  assert.doesNotMatch(reopenedStep1, /class="restore-step-actions"/);
+
+  // 3) Step 02 transitions from active (expanded) before intent selection -> completed (collapsed) with run summary after selection
+  const activeStep2 = restoreBackupStepHtml(state, "/a", null, { ...stepHelpers, expanded: true });
+  assert.match(activeStep2, /data-restore-step="2"[^>]*data-step-state="active"/);
+  assert.match(activeStep2, /aria-expanded="true"/);
+
+  const completedStep2 = restoreBackupStepHtml(state, "/a", { intent: "clone", runId: "r2" }, { ...stepHelpers, expanded: false });
+  assert.match(completedStep2, /data-restore-step="2"[^>]*data-step-state="completed"/);
+  assert.match(completedStep2, /aria-expanded="false"/);
+  assert.match(completedStep2, /id="restore-step-body-2" hidden/);
+  assert.match(completedStep2, /복제.*2026\.11\.02 09:00:00 KST/);
+
+  // 4) Upcoming Steps 03 & 04 render collapsed placeholders before backup selection
+  const upcoming = restoreUpcomingStepsHtml(true, stepHelpers);
+  assert.match(upcoming, /data-restore-step="3"[^>]*data-step-state="upcoming"/);
+  assert.match(upcoming, /data-restore-step="4"[^>]*data-step-state="upcoming"/);
+  assert.equal(formatRestoreTargetSummary(state, "/a", stepHelpers).completed, true);
+  assert.equal(formatRestoreBackupSummary(state, "/a", { intent: "restore", runId: "r1" }, stepHelpers).completed, true);
+  assert.ok(restoreStepSectionHtml({ step: 3, title: "옵션", state: "completed", expanded: false, canToggle: true }, stepHelpers).includes('data-i="check"'));
+
+  // 5) scrollRestoreSectionIntoView scrolls smoothly to the active step header
+  const scrollCalls = [];
+  const fakeSection = { scrollIntoView: (opts) => scrollCalls.push(opts) };
+  scrollRestoreSectionIntoView("#restore-step-3", { querySelector: (sel) => (sel === "#restore-step-3" ? fakeSection : null) });
+  assert.equal(scrollCalls.length, 1);
+  assert.equal(scrollCalls[0].block, "start");
 });
 
 function createFakeDialog() {

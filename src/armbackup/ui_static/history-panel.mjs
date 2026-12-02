@@ -3,18 +3,12 @@ import {
   calendarWeeks, dateKey, dayCellInnerHtml, dayLabel, heatLevel,
   isManualRunKind, isMutation, navigateCalendar, summarizeHistory,
 } from "./change-calendar.mjs";
+import { renderDiffWorkbenchHtml } from "./diff-view.mjs";
 
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const errorMessage = (error) => error instanceof Error ? error.message : "변경 이력을 읽지 못했습니다.";
 const find = (selector, root) => root.querySelector(selector);
 const shortRunKindLabel = (runKind) => (runKind === "scheduled" ? "자동" : runKind === "safety" ? "안전" : "수동");
-
-function formatDiffValue(diff, side) {
-  if (!diff[`${side}Present`]) return "필드 없음";
-  const value = diff[side];
-  if (value && typeof value === "object") return JSON.stringify(value, null, 2);
-  return JSON.stringify(value);
-}
 
 function diffSummaryText(record) {
   const comp = record?.currentComparison;
@@ -54,6 +48,7 @@ export class HistoryPanel {
     this.weeks = 53; this.metric = "resources"; this.filters = { customer: "", type: "", query: "" };
     this.selectedDate = ""; this.selectedRecordId = ""; this.selectedRunId = "";
     this.activeAction = ""; this.hoverDate = ""; this.hoverRecordId = "";
+    this.diffFilter = "all";
     this.selectedEvent = null; this.showAll = false; this.page = 0;
     if (initial) {
       if (initial.weeks) this.weeks = initial.weeks;
@@ -419,10 +414,17 @@ export class HistoryPanel {
       ? `최근 변경: ${obs.actor.caller} (${this.formatDateTime(obs.actor.at)})`
       : obs?.code ? `조회 상태: ${obs.code}` : "최근 변경 주체 미확인";
     const diffHtml = comp.diffs.length
-      ? `<div class="table-scroll restore-diff-scroll"><table class="diff-table restore-diff-table" aria-label="선택한 백업 시점과 현재 시점의 Diff 속성"><thead><tr><th>변경 속성 (Diff · ${comp.diffs.length}${comp.truncated ? "+" : ""}개)</th><th>선택한 백업 값</th><th>현재 시점 값</th></tr></thead><tbody>${comp.diffs.map((diff) => `<tr><td class="mono">${esc(diff.path)}</td><td class="diff-before mono">${esc(formatDiffValue(diff, "before"))}</td><td class="diff-after mono">${esc(formatDiffValue(diff, "after"))}</td></tr>`).join("")}</tbody></table></div>${comp.truncated ? '<div class="notice warning" data-persist>차이가 많아 처음 200개 Diff 속성만 표시합니다.</div>' : ""}`
+      ? renderDiffWorkbenchHtml(comp.diffs, {
+          truncated: comp.truncated,
+          leftTitle: "선택한 백업 값",
+          rightTitle: "현재 시점 값",
+          ariaLabel: "선택한 백업 시점과 현재 시점의 Diff 속성",
+          filterKind: this.diffFilter || "all",
+          enableFilter: true,
+        })
       : comp.status === "same"
-        ? '<div class="diff-empty-state">선택한 백업 시점과 현재 시점의 검토 범위 속성이 동일합니다 (Diff 없음).</div>'
-        : `<div class="diff-empty-state unconfirmed">비교 미확인 · ${esc(comp.reason || "백업 무결성 또는 현재 조회 상태를 확인해 주세요.")}</div>`;
+        ? '<div class="diff-empty-state"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><span>선택한 백업 시점과 현재 시점의 검토 범위 속성이 동일합니다 (Diff 없음).</span></div>'
+        : `<div class="diff-empty-state unconfirmed"><svg class="icon" aria-hidden="true"><use href="#i-info"/></svg><span>비교 미확인 · ${esc(comp.reason || "백업 무결성 또는 현재 조회 상태를 확인해 주세요.")}</span></div>`;
     const actionHint = !restoreAllowed && !cloneAllowed
       ? esc(rec.restoreReason || "이 백업 시점은 복원·복제를 실행할 수 없습니다.")
       : "선택한 시점으로 설정을 되돌리거나 새 리소스로 복제합니다.";
@@ -460,10 +462,13 @@ export class HistoryPanel {
       const data = await this.detail(record);
       if (version !== this.detailGeneration || this.controller.signal.aborted) return;
       const comparison = data.comparison;
-      const value = (diff, side) => diff[`${side}Present`] ? JSON.stringify(diff[side]) : "필드 없음";
       root.innerHTML = `<section class="history-inspector"><div class="history-inspector-heading"><h3>${esc(data.name)} · ${this.onRestore ? "백업 원본 비교" : HISTORY_KINDS[record.kind]}</h3><button class="icon-button" data-history="close-detail" aria-label="날짜 변경 상세 닫기"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></div><p class="small-text muted">현재값이 아닌 두 백업 원본의 비교입니다. 색상 위험도와 복원 승인을 뜻하지 않습니다.</p><code class="resource-id">${esc(data.resourceId)}</code><div class="history-provenance"><div><span>이전 백업</span><strong>${esc(data.beforeAt || "이전 기록 없음")}</strong><code>${esc(data.beforeRunId || "—")}</code><small>API ${esc(data.beforeApiVersion || "미확인")}</small></div><div><span>이후 관측</span><strong>${esc(data.afterAt)}</strong><code>${esc(data.afterRunId)}</code><small>API ${esc(data.afterApiVersion || "미확인")}</small></div></div>
-        ${comparison.diffs.length ? `<div class="table-scroll"><table class="diff-table"><thead><tr><th>속성 경로</th><th>이전 백업 값</th><th>이후 백업 값</th></tr></thead><tbody>${comparison.diffs.map((diff) => `<tr><td class="mono">${esc(diff.path)}</td><td class="diff-before mono">${esc(value(diff, "before"))}</td><td class="diff-after mono">${esc(value(diff, "after"))}</td></tr>`).join("")}</tbody></table></div>` : `<div class="notice">${esc(comparison.reason)}</div>`}
-        ${comparison.truncated ? '<div class="notice warning">처음 200개 차이만 표시합니다. 전체 차이가 이보다 많을 수 있습니다.</div>' : ""}
+        ${comparison.diffs.length ? renderDiffWorkbenchHtml(comparison.diffs, {
+          truncated: comparison.truncated,
+          leftTitle: "이전 백업 값",
+          rightTitle: "이후 백업 값",
+          ariaLabel: "이전 백업과 이후 백업의 변경 속성 비교",
+        }) : `<div class="notice">${esc(comparison.reason)}</div>`}
         ${record.observationGap ? '<p class="small-text muted">이전 관측과의 간격이 있습니다. 중간에 변경·원복됐던 횟수나 정확한 변경 시각은 확인하지 못합니다.</p>' : ""}
         ${this.onCurrent ? '<button class="button" data-history="current-resource">백업 현황에서 현재 형상 보기</button>' : ""}</section>`;
     } catch (error) {
@@ -488,6 +493,7 @@ export class HistoryPanel {
     this.selectedDate = targetDate;
     this.selectedRecordId = record.id;
     this.selectedRunId = record.afterRunId;
+    this.diffFilter = "all";
     if (cell) {
       this.focusIndex = cell.index;
       this.syncSelectedMatrixCells(targetDate, cell.index);
@@ -501,6 +507,7 @@ export class HistoryPanel {
 
   selectDate(cell) {
     this.selectedDate = cell.date; this.focusIndex = cell.index; this.selectedEvent = null; this.page = 0;
+    this.diffFilter = "all";
     this.detailGeneration++;
     const records = cell.summary?.records || [];
     const defaultRec = records.find((item) => item.restoreAllowed || item.cloneAllowed) || records[0] || null;
@@ -518,6 +525,13 @@ export class HistoryPanel {
   }
 
   click(event) {
+    const filterBtn = event.target.closest?.("[data-diff-filter]");
+    if (filterBtn?.dataset?.diffFilter) {
+      this.diffFilter = filterBtn.dataset.diffFilter;
+      this.renderDay();
+      find(`[data-diff-filter="${this.diffFilter}"]`, this.root)?.focus?.({ preventScroll: true });
+      return;
+    }
     const chip = event.target.closest("[data-select-record]");
     if (chip && !chip.disabled && chip.dataset?.selectRecord) {
       const record = this.data?.records.find((item) => item.id === chip.dataset.selectRecord);

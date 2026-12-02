@@ -62,6 +62,7 @@ ASSETS = {
     "/bundle-panel.mjs": ("bundle-panel.mjs", "text/javascript; charset=utf-8"),
     "/agent-visualizer.mjs": ("agent-visualizer.mjs", "text/javascript; charset=utf-8"),
     "/backup-view.mjs": ("backup-view.mjs", "text/javascript; charset=utf-8"),
+    "/diff-view.mjs": ("diff-view.mjs", "text/javascript; charset=utf-8"),
     "/restore-target.mjs": ("restore-target.mjs", "text/javascript; charset=utf-8"),
     "/resource-picker.mjs": ("resource-picker.mjs", "text/javascript; charset=utf-8"),
     "/support-catalog.mjs": ("support-catalog.mjs", "text/javascript; charset=utf-8"),
