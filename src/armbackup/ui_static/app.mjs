@@ -873,12 +873,16 @@ function renderRestorePlanSection() {
           : `<label class="field"><span class="field-label">새 리소스 이름 (${esc(resource.name)})</span><input type="text" id="target-name" value="${esc(r.directName ?? r.name)}" maxlength="63" placeholder="${esc(`${resource.name}-copy`)}" autocomplete="off"></label>`
   );
   const step3Expanded = isDemoStepOpen(3);
+  const demoBoundaryBadge = sameRg
+    ? `<span class="count-pill">동일 리소스 그룹 · 새 이름 필수</span>`
+    : `<span class="side-badge step-current">다른 리소스 그룹 · 원본 이름 허용</span>`;
   const branchSectionHtml = isClone
     ? `<div class="plan-subsection plan-branch-section">
         <div class="plan-subsection-head">
           <div class="plan-subsection-title-group">
             <h3 class="plan-subsection-title">계획 분기 및 대상 환경</h3>
-            <span class="plan-subsection-caption">배포 위치와 이름 규칙에 따라 아래 실행 계획이 실시간으로 갱신됩니다</span>
+            ${demoBoundaryBadge}
+            <span class="plan-subsection-caption">배포 경계와 이름 규칙에 따라 아래 실행 계획과 맞춤 옵션이 분기됩니다</span>
           </div>
         </div>
         <div class="field"><span class="field-label">대상 구독 · 리소스 그룹</span>${cloneTargetBar}</div>
@@ -891,7 +895,8 @@ function renderRestorePlanSection() {
     : `<div class="plan-subsection plan-branch-section">
         <div class="plan-subsection-head">
           <div class="plan-subsection-title-group">
-            <h3 class="plan-subsection-title">복원 범위 및 방식</h3>
+            <h3 class="plan-subsection-title">복원 계획 분기 결정</h3>
+            <span class="${canUpdate ? "count-pill" : "side-badge status-warning"}">${canUpdate ? "기존 설정 업데이트" : "부재 리소스 재생성"}</span>
           </div>
         </div>
         <p class="plan-draft-note">${canUpdate ? "예시 프리뷰 모드입니다. 실환경에서는 연결 리소스 동반 복원과 불변 속성 처리 분기도 여기에서 함께 선택합니다." : "현재 부재가 확인된 예시 리소스를 원래 위치·이름으로 재생성합니다."}</p>
@@ -908,15 +913,32 @@ function renderRestorePlanSection() {
             <div class="plan-subsection">
               <div class="plan-subsection-head">
                 <div class="plan-subsection-title-group">
-                  <h3 class="plan-subsection-title">단계별 실행 계획</h3>
+                  <h3 class="plan-subsection-title">단계별 실행 계획 및 맞춤 옵션</h3>
                   <span class="${plan ? "side-badge verified" : "count-pill"}">${plan ? "1단계 확정" : "위상 순서 1단계"}</span>
                 </div>
               </div>
-              <div class="table-scroll plan-table-wrap">
-                <table class="plan-table unified-plan-table" aria-label="${isClone ? "생성될 리소스 실행 계획" : "적용 대상 리소스 실행 계획"}">
-                  <thead><tr><th class="plan-col-step">순서</th><th class="plan-col-resource">${isClone ? "원본 → 대상 리소스" : "대상 리소스"}</th><th class="plan-col-rationale">계획 근거</th><th class="plan-col-op">작업</th></tr></thead>
-                  <tbody><tr><td class="plan-col-step"><span class="agent-step-num">1</span></td><td class="plan-col-resource"><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span>${plan ? `<small class="plan-row-sub mono">${esc(plan.targetId)}</small>` : `<small class="plan-row-sub">${esc(resource.typeLabel || resource.type)}</small>`}</td><td class="plan-col-rationale"><p class="agent-step-rationale">${isClone ? "원본을 변경하지 않고 지정 위치에 독립 리소스를 생성합니다." : (canUpdate ? "안전 백업 보관 후 백업 형상으로 업데이트합니다." : "부재 확인된 리소스를 백업 형상으로 재생성합니다.")}</p></td><td class="plan-col-op"><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></td></tr></tbody>
-                </table>
+              <div class="plan-ledger-wrap">
+                <div class="plan-ledger-cols" aria-hidden="true">
+                  <span class="plan-col-step">순서</span>
+                  <span class="plan-col-resource">${isClone ? "원본 → 대상 리소스" : "대상 리소스"}</span>
+                  <span class="plan-col-rationale">계획 근거</span>
+                  <span class="plan-col-op">작업</span>
+                </div>
+                <ol class="plan-step-ledger" aria-label="${isClone ? "단계별 복제 실행 계획 및 맞춤 옵션" : "단계별 복원 실행 계획 및 맞춤 옵션"}">
+                  <li class="plan-ledger-step" data-plan-step="1">
+                    <div class="plan-ledger-main">
+                      <div class="plan-col-step"><span class="agent-step-num">1</span></div>
+                      <div class="plan-col-resource">
+                        <div class="agent-step-ident">
+                          <span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span>
+                          ${plan ? `<small class="mono">${esc(plan.targetId)}</small>` : `<small>${esc(resource.typeLabel || resource.type)}</small>`}
+                        </div>
+                      </div>
+                      <div class="plan-col-rationale"><p class="agent-step-rationale">${isClone ? "원본을 변경하지 않고 지정 위치에 독립 리소스를 생성합니다." : (canUpdate ? "안전 백업 보관 후 백업 형상으로 업데이트합니다." : "부재 확인된 리소스를 백업 형상으로 재생성합니다.")}</p></div>
+                      <div class="plan-col-op"><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></div>
+                    </div>
+                  </li>
+                </ol>
               </div>
             </div>
             ${plan
@@ -928,7 +950,7 @@ function renderRestorePlanSection() {
                   </div>
                 </div>`
               : `<div class="plan-approval-footer is-draft-footer">
-                  <small class="plan-expiry-note">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 실환경에서는 전용 공용 IP 동반 생성과 고유 DNS·사설 IP 맞춤 옵션이 함께 표시됩니다." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</small>
+                  <small class="plan-expiry-note">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 실환경에서는 각 계획 단계 아래에 고유 DNS·사설 IP·서브넷 맞춤 옵션이 함께 결합됩니다." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</small>
                   <div class="plan-review-trigger"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 확정" : "복원 계획 확정"}</button></div>
                 </div>`}
           </div>`;

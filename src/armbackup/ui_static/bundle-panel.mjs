@@ -619,6 +619,17 @@ function collectActionInputs(model, graph, selected, subnetLookup = null) {
         }
       }
     }
+    if (clone && node.cloneHints?.aksNodeResourceGroup) {
+      const aksItemKey = `aks-nrg:${key(node.id)}`;
+      const nrgPath = "properties.nodeResourceGroup";
+      if (!deferredMap[aksItemKey]) {
+        const customNrg = String(model.smartAksNodeRgs?.[key(node.id)] || "").trim();
+        if (customNrg && !manualKeys.has(`${key(node.id)}::${nrgPath}`)) {
+          overrides.push({ resourceId: node.id, path: nrgPath, value: customNrg });
+          manualKeys.add(`${key(node.id)}::${nrgPath}`);
+        }
+      }
+    }
     if (model.mode === "update") {
       for (const gwSub of node.cloneHints?.gatewaySubnets || []) {
         const subItemKey = `subnet:${key(node.id)}::${key(gwSub.name)}`;
@@ -1030,7 +1041,15 @@ export class BundlePanel {
       if (!t || (!t.loaded && !t.error) || t.loading) return;
       if (t.networkLoading && Object.values(t.networkLoading).some(Boolean)) return;
     }
-    const contextKey = `${m.runId}::${m.mode}::${(m.selected || []).map(key).sort().join(",")}`;
+    const branchSig = [
+      m.targetSubscription || "",
+      m.targetGroup || "",
+      m.targetLocation || "",
+      m.includeRelated !== false ? "1" : "0",
+      (m.excludedRelated || []).map(key).sort().join(","),
+      m.immutableConflict || "keep-current",
+    ].join("|");
+    const contextKey = `${m.runId}::${m.mode}::${(m.selected || []).map(key).sort().join(",")}::${branchSig}`;
     if (this.autoReviewDoneForKey === contextKey) return;
     let payload;
     try {
@@ -1126,6 +1145,12 @@ export class BundlePanel {
           const hasKv = Boolean(String(m.smartKeyVaultCerts?.[kvKey] || "").trim());
           m.deferredPortal[certItemKey] = !hasKv;
           m.configuredCerts[kvKey] = hasKv;
+        }
+      }
+      if (node.cloneHints?.aksNodeResourceGroup) {
+        const aksItemKey = `aks-nrg:${key(node.id)}`;
+        if (!Object.hasOwn(m.deferredPortal, aksItemKey)) {
+          m.deferredPortal[aksItemKey] = !Boolean(String(m.smartAksNodeRgs?.[key(node.id)] || "").trim());
         }
       }
       for (const pool of node.cloneHints?.agwBackendPools || []) {
@@ -1582,7 +1607,6 @@ export class BundlePanel {
   }
 
   shareableBranchFieldsHtml(locked) {
-    if (this.isCrossBoundary()) return "";
     const m = this.model;
     const { relatedEdges, nodes } = this.relatedContext();
     const leftOut = new Set((m.excludedRelated || []).map(key));
@@ -1590,13 +1614,20 @@ export class BundlePanel {
       (edge) => edge.relation !== "required" && edge.relationClass !== "exclusive",
     );
     if (!shareableEdges.length) return "";
+    if (this.isCrossBoundary()) {
+      const names = shareableEdges.map((edge) => nodes.get(key(edge.to))?.name || edge.to).join(", ");
+      return `<div class="field field-span-2">
+        <span class="field-label">연관 리소스 분기 · <strong>타 구독·리전 자동 동반 복제</strong></span>
+        <p class="plan-draft-note">구독·리전 경계를 넘어 원본 공유가 불가하므로 연관 리소스(${esc(names)})를 선행 단계로 함께 복제 생성합니다.</p>
+      </div>`;
+    }
     return shareableEdges.map((edge) => {
       const rNode = nodes.get(key(edge.to));
       const sharedMode = !m.includeRelated || leftOut.has(key(edge.to));
       return `<div class="field field-span-2">
         <span class="field-label">연관 정책 분기 · <strong>${esc(rNode?.name || edge.to)}</strong> <small>(${esc(rNode?.label || "공유 가능 리소스")})</small></span>
         <div class="segmented-choices" role="group" aria-label="${esc(rNode?.name || edge.to)} 복제 분기 선택">
-          <button type="button" class="segmented-choice ${!sharedMode ? "active" : ""}" data-shareable-choice="clone" data-shareable-id="${esc(edge.to)}" aria-pressed="${!sharedMode}" ${locked}>새 리소스로 함께 복제 (계획 단계 추가)</button>
+          <button type="button" class="segmented-choice ${!sharedMode ? "active" : ""}" data-shareable-choice="clone" data-shareable-id="${esc(edge.to)}" aria-pressed="${!sharedMode}" ${locked}>새 리소스로 함께 복제 (+1단계 추가)</button>
           <button type="button" class="segmented-choice ${sharedMode ? "active" : ""}" data-shareable-choice="share" data-shareable-id="${esc(edge.to)}" aria-pressed="${sharedMode}" ${locked}>원본 그대로 공유 (생성 생략)</button>
         </div>
         <small class="field-hint">${sharedMode ? "새 정책 생성 단계를 생략하고 원본 정책 공유 참조를 유지합니다." : "실행 계획 선행 단계에서 새 정책 리소스를 함께 생성한 뒤 주 리소스에 연결합니다."}</small>
@@ -1611,11 +1642,17 @@ export class BundlePanel {
     if (isClone) {
       const shareableHtml = this.shareableBranchFieldsHtml(locked);
       const branchExtras = [shareableHtml, extraBundleHtml].filter(Boolean).join("");
+      const boundaryBadge = this.isCrossBoundary()
+        ? `<span class="side-badge status-warning">타 구독·리전 경계 · 연관 정책 동반 생성</span>`
+        : m.targetGroup
+          ? `<span class="side-badge step-current">다른 리소스 그룹 · 원본 이름 허용</span>`
+          : `<span class="count-pill">동일 리소스 그룹 · 새 이름 필수</span>`;
       return `<div class="plan-subsection plan-branch-section">
         <div class="plan-subsection-head">
           <div class="plan-subsection-title-group">
             <h3 class="plan-subsection-title">계획 분기 및 대상 환경</h3>
-            <span class="plan-subsection-caption">배포 위치·이름 규칙·공유 여부에 따라 아래 실행 계획 단계와 맞춤 옵션이 실시간으로 분기됩니다</span>
+            ${boundaryBadge}
+            <span class="plan-subsection-caption">배포 경계·이름 규칙·공유 여부에 따라 아래 실행 계획과 단계별 맞춤 옵션이 분기됩니다</span>
           </div>
         </div>
         ${this.targetFields(locked, { includePrefix: true })}
@@ -1624,10 +1661,14 @@ export class BundlePanel {
     }
     const restoreControls = this.restoreConfigControlsHtml(locked);
     if (!restoreControls && !extraBundleHtml) return "";
+    const modeBadge = m.mode === "create"
+      ? `<span class="side-badge status-warning">부재 리소스 재생성</span>`
+      : `<span class="count-pill">기존 설정 업데이트</span>`;
     return `<div class="plan-subsection plan-branch-section">
       <div class="plan-subsection-head">
         <div class="plan-subsection-title-group">
-          <h3 class="plan-subsection-title">복원 범위 및 충돌 처리 분기</h3>
+          <h3 class="plan-subsection-title">복원 계획 분기 결정</h3>
+          ${modeBadge}
         </div>
       </div>
       ${restoreControls}
@@ -1635,109 +1676,217 @@ export class BundlePanel {
     </div>`;
   }
 
-  unifiedPlanZoneHtml(locked, orderedSteps = null, optionNotesBySource = null) {
+  planStatusBadgeHtml(stepCount) {
+    const plan = this.model?.plan;
+    if (plan) {
+      const confirmedLen = Array.isArray(plan.agentPlan?.steps) && plan.agentPlan.steps.length
+        ? plan.agentPlan.steps.length
+        : (Array.isArray(plan.actions) ? plan.actions.length : stepCount);
+      return `<span class="side-badge verified">${confirmedLen}단계 확정</span>`;
+    }
+    if (this.autoReviewPending) {
+      return `<span class="side-badge step-current">서버·에이전트 검증 중…</span>`;
+    }
+    if (this.planStale) {
+      return `<span class="side-badge status-warning">옵션 변경됨 · 확정 전 미리보기</span>`;
+    }
+    return `<span class="count-pill">위상 순서 ${stepCount}단계</span>`;
+  }
+
+  unifiedPlanZoneHtml(locked, orderedSteps = null, optionNotesBySource = null, optionsByStepNum = null) {
     const m = this.model, plan = m.plan;
     const clone = m.mode === "clone";
     const steps = orderedSteps || this.orderedPlanNodes();
-    if (plan) {
-      const showDest = Boolean(clone && plan.target && (m.targetGroup || this.isCrossSubscription()));
-      const hasAgentSteps = Boolean(plan.agentPlan && Array.isArray(plan.agentPlan.steps) && plan.agentPlan.steps.length);
-      const agentCardHtml = plan.agentPlan
-        ? renderAgentPlanCard(plan.agentPlan, {
-            esc,
-            icon,
-            formatTime: (val) => this.time(val),
-            actions: plan.actions || [],
-            clone,
-            optionNotesBySource,
-          })
-        : "";
-      const fallbackActionTable = hasAgentSteps
-        ? ""
-        : `<div class="plan-subsection">
-            <div class="plan-subsection-head">
-              <div class="plan-subsection-title-group">
-                <h3 class="plan-subsection-title">단계별 실행 계획</h3>
-                <span class="count-pill">${plan.actions.length}단계 확정</span>
-              </div>
-            </div>
-            <div class="table-scroll plan-table-wrap">
-              <table class="plan-table" aria-label="${clone ? "확정된 복제 실행 계획" : "확정된 복원 실행 계획"}">
-                <thead>
-                  <tr>
-                    <th class="plan-col-step">순서</th>
-                    <th class="plan-col-resource">${clone ? "원본 → 대상 리소스" : "대상 리소스"}</th>
-                    <th class="plan-col-op">작업</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${plan.actions.map((action, idx) => {
-                    const srcId = String(action.sourceResourceId || action.resourceId || "");
-                    const srcKey = srcId.toLowerCase();
-                    const srcName = srcId.split("/").at(-1);
-                    const label = clone && srcName && srcName !== action.name
-                      ? `${esc(srcName)} ${icon("arrow")} <strong data-preview-for="${esc(srcKey)}">${esc(action.name)}</strong>`
-                      : `<strong data-preview-for="${esc(srcKey)}">${esc(action.name)}</strong>`;
-                    return `<tr title="${esc(action.resourceId)}"><td class="plan-col-step"><span class="agent-step-num">${idx + 1}</span></td><td class="plan-col-resource"><span class="plan-item-mapping">${label}</span></td><td class="plan-col-op"><span class="relation-label">${action.wasPresent ? "업데이트" : "생성"}</span></td></tr>`;
-                  }).join("")}
-                </tbody>
-              </table>
-            </div>
-          </div>`;
-      return `${showDest ? `<p class="clone-destination">${icon("arrow")}확정 대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}${agentCardHtml}${fallbackActionTable}${adjustmentList(plan)}`;
+    const stepByNodeKey = new Map(steps.map((s) => [s.nodeKey, s]));
+    const { relatedEdges, nodes } = this.relatedContext();
+    const leftOut = new Set((m.excludedRelated || []).map(key));
+    const skippedSharedNames = clone && !this.isCrossBoundary()
+      ? relatedEdges
+          .filter((e) => e.relation !== "required" && e.relationClass !== "exclusive" && (!m.includeRelated || leftOut.has(key(e.to))))
+          .map((e) => nodes.get(key(e.to))?.name || e.to.split("/").at(-1))
+      : [];
+
+    const agentPlan = plan?.agentPlan && typeof plan.agentPlan === "object" ? plan.agentPlan : null;
+    const hasAgentSteps = Boolean(agentPlan && Array.isArray(agentPlan.steps) && agentPlan.steps.length);
+    const actionByKey = new Map(
+      (Array.isArray(plan?.actions) ? plan.actions : []).map((act) => [key(act.resourceId || ""), act]),
+    );
+    const showDest = Boolean(clone && plan?.target && (m.targetGroup || this.isCrossSubscription()));
+
+    let ledgerRows = [];
+    if (hasAgentSteps) {
+      ledgerRows = agentPlan.steps.map((aStep, idx) => {
+        const stepNum = Number(aStep.step) || (idx + 1);
+        const act = actionByKey.get(key(aStep.resourceId || ""));
+        const srcId = String(aStep.sourceResourceId || act?.sourceResourceId || "");
+        const srcKey = key(srcId);
+        const fallbackEntry = stepByNodeKey.get(srcKey);
+        const srcName = fallbackEntry
+          ? (fallbackEntry.isChild && fallbackEntry.parentNode ? `${fallbackEntry.parentNode.name} / ${fallbackEntry.node.name}` : fallbackEntry.node.name)
+          : (srcId.split("/").at(-1) || "");
+        const targetName = aStep.name || act?.name || fallbackEntry?.targetName || String(aStep.resourceId || "").split("/").at(-1);
+        const opText = aStep.operation === "clone" || aStep.operation === "create-clone"
+          ? "복제 생성"
+          : (aStep.operation === "update" ? "업데이트" : "생성");
+        const precond = Array.isArray(aStep.preconditions) && aStep.preconditions.length ? aStep.preconditions[0] : "";
+        const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(srcKey) : "";
+        const checkText = [
+          optNote || "",
+          precond ? `사전 점검: ${precond}` : "",
+          aStep.verification ? `검증: ${aStep.verification}` : "",
+        ].filter(Boolean).join(" · ");
+        return {
+          step: stepNum,
+          srcKey,
+          titleId: aStep.resourceId || srcId,
+          displayOrigin: srcName,
+          targetName,
+          isChild: Boolean(fallbackEntry?.isChild),
+          typeText: aStep.label || aStep.resourceType || fallbackEntry?.node?.label || "",
+          apiVersion: aStep.apiVersion || fallbackEntry?.node?.captureApiVersion || "",
+          rationaleText: aStep.rationale || fallbackEntry?.rationaleText || "",
+          checkText,
+          opText,
+          riskClass: aStep.risk === "medium" || aStep.risk === "high" ? "placeholder" : "",
+        };
+      });
+    } else if (plan && Array.isArray(plan.actions) && plan.actions.length) {
+      ledgerRows = plan.actions.map((act, idx) => {
+        const stepNum = Number(act.step) || (idx + 1);
+        const srcId = String(act.sourceResourceId || act.resourceId || "");
+        const srcKey = key(srcId);
+        const fallbackEntry = stepByNodeKey.get(srcKey);
+        const srcName = fallbackEntry
+          ? (fallbackEntry.isChild && fallbackEntry.parentNode ? `${fallbackEntry.parentNode.name} / ${fallbackEntry.node.name}` : fallbackEntry.node.name)
+          : (srcId.split("/").at(-1) || act.name);
+        const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(srcKey) : "";
+        return {
+          step: stepNum,
+          srcKey,
+          titleId: act.resourceId || srcId,
+          displayOrigin: srcName,
+          targetName: act.name,
+          isChild: Boolean(fallbackEntry?.isChild),
+          typeText: fallbackEntry?.node?.label || act.resourceType || "",
+          apiVersion: act.apiVersion || fallbackEntry?.node?.captureApiVersion || "",
+          rationaleText: fallbackEntry?.rationaleText || (act.wasPresent ? "백업 시점 형상으로 기존 설정을 업데이트합니다." : "지정된 대상 환경에 리소스를 생성합니다."),
+          checkText: optNote || "",
+          opText: act.wasPresent ? "업데이트" : "생성",
+          riskClass: "",
+        };
+      });
+    } else {
+      ledgerRows = steps.map((entry) => {
+        const { step, node, nodeKey, isChild, parentNode, targetName, roleText, rationaleText } = entry;
+        const displayOrigin = isChild && parentNode ? `${parentNode.name} / ${node.name}` : node.name;
+        const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(nodeKey) : "";
+        return {
+          step,
+          srcKey: nodeKey,
+          titleId: node.id,
+          displayOrigin,
+          targetName,
+          isChild,
+          typeText: node.label || node.resourceType || "",
+          apiVersion: node.captureApiVersion || "",
+          rationaleText,
+          checkText: optNote || "",
+          opText: roleText,
+          riskClass: "",
+        };
+      });
     }
 
-    const statusBadge = this.autoReviewPending
-      ? `<span class="side-badge step-current">서버·에이전트 검증 중…</span>`
-      : this.planStale
-        ? `<span class="side-badge status-warning">옵션 변경됨 · 확정 전 미리보기</span>`
-        : `<span class="count-pill">위상 순서 ${steps.length}단계</span>`;
-    const tableHtml = steps.length
-      ? `<div class="table-scroll plan-table-wrap">
-          <table class="plan-table unified-plan-table" aria-label="${clone ? "단계별 복제 실행 계획 미리보기" : "단계별 복원 실행 계획 미리보기"}">
-            <thead>
-              <tr>
-                <th class="plan-col-step">순서</th>
-                <th class="plan-col-resource">${clone ? "원본 → 생성될 리소스 · 종류" : "대상 리소스 · 종류"}</th>
-                <th class="plan-col-rationale">계획 근거 · 맞춤 옵션 연결</th>
-                <th class="plan-col-op">역할 · 처리</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${steps.map((entry) => {
-                const { step, node, nodeKey, isChild, parentNode, targetName, roleText, rationaleText } = entry;
-                const displayOrigin = isChild && parentNode ? `${parentNode.name} / ${node.name}` : node.name;
-                const mappingHtml = clone && !isChild
-                  ? `<span class="plan-item-mapping">${esc(displayOrigin)} ${icon("arrow")} <strong data-preview-for="${esc(nodeKey)}">${esc(targetName)}</strong></span>`
-                  : `<span class="plan-item-mapping"><strong data-preview-for="${esc(nodeKey)}">${esc(displayOrigin)}</strong></span>`;
-                const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(nodeKey) : "";
-                return `<tr title="${esc(node.id)}">
-                  <td class="plan-col-step"><span class="agent-step-num">${step}</span></td>
-                  <td class="plan-col-resource">
-                    <div class="agent-step-ident">
-                      ${mappingHtml}
-                      <small>${esc(node.label || node.resourceType || "")}${node.captureApiVersion ? ` · API <code>${esc(node.captureApiVersion)}</code>` : ""}</small>
-                    </div>
-                  </td>
-                  <td class="plan-col-rationale">
-                    <p class="agent-step-rationale">${esc(rationaleText)}</p>
-                    ${optNote ? `<small class="agent-step-check">${esc(optNote)}</small>` : ""}
-                  </td>
-                  <td class="plan-col-op"><span class="relation-label">${esc(roleText)}</span></td>
-                </tr>`;
-              }).join("")}
-            </tbody>
-          </table>
+    const recalled = Array.isArray(agentPlan?.recalledMemories) ? agentPlan.recalledMemories : [];
+    const planVer = Number(agentPlan?.planVersion) || 1;
+    const isFoundry = agentPlan?.engineMode === "foundry-agent" || agentPlan?.provider === "foundry";
+    const engineBadge = agentPlan
+      ? `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(isFoundry ? `Foundry Agent${agentPlan.model ? ` · ${agentPlan.model}` : ""}` : "적응형 제어 평면 에이전트")}</span><span class="count-pill">계획 v${planVer}</span>`
+      : "";
+    const memoryBtn = agentPlan
+      ? `<button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리${recalled.length ? ` (${recalled.length})` : ""}</button>`
+      : "";
+    const skippedChip = skippedSharedNames.length
+      ? `<span class="count-pill" title="분기에 따라 새 리소스 생성 단계를 생략하고 원본 리소스를 공유 참조합니다">원본 공유 유지: ${esc(skippedSharedNames.join(", "))}</span>`
+      : "";
+    const strategyHtml = (agentPlan?.strategy || agentPlan?.summary)
+      ? `<p class="agent-strategy-text">${esc(agentPlan.strategy || agentPlan.summary)}</p>`
+      : "";
+    const fallbackHtml = agentPlan?.fallbackReason
+      ? `<p class="agent-fallback-note" role="note">${icon("info")}<span>Foundry 원격 호출 대신 로컬 적응형 계획 엔진으로 전환했습니다 (${esc(agentPlan.fallbackReason)}). 단계별 피드백 보정과 진화 메모리는 동일하게 동작합니다.</span></p>`
+      : "";
+    const recalledHtml = recalled.length
+      ? `<details class="agent-memory-drawer">
+          <summary>${icon("layers")}이전 실행에서 학습된 진화 메모리 ${recalled.length}건을 계획에 반영했습니다</summary>
+          <ul class="agent-memory-list">
+            ${recalled.map((mem) => `<li>
+              <span class="relation-label placeholder">${esc(mem.kind || "")}</span>
+              <strong>${esc(mem.resourceType || "")}</strong>
+              <small>${esc(mem.summary || mem.reason || mem.apiVersion || mem.fieldPath || "")}</small>
+            </li>`).join("")}
+          </ul>
+        </details>`
+      : "";
+
+    const ledgerHtml = ledgerRows.length
+      ? `<div class="plan-ledger-wrap">
+          <div class="plan-ledger-cols" aria-hidden="true">
+            <span class="plan-col-step">순서</span>
+            <span class="plan-col-resource">${clone ? "원본 → 대상 리소스 · 종류" : "대상 리소스 · 종류"}</span>
+            <span class="plan-col-rationale">계획 근거 · 맞춤 옵션 연결</span>
+            <span class="plan-col-op">작업</span>
+          </div>
+          <ol class="plan-step-ledger" aria-label="${clone ? "단계별 복제 실행 계획 및 맞춤 옵션" : "단계별 복원 실행 계획 및 맞춤 옵션"}">
+            ${ledgerRows.map((row) => {
+              const stepOpts = optionsByStepNum instanceof Map ? (optionsByStepNum.get(row.step) || []) : [];
+              const previewAttr = row.srcKey ? ` data-preview-for="${esc(row.srcKey)}"` : "";
+              const mappingHtml = clone && !row.isChild && row.displayOrigin && row.displayOrigin !== row.targetName
+                ? `<span class="plan-item-mapping">${esc(row.displayOrigin)} ${icon("arrow")} <strong${previewAttr}>${esc(row.targetName)}</strong></span>`
+                : `<span class="plan-item-mapping"><strong${previewAttr}>${esc(clone && !row.isChild ? row.targetName : row.displayOrigin)}</strong></span>`;
+              const subTypeHtml = row.typeText
+                ? `<small>${esc(row.typeText)}${row.apiVersion ? ` · API <code>${esc(row.apiVersion)}</code>` : ""}</small>`
+                : "";
+              const inlineOptsHtml = stepOpts.length
+                ? `<div class="plan-ledger-options" role="group" aria-label="단계 ${row.step} 맞춤 옵션">
+                    <div class="plan-option-list">${stepOpts.join("")}</div>
+                  </div>`
+                : "";
+              return `<li class="plan-ledger-step ${stepOpts.length ? "has-options" : ""}" data-plan-step="${row.step}">
+                <div class="plan-ledger-main" title="${esc(row.titleId || "")}">
+                  <div class="plan-col-step"><span class="agent-step-num">${row.step}</span></div>
+                  <div class="plan-col-resource">
+                    <div class="agent-step-ident">${mappingHtml}${subTypeHtml}</div>
+                  </div>
+                  <div class="plan-col-rationale">
+                    <p class="agent-step-rationale">${esc(row.rationaleText)}</p>
+                    ${row.checkText ? `<small class="agent-step-check">${esc(row.checkText)}</small>` : ""}
+                  </div>
+                  <div class="plan-col-op"><span class="relation-label ${row.riskClass}">${esc(row.opText)}</span></div>
+                </div>
+                ${inlineOptsHtml}
+              </li>`;
+            }).join("")}
+          </ol>
         </div>`
       : "";
-    return `<div class="plan-draft plan-subsection">
+
+    const adjustmentsMarkup = plan ? adjustmentList(plan) : "";
+    return `<div class="plan-subsection agent-plan-block" role="region" aria-label="단계별 실행 계획 및 맞춤 옵션">
       <div class="plan-subsection-head">
         <div class="plan-subsection-title-group">
-          <h3 class="plan-subsection-title">단계별 실행 계획</h3>
-          ${statusBadge}
+          <h3 class="plan-subsection-title">단계별 실행 계획 및 맞춤 옵션</h3>
+          ${engineBadge}
+          <span id="unified-plan-status-slot">${this.planStatusBadgeHtml(ledgerRows.length)}</span>
+          ${skippedChip}
         </div>
+        ${memoryBtn}
       </div>
-      ${tableHtml}
+      ${showDest ? `<p class="clone-destination">${icon("arrow")}확정 대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}
+      ${strategyHtml}
+      ${fallbackHtml}
+      ${recalledHtml}
+      ${ledgerHtml}
+      <div id="unified-adjustments-zone" class="unified-adjustments-zone">${adjustmentsMarkup}</div>
     </div>`;
   }
 
@@ -1809,33 +1958,38 @@ export class BundlePanel {
         if (srcKey) stepNumByNodeKey.set(srcKey, Number(stepItem.step) || (idx + 1));
       });
       const optionNotesBySource = new Map();
-      const tailoredMarkup = isClone
-        ? this.smartCloneFields(locked, {
-            includeShareable: false,
-            stepNumByNodeKey,
-            optionNotesBySource,
-            asFlatList: true,
-          })
-        : this.restorePropertyFields(locked, {
-            stepNumByNodeKey,
-            optionNotesBySource,
-            asFlatList: true,
-          });
-      const tailoredSectionHtml = tailoredMarkup
+      const optionsByStepNum = new Map();
+      if (isClone) {
+        this.smartCloneFields(locked, {
+          includeShareable: false,
+          stepNumByNodeKey,
+          optionNotesBySource,
+          optionsByStepNum,
+          asFlatList: true,
+        });
+      } else {
+        this.restorePropertyFields(locked, {
+          stepNumByNodeKey,
+          optionNotesBySource,
+          optionsByStepNum,
+          asFlatList: true,
+        });
+      }
+      const orphanOpts = optionsByStepNum.get(999) || [];
+      const orphanSectionHtml = orphanOpts.length
         ? `<div class="plan-subsection plan-tailored-options">
             <div class="plan-subsection-head">
               <div class="plan-subsection-title-group">
-                <h3 class="plan-subsection-title">계획 리소스별 맞춤 옵션</h3>
-                <span class="plan-subsection-caption">체크 해제 시 안전한 기본값으로 먼저 실행하고 완료 후 Azure 포털 설정 항목으로 안내합니다</span>
+                <h3 class="plan-subsection-title">추가 맞춤 옵션</h3>
               </div>
             </div>
-            ${tailoredMarkup}
+            <div class="plan-option-list">${orphanOpts.join("")}</div>
           </div>`
         : "";
       innerBodyHtml = `<div class="panel-body restore-plan-body"><div class="bundle-review unified-plan-workbench">
         ${this.branchingSectionHtml(locked)}
-        <div id="unified-plan-zone" class="unified-plan-zone">${this.unifiedPlanZoneHtml(locked, orderedSteps, optionNotesBySource)}</div>
-        ${tailoredSectionHtml}
+        <div id="unified-plan-zone" class="unified-plan-zone">${this.unifiedPlanZoneHtml(locked, orderedSteps, optionNotesBySource, optionsByStepNum)}</div>
+        ${orphanSectionHtml}
         ${this.advancedOptionsDrawer(locked, { omitExtraBundle: true })}
         <div id="unified-footer-zone" class="unified-footer-zone">${this.unifiedFooterZoneHtml(locked)}</div>
       </div></div>`;
@@ -2146,6 +2300,7 @@ export class BundlePanel {
     includeShareable = true,
     stepNumByNodeKey = null,
     optionNotesBySource = null,
+    optionsByStepNum = null,
     asFlatList = false,
   } = {}) {
     const { chosen, topChosen, relatedEdges, nodes } = this.relatedContext();
@@ -2396,6 +2551,82 @@ export class BundlePanel {
       }
     }
 
+    for (const node of topChosen) {
+      const gun = node.cloneHints?.globalUniqueNaming;
+      if (gun && (m.cloneNameMode || "prefix") !== "direct") {
+        const meta = stepMeta(node);
+        const customName = m.smartNames?.[key(node.id)] ?? "";
+        const effName = resolveCloneTargetName(node, m) || node.name;
+        recordNote(meta.sourceNodeKey, "전역 고유 이름");
+        const anchorHtml = meta.stepAnchor
+          ? `<span class="option-step-anchor">단계 ${esc(meta.stepAnchor)} · <b data-option-name-for="${esc(meta.sourceNodeKey)}">${esc(meta.targetDisplay)}</b></span> `
+          : "";
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: `<div class="field config-item-card is-active field-span-2">
+            <label class="field">
+              <span class="field-label">${anchorHtml}전역 고유 리소스 이름 확인 · 개별 지정 (선택)</span>
+              <input type="text" data-smart-name="${esc(node.id)}" maxlength="63" value="${esc(customName)}" placeholder="${esc(`자동 정규화: ${effName}`)}" ${locked}>
+            </label>
+            <small class="field-hint">생성 엔드포인트: <code data-fqdn-preview-for="${esc(key(node.id))}" data-fqdn-suffix="${esc(gun.domainSuffix || "")}">${esc(`${effName}${gun.domainSuffix || ""}`)}</code> · ${esc(gun.rule || "")}</small>
+          </div>`,
+        });
+      }
+      if (node.cloneHints?.aksNodeResourceGroup) {
+        const origNrg = node.cloneHints.aksNodeResourceGroup;
+        const itemKey = `aks-nrg:${key(node.id)}`;
+        const checked = !deferredMap[itemKey];
+        const currentNrg = m.smartAksNodeRgs?.[key(node.id)] ?? "";
+        const effTarget = resolveCloneTargetName(node, m) || `${node.name}-copy`;
+        const effRg = m.targetGroup || String(node.id || "").split("/")[4] || "rg";
+        const effLoc = m.targetLocation || node.location || "koreacentral";
+        const suggestedNrg = `MC_${effRg}_${effTarget}_${effLoc}`.slice(0, 80);
+        const meta = stepMeta(node);
+        recordNote(meta.sourceNodeKey, "AKS 노드 리소스 그룹");
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: configItemCardHtml({
+            itemKey,
+            ...meta,
+            title: "AKS 노드 리소스 그룹 이름 (nodeResourceGroup)",
+            subtitle: node.name,
+            checked,
+            deferredHint: `원본 노드 RG(${origNrg}) 충돌을 피하도록 Azure가 새 노드 리소스 그룹을 자동 생성합니다 (권장)`,
+            bodyHtml: `<label class="field"><span class="field-label">지정할 노드 리소스 그룹 이름</span><input type="text" data-smart-aks-nrg="${esc(node.id)}" maxlength="80" value="${esc(currentNrg)}" placeholder="${esc(suggestedNrg)}" ${locked}></label><small class="field-hint">대상 구독 내에 아직 존재하지 않는 새 리소스 그룹 이름이어야 합니다 (원본: ${esc(origNrg)}).</small>`,
+            locked,
+          }),
+        });
+      }
+    }
+
+    if (this.isCrossBoundary()) {
+      const seenEnvRefs = new Set();
+      for (const edge of graph.edges || []) {
+        if (!selectedIds.has(key(edge.from)) || selectedIds.has(key(edge.to)) || edge.kind !== "shared") continue;
+        const refId = edge.referenceId || edge.to;
+        const refLow = key(refId);
+        if (!refLow.includes("/microsoft.app/managedenvironments/") || seenEnvRefs.has(refLow)) continue;
+        seenEnvRefs.add(refLow);
+        const fromNode = chosen.find((n) => key(n.id) === key(edge.from));
+        const meta = stepMeta(fromNode);
+        const curEnv = bindings[refLow] || "";
+        recordNote(meta.sourceNodeKey, "Container Apps 환경 연결");
+        const anchorHtml = meta.stepAnchor
+          ? `<span class="option-step-anchor">단계 ${esc(meta.stepAnchor)} · <b data-option-name-for="${esc(meta.sourceNodeKey)}">${esc(meta.targetDisplay)}</b></span> `
+          : "";
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: `<div class="field config-item-card is-active field-span-2">
+            <label class="field">
+              <span class="field-label">${anchorHtml}대상 Container Apps 관리형 환경 ARM ID — 필수</span>
+              <input type="text" data-smart-binding-custom="${esc(refId)}" value="${esc(curEnv)}" placeholder="/subscriptions/.../providers/Microsoft.App/managedEnvironments/<env>" ${locked}>
+            </label>
+            <small class="field-hint">타 구독·리전 복제 시 대상 리전의 Container Apps Environment ARM ID를 연결해야 합니다.</small>
+          </div>`,
+        });
+      }
+    }
+
     for (const pfxEntry of this.pfxCertificateEntries(topChosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
       entries.push(pfxEntry);
     }
@@ -2403,6 +2634,17 @@ export class BundlePanel {
     if (!entries.length) return "";
     if (stepNumByNodeKey instanceof Map) {
       entries.sort((a, b) => a.stepOrder - b.stepOrder);
+    }
+    if (optionsByStepNum instanceof Map) {
+      const fallbackStep = stepNumByNodeKey instanceof Map && stepNumByNodeKey.size
+        ? Math.min(...stepNumByNodeKey.values())
+        : 1;
+      for (const entry of entries) {
+        const bucketKey = entry.stepOrder && entry.stepOrder !== 999 ? entry.stepOrder : fallbackStep;
+        const bucket = optionsByStepNum.get(bucketKey) || [];
+        bucket.push(entry.html);
+        optionsByStepNum.set(bucketKey, bucket);
+      }
     }
     const inner = entries.map((e) => e.html).join("");
     return asFlatList ? `<div class="plan-option-list">${inner}</div>` : `<div class="smart-clone-grid">${inner}</div>`;
@@ -2453,6 +2695,7 @@ export class BundlePanel {
   restorePropertyFields(locked, {
     stepNumByNodeKey = null,
     optionNotesBySource = null,
+    optionsByStepNum = null,
     asFlatList = false,
   } = {}) {
     const { chosen, topChosen } = this.relatedContext();
@@ -2628,6 +2871,17 @@ export class BundlePanel {
     if (!entries.length) return "";
     if (stepNumByNodeKey instanceof Map) {
       entries.sort((a, b) => a.stepOrder - b.stepOrder);
+    }
+    if (optionsByStepNum instanceof Map) {
+      const fallbackStep = stepNumByNodeKey instanceof Map && stepNumByNodeKey.size
+        ? Math.min(...stepNumByNodeKey.values())
+        : 1;
+      for (const entry of entries) {
+        const bucketKey = entry.stepOrder && entry.stepOrder !== 999 ? entry.stepOrder : fallbackStep;
+        const bucket = optionsByStepNum.get(bucketKey) || [];
+        bucket.push(entry.html);
+        optionsByStepNum.set(bucketKey, bucket);
+      }
     }
     const inner = entries.map((e) => e.html).join("");
     return asFlatList ? `<div class="plan-option-list">${inner}</div>` : `<div class="smart-clone-grid">${inner}</div>`;
@@ -2883,17 +3137,17 @@ export class BundlePanel {
       if (hadPlan && !this.model.plan) {
         const locked = (this.model.busy || this.isJobRunning()) ? "disabled" : "";
         const orderedSteps = this.orderedPlanNodes();
-        const stepNumByNodeKey = new Map(orderedSteps.map((s) => [s.nodeKey, s.step]));
-        const optionNotesBySource = new Map();
-        if (this.model.mode === "clone") {
-          this.smartCloneFields(locked, { includeShareable: false, stepNumByNodeKey, optionNotesBySource, asFlatList: true });
+        const statusSlot = this.root?.querySelector?.("#unified-plan-status-slot");
+        if (statusSlot) {
+          statusSlot.innerHTML = this.planStatusBadgeHtml(orderedSteps.length);
         } else {
-          this.restorePropertyFields(locked, { stepNumByNodeKey, optionNotesBySource, asFlatList: true });
+          const planZone = this.root?.querySelector?.("#unified-plan-zone");
+          if (planZone && !planZone.querySelector?.("input, textarea, select")) {
+            planZone.innerHTML = this.unifiedPlanZoneHtml(locked, orderedSteps);
+          }
         }
-        const planZone = this.root?.querySelector?.("#unified-plan-zone");
-        if (planZone) {
-          planZone.innerHTML = this.unifiedPlanZoneHtml(locked, orderedSteps, optionNotesBySource);
-        }
+        const adjZone = this.root?.querySelector?.("#unified-adjustments-zone");
+        if (adjZone) adjZone.innerHTML = "";
         const footerZone = this.root?.querySelector?.("#unified-footer-zone");
         if (footerZone) {
           footerZone.innerHTML = this.unifiedFooterZoneHtml(locked);
@@ -2991,6 +3245,12 @@ export class BundlePanel {
       }
       for (const optLabel of this.root.querySelectorAll("[data-option-name-for]")) {
         if (optLabel.dataset.optionNameFor === nKey) optLabel.textContent = targetName || node.name;
+      }
+      for (const fqdnEl of this.root.querySelectorAll("[data-fqdn-preview-for]")) {
+        if (fqdnEl.dataset.fqdnPreviewFor === nKey) {
+          const sfx = fqdnEl.dataset.fqdnSuffix || "";
+          fqdnEl.textContent = `${targetName || node.name}${sfx}`;
+        }
       }
       if (node.cloneHints?.dnsLabel && this.autoPrefilledDns?.has(nKey)) {
         const nextDns = suggestCloneDnsLabel(node.cloneHints.dnsLabel, this.model, targetName, node.name);
@@ -3091,6 +3351,14 @@ export class BundlePanel {
     if (target.dataset?.smartKv) {
       this.model.smartKeyVaultCerts ||= {};
       this.model.smartKeyVaultCerts[target.dataset.smartKv] = target.value;
+      this.invalidate();
+      this.syncPlanPaneAfterInput(hadPlan);
+      this.updateGates();
+      return;
+    }
+    if (target.dataset?.smartAksNrg) {
+      this.model.smartAksNodeRgs ||= {};
+      this.model.smartAksNodeRgs[key(target.dataset.smartAksNrg)] = target.value;
       this.invalidate();
       this.syncPlanPaneAfterInput(hadPlan);
       this.updateGates();

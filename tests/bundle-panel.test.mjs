@@ -229,20 +229,23 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
     ],
     addresses: [],
   };
-  const planZone = { innerHTML: "" };
+  const statusSlot = { innerHTML: "" };
   const footerZone = { innerHTML: "" };
+  const adjZone = { innerHTML: "stale-adj" };
   const previewNode = { dataset: { previewFor: agwId.toLowerCase() }, textContent: "" };
   const optionNameNode = { dataset: { optionNameFor: pipId.toLowerCase() }, textContent: "" };
   const root = {
     innerHTML: "",
     querySelector(sel) {
-      if (sel === "#unified-plan-zone") return planZone;
+      if (sel === "#unified-plan-status-slot") return statusSlot;
       if (sel === "#unified-footer-zone") return footerZone;
+      if (sel === "#unified-adjustments-zone") return adjZone;
       return null;
     },
     querySelectorAll(sel) {
       if (sel === "[data-preview-for]") return [previewNode];
       if (sel === "[data-option-name-for]") return [optionNameNode];
+      if (sel === "[data-fqdn-preview-for]") return [];
       return [];
     },
   };
@@ -266,16 +269,20 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
   panel.renderEmbedded();
   assert.match(root.innerHTML, /복제 계획 및 옵션/);
   assert.doesNotMatch(root.innerHTML, /id="restore-step-4"/);
+  assert.match(root.innerHTML, /동일 리소스 그룹 · 새 이름 필수/);
   const branchIdx = root.innerHTML.indexOf("계획 분기 및 대상 환경");
-  const planIdx = root.innerHTML.indexOf("단계별 실행 계획");
-  const optIdx = root.innerHTML.indexOf("계획 리소스별 맞춤 옵션");
-  assert.ok(branchIdx !== -1 && planIdx > branchIdx && optIdx > planIdx);
-  // Default branch includes all 3 topological steps (pip-web & waf-web before agw-web) + step-anchored DNS option
+  const ledgerIdx = root.innerHTML.indexOf("단계별 실행 계획 및 맞춤 옵션");
+  const step1Idx = root.innerHTML.indexOf('data-plan-step="1"');
+  const dnsOptIdx = root.innerHTML.indexOf("공용 IP DNS 도메인 레이블");
+  const step2Idx = root.innerHTML.indexOf('data-plan-step="2"');
+  const step3Idx = root.innerHTML.indexOf('data-plan-step="3"');
+  assert.ok(branchIdx !== -1 && ledgerIdx > branchIdx);
+  // Step 1's tailored DNS option is embedded directly inside Step 1 BEFORE Step 2 & Step 3!
+  assert.ok(step1Idx > ledgerIdx && dnsOptIdx > step1Idx && step2Idx > dnsOptIdx && step3Idx > step2Idx);
   assert.match(root.innerHTML, /위상 순서 3단계/);
   assert.match(root.innerHTML, /copy-pip-web/);
   assert.match(root.innerHTML, /copy-waf-web/);
   assert.match(root.innerHTML, /copy-agw-web/);
-  assert.match(root.innerHTML, /option-step-anchor/);
 
   // Branching decision: switching shareable WAF Policy to "share" immediately branches the plan from 3 steps -> 2 steps!
   await panel.click({
@@ -287,9 +294,10 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
   });
   assert.match(root.innerHTML, /위상 순서 2단계/);
   assert.doesNotMatch(root.innerHTML, /copy-waf-web/);
+  assert.match(root.innerHTML, /원본 공유 유지: waf-web/);
   assert.match(root.innerHTML, /원본 공유 참조\(waf-web\)/);
 
-  // Confirmed plan renders inside the same unified Step 03 and collapses/re-expands via header toggle
+  // Confirmed plan renders inside the same unified Step 03 ledger while keeping inline step options!
   panel.model.plan = {
     id: "p1", approvalSha256: "sha", expiresAt: "2026-11-23T00:00:00Z",
     actions: [
@@ -299,7 +307,8 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
   };
   panel.renderEmbedded();
   assert.equal(panel.isStep3Expanded(), true);
-  assert.match(root.innerHTML, /계획 확정됨/);
+  assert.match(root.innerHTML, /2단계 확정/);
+  assert.match(root.innerHTML, /공용 IP DNS 도메인 레이블/);
   assert.match(root.innerHTML, /복제 실행/);
 
   await panel.click({ target: { closest: (sel) => sel === "[data-restore-step-toggle]" ? { dataset: { restoreStepToggle: "3" }, disabled: false } : null } });
@@ -308,14 +317,59 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
   await panel.click({ target: { closest: (sel) => sel === "[data-restore-step-toggle]" ? { dataset: { restoreStepToggle: "3" }, disabled: false } : null } });
   assert.equal(panel.isStep3Expanded(), true);
 
-  // Editing prefix invalidates confirmed plan in-place without re-rendering inputs and updates preview names live
+  // Editing prefix invalidates confirmed plan in-place without re-rendering ledger inputs and updates preview names live
   panel.input({ target: { id: "bundle-prefix", value: "dr" } });
   assert.equal(panel.model.plan, null);
   assert.equal(panel.planStale, true);
-  assert.match(planZone.innerHTML, /옵션 변경됨 · 확정 전 미리보기/);
+  assert.match(statusSlot.innerHTML, /옵션 변경됨 · 확정 전 미리보기/);
+  assert.equal(adjZone.innerHTML, "");
   assert.match(footerZone.innerHTML, /변경 사항으로 복제 계획 확정/);
   assert.equal(previewNode.textContent, "dr-agw-web");
   assert.equal(optionNameNode.textContent, "dr-pip-web");
+});
+
+test("plan-derived inline step options cover Storage global FQDN preview and AKS nodeResourceGroup override", () => {
+  const saId = "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Storage/storageAccounts/alertbotdatast";
+  const aksId = "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.ContainerService/managedClusters/aks-prod";
+  const graph = {
+    nodes: [
+      {
+        id: saId, name: "alertbotdatast", label: "Storage Account",
+        resourceType: "microsoft.storage/storageaccounts", location: "koreacentral", restoreSupported: true,
+        cloneHints: { globalUniqueNaming: { domainSuffix: ".blob.core.windows.net", rule: "3~24자 소문자·숫자" } },
+      },
+      {
+        id: aksId, name: "aks-prod", label: "AKS Cluster",
+        resourceType: "microsoft.containerservice/managedclusters", location: "koreacentral", restoreSupported: true,
+        cloneHints: { aksNodeResourceGroup: "MC_rg1_aks-prod_koreacentral" },
+      },
+    ],
+    edges: [],
+    addresses: [],
+  };
+  const fqdnEl = { dataset: { fqdnPreviewFor: saId.toLowerCase(), fqdnSuffix: ".blob.core.windows.net" }, textContent: "" };
+  const root = { innerHTML: "", querySelector: () => null, querySelectorAll: (s) => (s === "[data-fqdn-preview-for]" ? [fqdnEl] : []) };
+  const panel = Object.create(BundlePanel.prototype);
+  Object.assign(panel, {
+    alive: true, embedded: true, intent: "clone", graph, root,
+    state: { runs: [{ id: "run1", capturedAt: "2026-11-22T07:00:00Z" }], current: {}, workspace: { subscription: "s1", resourceGroup: "rg1" } },
+    targets: { loading: false, loaded: true, error: "", enabled: true, currentSubscription: "s1", subscriptions: [{ subscriptionId: "s1", name: "운영 구독" }], groups: { s1: [{ name: "rg1", location: "koreacentral" }] } },
+    model: {
+      runId: "run1", selected: [saId, aksId], includeRelated: true, excludedRelated: [],
+      mode: "clone", clonePrefix: "dr", targetSubscription: "", targetGroup: "", targetLocation: "",
+      smartNames: {}, smartAksNodeRgs: { [aksId.toLowerCase()]: "MC_rg1_dr-aks-prod_koreacentral" },
+      deferredPortal: { [`aks-nrg:${aksId.toLowerCase()}`]: false },
+      referenceBindings: {}, ticket: "", reason: "", overridesText: "",
+      plan: null, result: null, error: "", busy: false,
+    },
+  });
+  panel.renderEmbedded();
+  assert.match(root.innerHTML, /dralertbotdatast\.blob\.core\.windows\.net/);
+  assert.match(root.innerHTML, /AKS 노드 리소스 그룹 이름/);
+  const payload = bundleReviewInput(panel.model, graph);
+  assert.ok(payload.overrides.some((o) => o.path === "properties.nodeResourceGroup" && o.value === "MC_rg1_dr-aks-prod_koreacentral"));
+  panel.input({ target: { id: "bundle-prefix", value: "stg" } });
+  assert.equal(fqdnEl.textContent, "stgalertbotdatast.blob.core.windows.net");
 });
 
 test("completed restore or clone renders safe Azure Portal resource links for primary and companion targets", () => {

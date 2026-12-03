@@ -1189,6 +1189,25 @@ def clone_hints(kind: str, body: JsonObject | None, raw: JsonObject | None = Non
         admin_user = _get(body, "properties.osProfile.adminUsername")
         if isinstance(admin_user, str) and admin_user:
             hints["vmAdminUsername"] = admin_user
+    if kind == AKS:
+        node_rg = _get(body, "properties.nodeResourceGroup")
+        if isinstance(node_rg, str) and node_rg:
+            hints["aksNodeResourceGroup"] = node_rg
+    if kind == STORAGE_ACCOUNT:
+        hints["globalUniqueNaming"] = {
+            "domainSuffix": ".blob.core.windows.net",
+            "rule": "Azure 전체에서 유일해야 하며 영문 소문자·숫자 3~24자만 허용됩니다(하이픈 자동 제거).",
+        }
+    elif kind == KEY_VAULT:
+        hints["globalUniqueNaming"] = {
+            "domainSuffix": ".vault.azure.net",
+            "rule": "Azure 전체에서 유일해야 하며 영문으로 시작하는 3~24자(영문·숫자·단일 하이픈)여야 합니다.",
+        }
+    elif kind == WEB_SITE:
+        hints["globalUniqueNaming"] = {
+            "domainSuffix": ".azurewebsites.net",
+            "rule": "전역 기본 호스트명(*.azurewebsites.net) 충돌을 피하기 위해 고유한 웹 앱 이름이 필요합니다.",
+        }
     return hints
 
 
