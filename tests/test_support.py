@@ -156,7 +156,7 @@ def test_official_backup_captures_settled_failed_or_canceled_roots_and_dependenc
         {
             "resourceType": "microsoft.network/firewallpolicies",
             "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Network/firewallPolicies/fwp-1",
-            "captureApiVersion": "2024-05-01",
+            "captureApiVersion": "2024-07-01",
             "raw": fwp,
         },
         {"/subscriptions/11111111-1111-1111-1111-111111111111/resourcegroups/rg/providers/microsoft.network/firewallpolicies/fwp-1"},
@@ -171,9 +171,22 @@ def test_official_backup_captures_settled_failed_or_canceled_roots_and_dependenc
         {
             "resourceType": "microsoft.compute/virtualmachines/extensions",
             "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-1/extensions/OmsAgentForLinux",
-            "captureApiVersion": "2024-07-01",
+            "captureApiVersion": "2024-11-01",
             "raw": vm_ext,
         },
         set(),
     )
+
+
+def test_all_official_and_contained_profiles_have_aligned_non_preview_ga_api_versions():
+    from armbackup.resource_profiles import PROFILE_APIS
+
+    for entry in CATALOG["resources"]:
+        rtype = entry["type"]
+        api = entry["apiVersion"]
+        assert not api.endswith("-preview"), rtype
+        assert PROFILE_APIS[rtype] == api, (rtype, PROFILE_APIS[rtype], api)
+        for child_type in entry["containedTypes"]:
+            child_api = PROFILE_APIS[child_type]
+            assert not child_api.endswith("-preview"), child_type
 

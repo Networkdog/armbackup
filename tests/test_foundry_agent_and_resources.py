@@ -25,11 +25,15 @@ from armbackup.resource_profiles import (
     STORAGE_ACCOUNT,
     STORAGE_BLOB_SERVICE,
     STORAGE_FILE_SERVICE,
+    STORAGE_MANAGEMENT_POLICY,
+    STORAGE_QUEUE_SERVICE,
+    STORAGE_TABLE_SERVICE,
     VM,
     VM_EXT,
     VNET,
     WEB_PLAN,
     WEB_SITE,
+    WEB_SITE_CONFIG,
     arm_identity,
     restore_projection,
 )
@@ -60,6 +64,8 @@ class MultiTypeArm:
                 ("/rulecollectiongroups", FW_RCG),
                 ("/blobservices", STORAGE_BLOB_SERVICE),
                 ("/fileservices", STORAGE_FILE_SERVICE),
+                ("/queueservices", STORAGE_QUEUE_SERVICE),
+                ("/tableservices", STORAGE_TABLE_SERVICE),
             ):
                 if path.lower().endswith(suffix):
                     parent_prefix = path[: -len(suffix)].lower() + suffix + "/"
@@ -884,5 +890,74 @@ def test_storage_account_data_protection_and_static_website_backup_diff_and_rest
     restored_blob_svc = console.arm.resources[blob_svc_id.lower()]
     assert restored_blob_svc["properties"]["changeFeed"] == {"enabled": False}
     assert restored_blob_svc["properties"]["staticWebsite"] == {"enabled": False}
+
+
+def test_backup_auto_upgrades_retired_api_version_and_captures_app_service_config_web(tmp_path: Any) -> None:
+    console = make_console(tmp_path)
+    plan_id = f"{SCOPE}/providers/Microsoft.Web/serverfarms/asp-prod"
+    site_id = f"{SCOPE}/providers/Microsoft.Web/sites/app-prod"
+    cfg_id = f"{site_id}/config/web"
+    kv_id = f"{SCOPE}/providers/Microsoft.KeyVault/vaults/kv-prod-01"
+
+    console.arm.resources[plan_id.lower()] = {
+        "id": plan_id, "name": "asp-prod", "type": WEB_PLAN,
+        "location": "koreacentral", "sku": {"name": "P1v3", "tier": "Premium0V3"},
+        "properties": {"provisioningState": "Succeeded", "reserved": True},
+    }
+    console.arm.resources[site_id.lower()] = {
+        "id": site_id, "name": "app-prod", "type": WEB_SITE,
+        "location": "koreacentral", "kind": "app,linux",
+        "properties": {"provisioningState": "Succeeded", "serverFarmId": plan_id, "httpsOnly": True},
+    }
+    console.arm.resources[cfg_id.lower()] = {
+        "id": cfg_id, "name": "web", "type": WEB_SITE_CONFIG,
+        "properties": {"alwaysOn": True, "ftpsState": "Disabled", "minTlsVersion": "1.2"},
+    }
+    console.arm.resources[kv_id.lower()] = {
+        "id": kv_id, "name": "kv-prod-01", "type": KEY_VAULT,
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "tenantId": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "sku": {"family": "A", "name": "standard"},
+            "enableRbacAuthorization": True,
+        },
+    }
+
+    # Simulate Azure retiring 2024-11-01 on Key Vault and advertising 2025-07-01 GA + 2025-09-01-preview
+    orig_request = console.arm.request
+
+    def arm_with_kv_retirement(
+        method: str, path: str, api_version: str | None = None, body: JsonObject | None = None,
+    ) -> JsonObject:
+        if path.lower() == kv_id.lower() and api_version == "2024-11-01":
+            raise ArmHttpError(
+                400,
+                "InvalidApiVersionParameter",
+                "The api-version '2024-11-01' is invalid. Supported versions are '2025-07-01, 2025-09-01-preview'.",
+                supported_api_versions=("2025-07-01", "2025-09-01-preview"),
+            )
+        return orig_request(method, path, api_version, body)
+
+    console.arm.request = arm_with_kv_retirement  # type: ignore[method-assign]
+    job: JsonObject = {"id": "job-all-res", "phase": "queued"}
+    res = console.backup(job, {
+        "label": "app-and-kv-ga-fallback",
+        "policy": {
+            "scopeIds": [f"/subscriptions/{SID}".lower()],
+            "types": [WEB_SITE, KEY_VAULT],
+            "tags": [],
+        },
+    })
+    assert res["status"] == "Captured"
+    assert res["partial"] is False
+    # Learned non-preview GA override (2025-07-01, never -preview) is persisted in agent memory
+    assert console.agent_memory.compiled_rules()["apiVersions"][KEY_VAULT] == "2025-07-01"
+    # App Service backup includes both parent site and contained config/web
+    site_run = console.read_run_resource(res["runId"], site_id)
+    captured_types = {e["resourceType"] for e in site_run["envelopes"]}
+    assert WEB_SITE in captured_types
+    assert WEB_SITE_CONFIG in captured_types
+
 
 

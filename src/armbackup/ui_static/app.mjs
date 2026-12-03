@@ -209,7 +209,6 @@ function isDemoStepOpen(stepNum) {
   const chosen = Boolean(restoreItem(store.state, ui.restoreTarget));
   const r = ui.restore;
   const hasIntent = Boolean(r?.resourceId && chosen && r.resourceId.toLowerCase() === ui.restoreTarget.toLowerCase());
-  const hasStage4 = Boolean(hasIntent && (r.plan || r.result || r.busy || r.failed));
   if (stepNum === 1) return !chosen ? true : Boolean(ui.restoreStepOverrides?.[1]);
   if (!chosen) return false;
   if (stepNum === 2) {
@@ -219,11 +218,7 @@ function isDemoStepOpen(stepNum) {
   if (!hasIntent) return false;
   if (stepNum === 3) {
     if (ui.restoreStepOverrides && Object.hasOwn(ui.restoreStepOverrides, 3)) return Boolean(ui.restoreStepOverrides[3]);
-    return !hasStage4;
-  }
-  if (stepNum === 4) {
-    if (ui.restoreStepOverrides && Object.hasOwn(ui.restoreStepOverrides, 4)) return Boolean(ui.restoreStepOverrides[4]);
-    return hasStage4;
+    return true;
   }
   return false;
 }
@@ -760,9 +755,38 @@ function restoreTargetPanel() {
     expanded: isDemoStepOpen(1), esc, icon, relativeTime, symbol, busy: ui.restore.busy,
   });
 }
-function demoOptionsSummary(r, resource, group, subScope) {
-  const hasStage4 = Boolean(r.plan || r.result || r.busy || r.failed);
+function demoUnifiedStepSummary(r, resource, group, subScope) {
   const isClone = r.intent === "clone";
+  if (r.result) {
+    const summaryText = `예시 ${isClone ? "복제" : "복원"} 완료 · ${r.result.targetId.split("/").at(-1)}`;
+    return {
+      state: "completed",
+      badgeText: "실행 완료",
+      badgeClass: "verified",
+      summaryText,
+      summaryHtml: `<strong>${esc(summaryText)}</strong>`,
+    };
+  }
+  if (r.busy) {
+    const summaryText = `예시 ${isClone ? "복제" : "복원"} 진행 중`;
+    return {
+      state: "active",
+      badgeText: "실행 중",
+      badgeClass: "step-current",
+      summaryText,
+      summaryHtml: `<strong>${esc(summaryText)}</strong>`,
+    };
+  }
+  if (r.failed) {
+    const summaryText = "예시 실행 오류 · 다시 확정 필요";
+    return {
+      state: "active",
+      badgeText: "실패",
+      badgeClass: "status-critical",
+      summaryText,
+      summaryHtml: `<strong>${esc(summaryText)}</strong>`,
+    };
+  }
   if (isClone) {
     const locText = `${subScope ? `${subScope.name} / ` : ""}${group?.name || "현재 RG"}`;
     const nameMode = CLONE_NAME_MODES.includes(r.nameMode) ? r.nameMode : "prefix";
@@ -773,24 +797,26 @@ function demoOptionsSummary(r, resource, group, subScope) {
         : nameMode === "direct"
           ? `직접 지정 "${r.name}"`
           : `접두사 "${r.clonePrefix || "원본 유지"}"`;
-    const summaryText = `${locText} · ${namingText} → ${r.name}`;
+    const countLabel = r.plan ? "1단계 확정" : "예상 1단계";
+    const summaryText = `${countLabel} · ${locText} · ${namingText} → ${r.name}`;
     return {
-      state: hasStage4 ? "completed" : "active",
-      badgeText: hasStage4 ? "선택 완료" : "진행 중",
-      badgeClass: hasStage4 ? "verified" : "step-current",
+      state: "active",
+      badgeText: r.plan ? "계획 확정됨" : "계획·옵션 구성",
+      badgeClass: r.plan ? "verified" : "step-current",
       summaryText,
-      summaryHtml: `<strong>${esc(locText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(namingText)}</span><span class="step-summary-sep" aria-hidden="true">→</span><strong>${esc(r.name)}</strong>`,
+      summaryHtml: `<strong>${esc(countLabel)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(locText)}</span><span class="step-summary-sep" aria-hidden="true">→</span><strong>${esc(r.name)}</strong>`,
     };
   }
   const observed = store.state.current[resource.id.toLowerCase()];
   const modeText = observed?.status === "present" ? "기존 설정 업데이트" : "삭제 리소스 재생성";
-  const summaryText = `${modeText} · 예시 안전 백업 후 적용`;
+  const countLabel = r.plan ? "1단계 확정" : "예상 1단계";
+  const summaryText = `${countLabel} · ${modeText} · 예시 안전 백업 후 적용`;
   return {
-    state: hasStage4 ? "completed" : "active",
-    badgeText: hasStage4 ? "선택 완료" : "진행 중",
-    badgeClass: hasStage4 ? "verified" : "step-current",
+    state: "active",
+    badgeText: r.plan ? "계획 확정됨" : "계획·옵션 구성",
+    badgeClass: r.plan ? "verified" : "step-current",
     summaryText,
-    summaryHtml: `<strong>${esc(modeText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>예시 안전 백업 후 적용</span>`,
+    summaryHtml: `<strong>${esc(countLabel)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(modeText)}</span>`,
   };
 }
 function renderRestorePlanSection() {
@@ -847,105 +873,83 @@ function renderRestorePlanSection() {
           : `<label class="field"><span class="field-label">새 리소스 이름 (${esc(resource.name)})</span><input type="text" id="target-name" value="${esc(r.directName ?? r.name)}" maxlength="63" placeholder="${esc(`${resource.name}-copy`)}" autocomplete="off"></label>`
   );
   const step3Expanded = isDemoStepOpen(3);
-  const step4Expanded = isDemoStepOpen(4);
-  const step3ReviewBar = `<div class="step-review-bar" id="demo-step3-review-bar" ${plan || step4Expanded || r.busy || r.result || r.failed ? "hidden" : ""}><span class="step-review-hint">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 옵션 지정을 마쳤다면 계획을 생성하세요." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</span><div class="step-review-cta"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button></div></div>`;
-  const settingsBodyHtml = isClone
-    ? `<div class="field"><span class="field-label">대상 구독 · 리소스 그룹</span>${cloneTargetBar}</div>
-      <div class="clone-naming-block">
-        <div class="field"><span class="field-label">새 리소스 이름 지정 방식</span><div class="segmented-choices" role="group" aria-label="새 리소스 이름 지정 방식">${modeButtons}</div></div>
-        <div class="smart-clone-grid">${demoNamingInputHtml}</div>
-      </div>
-      <small class="field-hint mono" id="target-id-preview"></small>`
-    : `<p class="plan-draft-note">${canUpdate ? "예시 프리뷰 모드입니다. 실환경에서는 연결 리소스 동반 복원과 불변 속성 처리 방식도 여기에서 선택할 수 있습니다." : "현재 부재가 확인된 예시 리소스를 원래 위치·이름으로 재생성합니다."}</p>`;
-  const planBodyHtml = r.result
+  const branchSectionHtml = isClone
+    ? `<div class="plan-subsection plan-branch-section">
+        <div class="plan-subsection-head">
+          <div class="plan-subsection-title-group">
+            <h3 class="plan-subsection-title">계획 분기 및 대상 환경</h3>
+            <span class="plan-subsection-caption">배포 위치와 이름 규칙에 따라 아래 실행 계획이 실시간으로 갱신됩니다</span>
+          </div>
+        </div>
+        <div class="field"><span class="field-label">대상 구독 · 리소스 그룹</span>${cloneTargetBar}</div>
+        <div class="clone-naming-block">
+          <div class="field"><span class="field-label">새 리소스 이름 지정 방식</span><div class="segmented-choices" role="group" aria-label="새 리소스 이름 지정 방식">${modeButtons}</div></div>
+          <div class="smart-clone-grid">${demoNamingInputHtml}</div>
+        </div>
+        <small class="field-hint mono" id="target-id-preview"></small>
+      </div>`
+    : `<div class="plan-subsection plan-branch-section">
+        <div class="plan-subsection-head">
+          <div class="plan-subsection-title-group">
+            <h3 class="plan-subsection-title">복원 범위 및 방식</h3>
+          </div>
+        </div>
+        <p class="plan-draft-note">${canUpdate ? "예시 프리뷰 모드입니다. 실환경에서는 연결 리소스 동반 복원과 불변 속성 처리 분기도 여기에서 함께 선택합니다." : "현재 부재가 확인된 예시 리소스를 원래 위치·이름으로 재생성합니다."}</p>
+      </div>`;
+
+  const unifiedBodyHtml = r.result
     ? renderRestoreResultHtml()
     : r.busy
       ? renderExecutionHtml()
       : r.failed
-        ? `<div class="notice error" data-persist>${icon("alert")}예시 작업을 완료하지 못했습니다. ${esc(r.error)}</div><p class="small-text muted">저장된 안전 백업은 삭제하지 않습니다. 데이터를 다시 확인한 뒤 계획을 새로 검토해 주세요.</p><div class="wizard-actions"><a class="button" href="#logs">예시 로그 보기</a><button class="button primary" data-action="retry-restore-review">계획 다시 검토</button></div>`
-        : plan
-          ? `<div class="bundle-plan">
-        <div class="plan-subsection">
-          <div class="plan-subsection-head">
-            <div class="plan-subsection-title-group">
-              <h3 class="plan-subsection-title">${isClone ? "생성될 리소스" : "적용 대상 리소스"}</h3>
-              <span class="count-pill">1개</span>
+        ? `<div class="notice error" data-persist>${icon("alert")}예시 작업을 완료하지 못했습니다. ${esc(r.error)}</div><p class="small-text muted">저장된 안전 백업은 삭제하지 않습니다. 데이터를 다시 확인한 뒤 계획을 새로 확정해 주세요.</p><div class="wizard-actions"><a class="button" href="#logs">예시 로그 보기</a><button class="button primary" data-action="retry-restore-review">계획 다시 구성</button></div>`
+        : `<div class="bundle-review unified-plan-workbench">
+            ${branchSectionHtml}
+            <div class="plan-subsection">
+              <div class="plan-subsection-head">
+                <div class="plan-subsection-title-group">
+                  <h3 class="plan-subsection-title">단계별 실행 계획</h3>
+                  <span class="${plan ? "side-badge verified" : "count-pill"}">${plan ? "1단계 확정" : "위상 순서 1단계"}</span>
+                </div>
+              </div>
+              <div class="table-scroll plan-table-wrap">
+                <table class="plan-table unified-plan-table" aria-label="${isClone ? "생성될 리소스 실행 계획" : "적용 대상 리소스 실행 계획"}">
+                  <thead><tr><th class="plan-col-step">순서</th><th class="plan-col-resource">${isClone ? "원본 → 대상 리소스" : "대상 리소스"}</th><th class="plan-col-rationale">계획 근거</th><th class="plan-col-op">작업</th></tr></thead>
+                  <tbody><tr><td class="plan-col-step"><span class="agent-step-num">1</span></td><td class="plan-col-resource"><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span>${plan ? `<small class="plan-row-sub mono">${esc(plan.targetId)}</small>` : `<small class="plan-row-sub">${esc(resource.typeLabel || resource.type)}</small>`}</td><td class="plan-col-rationale"><p class="agent-step-rationale">${isClone ? "원본을 변경하지 않고 지정 위치에 독립 리소스를 생성합니다." : (canUpdate ? "안전 백업 보관 후 백업 형상으로 업데이트합니다." : "부재 확인된 리소스를 백업 형상으로 재생성합니다.")}</p></td><td class="plan-col-op"><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></td></tr></tbody>
+                </table>
+              </div>
             </div>
-          </div>
-          <div class="table-scroll plan-table-wrap">
-            <table class="plan-table" aria-label="${isClone ? "생성될 리소스 목록" : "적용 대상 리소스 목록"}">
-              <thead><tr><th class="plan-col-step">순서</th><th>${isClone ? "원본 → 대상 리소스" : "대상 리소스"}</th><th class="plan-col-op">작업</th></tr></thead>
-              <tbody><tr><td class="plan-col-step"><span class="agent-step-num">1</span></td><td><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span><small class="plan-row-sub mono">${esc(plan.targetId)}</small></td><td class="plan-col-op"><span class="relation-label">${isClone || !canUpdate ? "생성" : "업데이트"}</span></td></tr></tbody>
-            </table>
-          </div>
-        </div>
-        <div class="plan-approval-footer">
-          <small class="plan-expiry-note">실제 Azure 미호출 · 브라우저 예시 데이터 기준</small>
-          ${isClone ? "" : `<label class="check-label"><input type="checkbox" id="restore-confirm" ${r.confirmed ? "checked" : ""}>예시 안전 백업 보관 후 예시 데이터를 복원합니다.</label>`}
-          <div class="plan-execute-row"><button class="button primary" type="button" id="execute-restore" data-action="execute-restore" ${isClone || r.confirmed ? "" : "disabled"}>${icon(isClone ? "layers" : "restore")}${isClone ? "예시 복제 실행" : "안전 백업 후 예시 복원"}</button><button class="button ghost small" type="button" data-action="restore-next">${icon("refresh")}다시 검토</button></div>
-        </div>
-      </div>`
-          : `<div class="plan-draft plan-subsection">
-        <div class="plan-subsection-head">
-          <div class="plan-subsection-title-group">
-            <h3 class="plan-subsection-title">${isClone ? "예상 복제 리소스" : "예상 복원 대상"}</h3>
-            <span class="count-pill">1개</span>
-          </div>
-        </div>
-        <div class="table-scroll plan-table-wrap">
-          <table class="plan-table" aria-label="${isClone ? "생성될 복제 리소스 목록" : "복원 적용 대상 목록"}">
-            <thead><tr><th>${isClone ? "원본 → 생성될 리소스" : "대상 리소스"}</th><th class="plan-col-op">역할 · 처리</th></tr></thead>
-            <tbody><tr><td><span class="plan-item-mapping">${isClone ? `${esc(resource.name)} ${icon("arrow")} <strong data-demo-target-name>${esc(r.name)}</strong>` : `<strong>${esc(resource.name)}</strong>`}</span></td><td class="plan-col-op"><span class="relation-label">${isClone ? "주 리소스" : (canUpdate ? "기존 설정 업데이트" : "삭제 리소스 재생성")}</span></td></tr></tbody>
-          </table>
-        </div>
-        <p class="plan-draft-note">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 실환경에서는 전용 공용 IP 동반 생성과 고유 DNS·사설 IP 자동 보정이 함께 적용됩니다." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</p>
-        <div class="plan-review-trigger"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button></div>
-      </div>`;
-  const optInfo = demoOptionsSummary(r, resource, group, subScope);
-  const planState = r.result ? "completed" : (r.busy || r.failed || plan) ? "active" : "upcoming";
-  const planBadgeText = r.result ? "실행 완료" : r.busy ? "실행 중" : r.failed ? "실패" : plan ? "검토 완료" : "검토 전";
-  const planBadgeClass = r.result || plan ? "verified" : r.failed ? "status-critical" : r.busy ? "step-current" : "unverified";
-  const planSummaryText = r.result
-    ? `예시 ${isClone ? "복제" : "복원"} 완료 · ${r.result.targetId.split("/").at(-1)}`
-    : r.busy
-      ? `예시 ${isClone ? "복제" : "복원"} 진행 중`
-      : r.failed
-        ? "예시 실행 오류 · 다시 검토 필요"
-        : plan
-          ? `1개 리소스 ${isClone ? "생성" : "적용"} · ${r.name}`
-          : `1개 리소스 ${isClone ? "예정" : "대상"} · 3단계 옵션 확인 후 계획 생성`;
+            ${plan
+              ? `<div class="bundle-plan plan-confirmed-footer-wrap">
+                  ${isClone ? "" : `<label class="check-label"><input type="checkbox" id="restore-confirm" ${r.confirmed ? "checked" : ""}>예시 안전 백업 보관 후 예시 데이터를 복원합니다.</label>`}
+                  <div class="plan-approval-footer">
+                    <small class="plan-expiry-note">실제 Azure 미호출 · 브라우저 예시 데이터 기준</small>
+                    <div class="plan-execute-row"><button class="button primary" type="button" id="execute-restore" data-action="execute-restore" ${isClone || r.confirmed ? "" : "disabled"}>${icon(isClone ? "layers" : "restore")}${isClone ? "예시 복제 실행" : "안전 백업 후 예시 복원"}</button><button class="button ghost small" type="button" data-action="restore-next">${icon("refresh")}계획 다시 검증</button></div>
+                  </div>
+                </div>`
+              : `<div class="plan-approval-footer is-draft-footer">
+                  <small class="plan-expiry-note">${isClone ? "원본은 유지하고 새 리소스를 생성합니다. 실환경에서는 전용 공용 IP 동반 생성과 고유 DNS·사설 IP 맞춤 옵션이 함께 표시됩니다." : "적용 전 현재 형상을 안전 백업으로 먼저 보관합니다."}</small>
+                  <div class="plan-review-trigger"><button class="button primary" type="button" data-action="restore-next">${icon("shield")}${isClone ? "복제 계획 확정" : "복원 계획 확정"}</button></div>
+                </div>`}
+          </div>`;
+  const stepInfo = demoUnifiedStepSummary(r, resource, group, subScope);
   const step3Html = restoreStepSectionHtml({
     step: 3,
-    title: isClone ? "복제 옵션 지정" : "복원 옵션 지정",
-    ariaLabel: isClone ? "복제 설정" : "복원 설정",
-    state: optInfo.state,
+    title: isClone ? "복제 계획 및 옵션" : "복원 계획 및 옵션",
+    ariaLabel: isClone ? "3단계 · 복제 계획 및 옵션" : "3단계 · 복원 계획 및 옵션",
+    state: stepInfo.state,
     expanded: step3Expanded,
     canToggle: !r.busy,
-    summaryHtml: optInfo.summaryHtml,
-    summaryTitle: optInfo.summaryText,
-    badgeText: optInfo.badgeText,
-    badgeClass: optInfo.badgeClass,
-    extraClass: "restore-plan-panel restore-settings-pane",
-    bodyHtml: `<div class="panel-body restore-plan-body"><div class="bundle-review">${settingsBodyHtml}${step3ReviewBar}</div></div>`,
-  }, { esc, icon });
-  const step4Html = restoreStepSectionHtml({
-    step: 4,
-    title: isClone ? "복제 계획 검토" : "복원 계획 검토",
-    ariaLabel: isClone ? "복제 계획" : "복원 계획",
-    state: planState,
-    expanded: step4Expanded,
-    canToggle: !r.busy,
-    summaryHtml: `<strong>${esc(planSummaryText)}</strong>`,
-    summaryTitle: planSummaryText,
-    badgeText: planBadgeText,
-    badgeClass: planBadgeClass,
-    extraClass: "restore-plan-panel restore-plan-pane",
-    bodyHtml: `<div class="panel-body restore-plan-body">${planBodyHtml}</div>`,
+    summaryHtml: stepInfo.summaryHtml,
+    summaryTitle: stepInfo.summaryText,
+    badgeText: stepInfo.badgeText,
+    badgeClass: stepInfo.badgeClass,
+    extraClass: "restore-plan-panel restore-unified-pane",
+    bodyHtml: `<div class="panel-body restore-plan-body">${unifiedBodyHtml}</div>`,
   }, { esc, icon });
   target.innerHTML = `<div class="restore-plan-workspace">
     <div class="restore-plan-steps-stack">
       ${step3Html}
-      ${step4Html}
     </div>
   </div>`;
   if (isClone && step3Expanded) updateTargetPreview();
@@ -1165,7 +1169,6 @@ async function handleAction(action, target) {
     ui.restoreStepOverrides ||= {};
     const nextOpen = !isDemoStepOpen(stepNum);
     ui.restoreStepOverrides[stepNum] = nextOpen;
-    if (stepNum === 4 && nextOpen && !ui.restore?.plan) ui.restoreStepOverrides[3] = false;
     if (stepNum === 1 || stepNum === 2) syncDemoRestoreSteps();
     else renderRestorePlanSection();
     $(`[data-restore-step-toggle="${stepNum}"]`)?.focus({ preventScroll: true });
@@ -1215,21 +1218,15 @@ async function handleAction(action, target) {
     const r = ui.restore;
     r.plan = prepareRestore(store.state, { resourceId: r.resourceId, runId: r.runId, mode: r.mode, groupId: r.groupId, name: r.name });
     r.confirmed = false;
-    if (ui.restoreStepOverrides) {
-      delete ui.restoreStepOverrides[3];
-      delete ui.restoreStepOverrides[4];
-    }
+    if (ui.restoreStepOverrides) delete ui.restoreStepOverrides[3];
     renderRestorePlanSection();
-    scrollRestoreSectionIntoView("#restore-step-4");
+    scrollRestoreSectionIntoView("#restore-step-3");
   }
   if (action === "retry-restore-review") {
     ui.restore.failed = false;
     ui.restore.plan = null;
     ui.restore.confirmed = false;
-    if (ui.restoreStepOverrides) {
-      delete ui.restoreStepOverrides[3];
-      delete ui.restoreStepOverrides[4];
-    }
+    if (ui.restoreStepOverrides) delete ui.restoreStepOverrides[3];
     renderRestorePlanSection();
     scrollRestoreSectionIntoView("#restore-step-3");
   }

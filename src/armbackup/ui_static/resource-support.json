@@ -65,7 +65,7 @@
       "category": "network",
       "exposure": "top-level",
       "scope": "Standard / Premium · 방화벽 정책 · 공용 IP · 허브/VNet",
-      "apiVersion": "2024-05-01",
+      "apiVersion": "2024-07-01",
       "inlineComponents": [
         "IP Configuration",
         "Application Rule",
@@ -93,7 +93,7 @@
       "category": "network",
       "exposure": "top-level",
       "scope": "규칙 컬렉션 그룹 · 위협 인텔리전스 · DNS · IDPS",
-      "apiVersion": "2024-05-01",
+      "apiVersion": "2024-07-01",
       "inlineComponents": [
         "Threat Intelligence",
         "DNS Settings",
@@ -190,7 +190,7 @@
       "category": "network",
       "exposure": "top-level",
       "scope": "아웃바운드 SNAT · 공용 IP · 유휴 시간 제한",
-      "apiVersion": "2024-05-01",
+      "apiVersion": "2024-07-01",
       "inlineComponents": [
         "Idle Timeout",
         "SKU"
@@ -263,7 +263,7 @@
       "category": "compute",
       "exposure": "top-level",
       "scope": "VM 크기 · OS/데이터 디스크 슬롯 · NIC · 보안 프로필 · 확장",
-      "apiVersion": "2024-07-01",
+      "apiVersion": "2024-11-01",
       "inlineComponents": [
         "Hardware Profile",
         "Storage Profile",
@@ -299,7 +299,7 @@
       "category": "compute",
       "exposure": "top-level",
       "scope": "Uniform / Flexible · 인스턴스 프로필 · 업그레이드 정책 · 확장",
-      "apiVersion": "2024-07-01",
+      "apiVersion": "2024-11-01",
       "inlineComponents": [
         "VM Profile",
         "Upgrade Policy",
@@ -330,8 +330,8 @@
       "icon": "cloud",
       "category": "compute",
       "exposure": "top-level",
-      "scope": "웹 앱 / 함수 앱 · 런타임 구성 · TLS · VNet 통합 · 관리 ID",
-      "apiVersion": "2023-12-01",
+      "scope": "웹 앱 / 함수 앱 · 런타임 구성(config/web) · TLS · IP 제한 · VNet 통합 · 관리 ID",
+      "apiVersion": "2024-11-01",
       "inlineComponents": [
         "Site Config",
         "TLS Policy",
@@ -341,7 +341,7 @@
         "microsoft.web/serverfarms",
         "microsoft.managedidentity/userassignedidentities"
       ],
-      "containedTypes": [],
+      "containedTypes": ["microsoft.web/sites/config"],
       "exclusiveTypes": [],
       "shareableTypes": [
         "microsoft.web/serverfarms",
@@ -349,9 +349,10 @@
       ],
       "sharedInfraTypes": ["microsoft.network/virtualnetworks/subnets"],
       "stateRules": [
+        "상위 GET에서 생략되는 일반·런타임·TLS·CORS·IP 액세스 제한 설정은 하위 config/web으로 함께 수집·비교·복원합니다.",
         "복제 시 전역 유일 웹 앱 이름을 생성하며, 필요 시 App Service Plan을 함께 복제하거나 기존 플랜을 공유합니다."
       ],
-      "excluded": "애플리케이션 배포 코드 패키지(ZIP)와 민감 연결 문자열 비밀값은 제외합니다."
+      "excluded": "애플리케이션 배포 코드 패키지(ZIP)와 민감 앱 설정·연결 문자열 비밀값은 제외합니다."
     },
     {
       "type": "microsoft.app/containerapps",
@@ -360,7 +361,7 @@
       "category": "compute",
       "exposure": "top-level",
       "scope": "인그레스 · 컨테이너 템플릿 · 오토스케일 규칙 · 레지스트리 구성",
-      "apiVersion": "2024-03-01",
+      "apiVersion": "2025-01-01",
       "inlineComponents": [
         "Ingress",
         "Container Template",
@@ -383,7 +384,7 @@
       "category": "compute",
       "exposure": "top-level",
       "scope": "제어 평면 · 노드 풀 프로필 · 네트워크 · OIDC/보안 · 오토스케일러",
-      "apiVersion": "2024-08-01",
+      "apiVersion": "2025-05-01",
       "inlineComponents": [
         "Agent Pool Profile",
         "Network Profile",
@@ -407,7 +408,7 @@
       "category": "network",
       "exposure": "top-level",
       "scope": "볼트 SKU · RBAC/액세스 정책 · 네트워크 ACL · 삭제 보호",
-      "apiVersion": "2023-07-01",
+      "apiVersion": "2024-11-01",
       "inlineComponents": [
         "Access Policy",
         "RBAC Mode",
@@ -444,7 +445,10 @@
       "relatedTypes": [],
       "containedTypes": [
         "microsoft.storage/storageaccounts/blobservices",
-        "microsoft.storage/storageaccounts/fileservices"
+        "microsoft.storage/storageaccounts/fileservices",
+        "microsoft.storage/storageaccounts/queueservices",
+        "microsoft.storage/storageaccounts/tableservices",
+        "microsoft.storage/storageaccounts/managementpolicies"
       ],
       "exclusiveTypes": [],
       "shareableTypes": [],
@@ -618,6 +622,34 @@
       "exposure": "parent-blade",
       "relationClass": "contained",
       "summary": "Storage Account 하위 File 서비스 (파일 공유 일시 삭제 · SMB/NFS 프로토콜)"
+    },
+    {
+      "type": "microsoft.storage/storageaccounts/queueservices",
+      "label": "Queue Service",
+      "exposure": "parent-blade",
+      "relationClass": "contained",
+      "summary": "Storage Account 하위 Queue 서비스 (CORS 규칙)"
+    },
+    {
+      "type": "microsoft.storage/storageaccounts/tableservices",
+      "label": "Table Service",
+      "exposure": "parent-blade",
+      "relationClass": "contained",
+      "summary": "Storage Account 하위 Table 서비스 (CORS 규칙)"
+    },
+    {
+      "type": "microsoft.storage/storageaccounts/managementpolicies",
+      "label": "Lifecycle Policy",
+      "exposure": "parent-blade",
+      "relationClass": "contained",
+      "summary": "Storage Account 하위 수명주기 관리 정책 (계층 이동 · 자동 만료)"
+    },
+    {
+      "type": "microsoft.web/sites/config",
+      "label": "Site Config",
+      "exposure": "parent-blade",
+      "relationClass": "contained",
+      "summary": "App Service 하위 런타임·TLS·CORS·IP 액세스 제한 구성 (config/web)"
     },
     {
       "type": "microsoft.cdn/profiles/rulesets",

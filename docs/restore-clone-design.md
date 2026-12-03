@@ -26,7 +26,7 @@ Azure 리소스 간 관계는 **(a) 사용자 노출 여부**, **(b) 리소스 �
 | 분류 코드 | RG 목록 노출 | 사용자 노출 위치 | 대표 예시 (현재 · 로드맵) | 백업 수집 동작 | 복원 (`Update` / `Create`) 동작 | 복제 (`Clone`) 동작 |
 | --- | --- | --- | --- | --- | --- | --- |
 | **`inline`**<br/>부모 내장 구성 | 미노출 | 부모 리소스 설정 화면 내부 | LB `frontendIPConfigurations`·`rules`·`probes`, AGW `listeners`·`routingRules`·`backendPools`·`probes`, VNet `subnets`, VM `dataDisks` 슬롯, VMSS `virtualMachineProfile` | 부모 단일 `GET`에 포함 | 부모 `PUT`으로 원자적 교체. 백업 이후 추가된 사용 중 항목의 암묵 삭제 여부 사전 검사 | 부모 복제본에 포함. 본문 내부 자기참조 ARM ID(`.../parent/child`)를 새 부모 ID로 자동 재작성 |
-| **`contained`**<br/>부모 귀속 하위 리소스 | 미노출 | 부모 리소스 블레이드 내부 (독립 ARM 하위 경로 보유) | LB `backendAddressPools`(명시적 IP 멤버 관리), Front Door `afdEndpoints`·`routes`·`origins`, 차후 VM/VMSS `extensions` | 부모 선택 시 하위 목록·상세를 자동 동시 수집(누락 시 완료 표식 거부) | 부모 선택 시 항상 자동 포함(개별 체크 해제 불가). 부모 `PUT` 직후 하위 엔드포인트 후속 `PUT` | 부모와 항상 새 하위 ID로 동반 생성(단독 복제 금지). 복제 불가 멤버는 비운 상태로 초기화 |
+| **`contained`**<br/>부모 귀속 하위 리소스 | 미노출 | 부모 리소스 블레이드 내부 (독립 ARM 하위 경로 보유) | Storage `blobServices/default`(`Data Protection`·`Static Website`)·`fileServices/default`, LB `backendAddressPools`(명시적 IP 멤버 관리), Firewall Policy `ruleCollectionGroups`, Private DNS `virtualNetworkLinks`, Front Door `afdEndpoints`·`routes`·`origins`, VM/VMSS `extensions` | 부모 선택 시 하위 목록·싱글턴 엔드포인트를 자동 동시 수집 및 상위 달력/Diff에 롤업 | 부모 선택 시 항상 자동 포함(개별 체크 해제 불가). 부모 `PUT` 직후 하위 엔드포인트 후속 `PUT` | 부모와 항상 새 하위 ID로 동반 생성(단독 복제 금지). 복제 불가 멤버는 비운 상태로 초기화 |
 | **`exclusive`**<br/>전용 결합 일반 리소스 | **노출** | RG 리소스 목록 및 부모 참조 필드 (1:1 배타 결합) | `Public IP` (`ipConfiguration` 단일 연결), 차후 VM `Network Interface`, 비공유 `Managed Disk` (`maxShares <= 1`) | 주 대상 참조 탐색으로 자동 동시 수집 | 기본은 주 대상만 복원(기존 리소스 연결 유지) 또는 선택 시 형상까지 함께 복원 | 원본과 동시 연결 불가 → **복제 모드에서 자동 동반 복제(필수 잠금)** 및 새 ARM ID로 참조 자동 교체 |
 | **`shareable`**<br/>공유 가능 연관 리소스 | **노출** | RG 리소스 목록 (N:1 다중 참조 가능) | AGW `WAF Policy`, 차후 `NSG`, `Route Table`, `User-Assigned Identity`, `Proximity Placement Group` | 주 대상 참조 탐색으로 자동 동시 수집 | 선택 시 함께 복원, 해제 시 기존 공유 리소스를 읽기 전용 검증만 수행 | 동일 구독·동일 리전이면 **[함께 복제 / 기존 리소스 공유]** 선택 허용. **타 구독·타 리전 복제 시 자동 동반 복제(잠금)** |
 | **`shared-infra`**<br/>기반 인프라 경계 | **노출** | RG 리소스 목록 (상위 네트워크·보안·이미지 기반) | `VNet / Subnet`, 차후 `Key Vault`, `Compute Gallery / Image`, `Availability Set`, `DiskEncryptionSet` | 주 대상 백업이 소유하지 않음 (참조 ID만 보존) | 절대 덮어쓰지 않음. 존재 여부·`Succeeded` 상태·지문 불변만 읽기 전용 검증 | 덮어쓰기·자동 복제 금지. 동일 구독·리전은 원본 공유 가능, 타 구독·타 리전·타 망은 **대상 인프라 바인딩(`referenceBindings`)** 으로 재연결 |
@@ -37,6 +37,21 @@ Azure 리소스 간 관계는 **(a) 사용자 노출 여부**, **(b) 리소스 �
 1. **참조 대상 우선 생성·갱신:** `exclusive` 및 선택된 `shareable` 리소스(`Public IP`, `WAF Policy`, 차후 `Managed Disk` → `NIC`)를 주 리소스(`LB`, `AGW`, 차후 `VM`/`VMSS`)보다 먼저 `PUT`하고 `provisioningState == Succeeded`를 확인한다.
 2. **부모 적용 후 `contained` 자식 적용:** `LB` 부모 `PUT`이 만든 빈 백엔드 풀 플레이스홀더의 지문을 확인한 뒤 `LB_POOL` 자식 `PUT`으로 IP 백엔드 멤버를 채운다(차후 `VM` 본체 `PUT` 완료 후 `VM Extension` 자식 `PUT`과 동일 패턴).
 3. **교차 자식 준비 순서:** Front Door `Route`처럼 다른 형제 자식(`Origin`, `Rule`)의 활성 상태를 요구하는 경우 구성 의존 간선(`configuration`)에 따라 피참조 자식을 먼저 적용한다.
+
+### 2.1 백업 API 버전 선정 기준 및 교차 API 정규화 비교
+
+단순히 수집 시점의 임의 최신 API를 무작정 동적 조회해 호출하지 않고 다음 3원칙을 적용한다.
+
+1. **검증된 최신 정식(GA) API 버전 핀 고정 (`-preview` 제외):**
+   - 지원하는 모든 루트 17종 및 동반·하위 리소스 전체에 대해 읽기 전용·런타임 역참조 제외 규칙(`resource_profiles.py`)과 `PUT` 복원 호환성이 검증된 최신 날짜형 GA 버전을 카탈로그(`resource-support.json`)에 핀 고정한다(예: `Storage Account` 및 하위 서비스 `2025-08-01`, `AKS` `2025-05-01`, `Managed Disk` `2025-01-02`, `Container App` `2025-01-01`, `Managed Identity` `2024-11-30`, `VM`/`VMSS`/`App Service`/`Key Vault` `2024-11-01`, `Azure Firewall`/`Firewall Policy`/`NAT Gateway`/`NIC` `2024-07-01`, `Private DNS Zone` `2024-06-01`, OpenAPI 정밀 필드 계약이 결합된 `AGW`/`LB`/`VNet`/`NSG`/`Route Table`/`PIP`/`WAF` `2024-05-01` 및 `Front Door` `2024-02-01`).
+2. **전체 지원 리소스의 하위(`contained`) 구성 리소스 동반 수집·롤업·변경자 추적:**
+   - 상위 리소스 단일 `GET`에 포함되지 않거나 생략되는 제어·설정 평면 하위 리소스를 전 지원 리소스에 걸쳐 함께 수집하고, 변경 건수·Diff 경로·Activity Log 변경자를 상위 리소스 달력·이력 비교 카드에 자동 롤업한다:
+     - `Storage Account`: `blobServices/default`(데이터 보호·정적 웹), `fileServices/default`(파일 공유 보호·프로토콜), `queueServices/default`·`tableServices/default`(CORS), `managementPolicies/default`(수명주기 관리 정책)
+     - `App Service`: `config/web`(`Always On`, 런타임 스택, 최소 TLS, FTPS, 헬스 체크, CORS, IP/SCM 액세스 제한)
+     - `Load Balancer`: `backendAddressPools` / `Firewall Policy`: `ruleCollectionGroups` / `Private DNS Zone`: `virtualNetworkLinks` / `VM`·`VMSS`: `extensions` / `Front Door`: `afdEndpoints`·`originGroups`·`origins`·`routes`·`ruleSets`·`rules`·`securityPolicies`
+3. **전 리소스 공통 API 폐기 시 자동 GA 승격(자가 치유 메모리) 및 교차 API 버전 정규화 Diff·복원 호환:**
+   - 어떤 지원 리소스든 핀 고정된 버전이 리전·구독에서 폐기·미지원(`InvalidApiVersionParameter`, `NoRegisteredProviderFound`, `UnsupportedApiVersion`)되면 백업·관측·복원 모든 경로에서 프로바이더 메타데이터를 조회해 최신 비중단 GA 버전(`-preview` 제외)으로 자동 폴백하고 `console/agent-memory/`에 영속 기록한다.
+   - API 버전이 승격된 이후에도 과거 백업본(`2023-05-01` 등)과 현재 백업본(`2025-08-01` 등) 사이의 비교를 막지 않고 **정규화 투영(`normalized`) 기준 교차 API Diff 및 복원(`restore_document`)을 허용**하되, 신규 API 스키마에만 새로 등장한 기본값(`false`, 빈 객체/배열, `null`)은 거짓 변경(False Drift)으로 잡히지 않도록 억제한다.
 
 ---
 
@@ -184,17 +199,19 @@ flowchart LR
 
 ### 7.1 핵심 UI 설계 원칙 (의사결정 중심 단순화)
 
-1. **4단계 점진적 요약·접기(Progressive Collapse) 워크플로 및 의도(`복원` vs `복제`) 분리:**
-   - `복원·복제` 화면은 사용자의 작업 순서에 따라 **`01 백업 대상 리소스` → `02 복원할 백업 지정` → `03 복원·복제 옵션 지정` → `04 복원·복제 계획 검토`** 의 4단계 섹션(`.restore-stepper`)으로 구성한다.
+1. **3단계 점진적 요약·접기(Progressive Collapse) 및 ‘계획 기반 맞춤 옵션·분기’ 통합 워크플로:**
+   - `복원·복제` 화면은 사용자의 작업 순서와 인과관계에 맞춰 **`01 백업 대상 리소스` → `02 복원할 백업 지정` → `03 복원·복제 계획 및 옵션`** 의 3단계 섹션(`.restore-stepper`)으로 구성한다.
    - 각 단계가 완료되어 다음 단계로 넘어가면 완료된 단계 섹션은 **선택 결과를 한 줄로 요약(`.restore-step-summary`)한 채 자동으로 접혀(Collapse)** 현재 작업 중인 단계가 스크롤 없이 상단 시야에 오도록 한다:
-     - 화면 진입 시 검증된 백업이 있는 주 리소스를 자동 선택하므로 `01 백업 대상 리소스`는 한 줄 요약(`리소스명 · 종류 · 구독 / RG · 백업 횟수 · 현재 상태`)으로 접히고, **`02 복원할 백업 지정`** 달력과 최신 백업 `Diff`·`[복원]`/`[복제]` 버튼이 바로 펼쳐진다.
-     - `02`에서 `[복원]` 또는 `[복제]`를 누르면 `02`가 백업 시점·의도·Diff 요약으로 접히고 **`03 복원·복제 옵션 지정`** 이 펼쳐진다.
-     - `03`에서 `[복원 계획 검토]` / `[복제 계획 검토]`를 누르면 `03`이 대상 위치·이름 방식·포털 후속 건수 요약으로 접히고 **`04 복원·복제 계획 검토`** (Foundry Agent 동적 계획 카드, 변경 값 목록, 실행 버튼)가 펼쳐진다.
-   - 접힌 모든 완료 단계의 머리글(`button.restore-step-trigger`, `aria-expanded`)을 다시 클릭하면 **언제든 그 자리에서 다시 펼쳐져(Expand) 대상 리소스·백업 시점·옵션을 즉시 재선택**할 수 있으며, 이전 단계 선택이나 옵션을 변경해 기존 계획이 무효화되면 해당 단계가 다시 활성 상태로 전환된다.
-   - **복원**은 현재 관측 상태(`present` → 기존 설정 업데이트, `missing` → 삭제 리소스 재생성)를 **자동 판별**하며 수동 라디오 선택이나 사전 경계 체크박스를 요구하지 않는다. 함께 삭제된 동반 리소스(`Public IP` 등)는 자동 포함하고, 현재 살아 있는 동반 리소스만 선택 토글로 노출한다.
-   - **복제**는 원본을 건드리지 않는 새 리소스 생성에만 집중하며, `03 복제 옵션 지정`에는 입력 컨트롤만 배치하고 `04 복제 계획 검토`가 생성될 리소스 매핑·검토·실행을 전담해 단계 간 정보 중복을 제거한다.
-      - `02`는 선택한 과거 백업 시점과 현재 시점을 단절된 2개 박스 대신 **시점 스텝 인디케이터 겸 시간 브리지(`.timepoint-bridge`)** 로 시각화한다. 당일 백업이 1개일 때는 좌측 시작 노드(`선택한 백업 시점`) → 경과 시간 배지 → 우측 현재 노드(`현재 시점`)를 연결하고, **하루에 2개 이상의 백업 항목이 있을 때는 해당 날짜의 모든 백업 시점을 시간순(`1회차` → `2회차` → … → `현재 시점`) 스텝으로 전부 펼쳐** 타임라인 위에서 바로 클릭 전환하고 선택 시점부터 현재까지의 활성 구간을 강조한다.
-      - `04`는 불필요한 중첩 카드 박스를 제거하고 **웹 페이지(`h1`) › 단계 섹션(`h2`) › 소제목(`h3.plan-subsection-title`)** 의 3단 계층 아래 **리소스별 실행 계획 테이블(`.agent-step-table`)**, **포털 후속 설정 플랫 리스트(`.plan-flat-list`)**, **속성 변경 사유 테이블(`.adjustment-table`)** 로 표현 형식을 명확히 구분한다.
+     - 화면 진입 시 검증된 백업이 있는 주 리소스를 자동 선택하므로 `01 백업 대상 리소스`는 한 줄 요약(`리소스명 · 종류 · 구독 / RG · 백업 횟수 · 현재 상태`)으로 접히고, **`02 복원할 백업 지정`** 달력과 최신 백업 `Diff`(부모 리소스 및 `contained` 하위 서비스 변경 포함)·`[복원]`/`[복제]` 버튼이 바로 펼쳐진다.
+     - `02`는 선택한 과거 백업 시점과 현재 시점을 단절된 2개 박스 대신 **시점 스텝 인디케이터 겸 시간 브리지(`.timepoint-bridge`)** 로 시각화한다. 당일 백업이 1개일 때는 좌측 시작 노드(`선택한 백업 시점`) → 경과 시간 배지 → 우측 현재 노드(`현재 시점`)를 연결하고, **하루에 2개 이상의 백업 항목이 있을 때는 해당 날짜의 모든 백업 시점을 시간순(`1회차` → `2회차` → … → `현재 시점`) 스텝으로 전부 펼쳐** 타임라인 위에서 바로 클릭 전환하고 선택 시점부터 현재까지의 활성 구간을 강조한다.
+     - `02`에서 `[복원]` 또는 `[복제]`를 누르면 `02`가 백업 시점·의도·Diff 요약으로 접히고 **`03 복원·복제 계획 및 옵션` (`.restore-unified-pane`)** 단일 통합 워크벤치가 열린다.
+   - **`03 복원·복제 계획 및 옵션` 내부의 4구역 무중첩 계층 (`h1 페이지 › h2 단계 › h3 소제목`):**
+     - 기존의 `옵션 지정 → 계획 검토` 분리로 인해 계획을 보기 전에 옵션을 추측해 입력해야 했던 문제를 해소하기 위해, 하나의 통합 단계 안에서 **① 계획 분기 설정(`계획 분기 및 대상 환경`) → ② 단계별 실행 계획(`단계별 실행 계획`) → ③ 계획 리소스별 맞춤 옵션(`계획 리소스별 맞춤 옵션`) → ④ 계획 확정 및 실행 바(`.plan-approval-footer`)** 순서로 구성한다:
+       1. **계획 분기 및 대상 환경:** 배포 대상 구독·RG·리전 모달, 새 이름 지정 규칙(`접두사`·`접미사`·`일련 번호`·`직접 지정`), 공유 가능 연관 정책(`WAF Policy` 등)의 **`[새 리소스로 함께 복제 (단계 추가)]` vs `[원본 그대로 공유 (생성 생략)]`** 분기, 복원 시 연결 리소스 동반 여부 및 불변·충돌 처리 분기를 결정한다. 분기를 바꾸면 아래 실행 계획 테이블의 단계 구성과 맞춤 옵션 항목이 즉시 재계산된다.
+       2. **단계별 실행 계획:** 위상 종속 순서(`전용·공유 동반 리소스 → 주 리소스 → 부모 내부 하위 리소스`)를 초기 진입 즉시 표(`.unified-plan-table`)로 보여주며, 실환경에서는 초기 유효 기본값으로 서버·Foundry Agent 계획을 자동 생성하고 입력 변경 시 포커스 손실 없이 대상 이름과 분기 구성을 실시간 반영한다.
+       3. **계획 리소스별 맞춤 옵션:** 중첩 카드 박스 대신 구분선 플랫 리스트(`.plan-option-list`)에 **`단계 N · 대상 리소스명` 배지(`.option-step-anchor`)** 를 붙여 어느 실행 단계가 요구하는 입력(서브넷 바인딩, 사설 정적 IP, 공용 IP DNS 레이블, 백엔드 풀 주소, SSL 인증서 Secret URI)인지 직관적으로 연결한다.
+       4. **계획 확정 및 실행 바:** 미확정 또는 옵션 변경 시 `[복제/복원 계획 확정]`을, 확정 완료 시 유효 시각·복원 안전 백업 동의 후 `[복제 실행]` / `[안전 백업 후 복원]`을 단일 하단 바에서 수행한다.
+   - 접힌 모든 완료 단계의 머리글(`button.restore-step-trigger`, `aria-expanded`)을 다시 클릭하면 **언제든 그 자리에서 다시 펼쳐져(Expand) 대상 리소스·백업 시점을 즉시 재선택**할 수 있다.
 2. **자동 처리 항목의 비노출 · 선택 가능 항목만 컨트롤 제공:**
    - 해제 불가능한 비활성 체크박스(전용 `Public IP`, 부모 내부 `Backend Pool`, 타 경계 `WAF Policy`)와 중복 경고 배너는 화면에 그리지 않고 한 줄 요약으로 안내한다.
    - 실제로 사용자가 의사결정해야 하는 경우에만 전용 선택기를 노출한다:

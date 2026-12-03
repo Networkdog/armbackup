@@ -217,12 +217,25 @@ def resource_actor(
     actors: dict[str, JsonObject], resource_id: str, resource_type: str,
 ) -> JsonObject | None:
     children: dict[str, tuple[str, ...]] = {
+        "microsoft.network/applicationgateways": (
+            "httpListeners", "backendAddressPools", "backendHttpSettingsCollection",
+            "requestRoutingRules", "probes", "sslCertificates",
+        ),
+        "microsoft.network/azurefirewalls": ("applicationRuleCollections", "networkRuleCollections", "natRuleCollections"),
         "microsoft.network/networksecuritygroups": ("securityRules",),
         "microsoft.network/routetables": ("routes",),
         "microsoft.network/virtualnetworks": ("subnets",),
         "microsoft.network/firewallpolicies": ("ruleCollectionGroups",),
         "microsoft.network/loadbalancers": ("backendAddressPools",),
-        "microsoft.storage/storageaccounts": ("blobServices", "fileServices", "managementPolicies"),
+        "microsoft.network/privatednszones": ("virtualNetworkLinks",),
+        "microsoft.cdn/profiles": ("afdEndpoints", "originGroups", "ruleSets", "securityPolicies"),
+        "microsoft.compute/virtualmachines": ("extensions",),
+        "microsoft.compute/virtualmachinescalesets": ("extensions",),
+        "microsoft.web/sites": ("config",),
+        "microsoft.containerservice/managedclusters": ("agentPools", "maintenanceConfigurations"),
+        "microsoft.storage/storageaccounts": (
+            "blobServices", "fileServices", "queueServices", "tableServices", "managementPolicies",
+        ),
     }
     key = resource_id.lower()
     child_prefixes = tuple(f"{key}/{segment.lower()}/" for segment in children.get(resource_type, ()))

@@ -375,7 +375,10 @@ export function bundleSelection(graph, roots, includeRelated, excluded = []) {
     }
     if (includeRelated) {
       for (const edge of graph.edges) {
-        if (selected.has(key(edge.from)) && nodes.has(key(edge.to)) && !selected.has(key(edge.to))
+        if (edge.relationClass === "shared-infra" || edge.kind === "shared-infra") continue;
+        const targetNode = nodes.get(key(edge.to));
+        if (targetNode?.externalOnly) continue;
+        if (selected.has(key(edge.from)) && targetNode && !selected.has(key(edge.to))
           && !(edge.kind === "reference" && skipped.has(key(edge.to)))) {
           selected.add(key(edge.to)); changed = true;
         }
@@ -786,12 +789,27 @@ export function adjustmentList(plan) {
   return `${todoHtml}${adjHtml}`;
 }
 
-function configItemCardHtml({ itemKey, title, subtitle = "", checked, deferredHint, bodyHtml, locked, span2 = false }) {
+function configItemCardHtml({
+  itemKey,
+  stepAnchor = "",
+  sourceNodeKey = "",
+  targetDisplay = "",
+  title,
+  subtitle = "",
+  checked,
+  deferredHint,
+  bodyHtml,
+  locked,
+  span2 = false,
+}) {
+  const anchorHtml = stepAnchor
+    ? `<span class="option-step-anchor">단계 ${esc(stepAnchor)}${targetDisplay ? ` · <b data-option-name-for="${esc(sourceNodeKey)}">${esc(targetDisplay)}</b>` : ""}</span>`
+    : "";
   return `<div class="field config-item-card ${checked ? "is-active" : "is-deferred"} ${span2 ? "field-span-2" : ""}">
     <div class="config-item-head">
       <label class="check-label config-item-toggle">
         <input type="checkbox" data-defer-toggle="${esc(itemKey)}" ${checked ? "checked" : ""} ${locked}>
-        <span class="config-item-title"><strong>${esc(title)}</strong>${subtitle ? `<small>${esc(subtitle)}</small>` : ""}</span>
+        <span class="config-item-title">${anchorHtml}<strong>${esc(title)}</strong>${!stepAnchor && subtitle ? `<small>${esc(subtitle)}</small>` : ""}</span>
       </label>
       <span class="side-badge ${checked ? "verified" : "unverified"}">${checked ? "설정 중 입력" : "완료 후 포털 설정"}</span>
     </div>
@@ -853,7 +871,7 @@ export class BundlePanel {
     } else if (existing && !html) {
       existing.remove();
     } else if (!existing && html) {
-      const workspace = this.root?.querySelector?.("#restore-step-body-4") || this.root?.querySelector?.(".restore-plan-workspace") || this.root;
+      const workspace = this.root?.querySelector?.("#restore-step-body-3") || this.root?.querySelector?.(".restore-plan-workspace") || this.root;
       workspace?.insertAdjacentHTML?.("afterbegin", html);
     }
     this.updateGates();
@@ -913,7 +931,10 @@ export class BundlePanel {
     if (runChanged || selectionChanged || modeChanged) {
       this.model.error = "";
       this.model.result = null;
+      this.planStale = false;
+      this.autoReviewDoneForKey = "";
       this.invalidate();
+      this.planStale = false;
     }
     if (runChanged) {
       this.model.runId = runId;
@@ -982,12 +1003,14 @@ export class BundlePanel {
   }
 
   snapshot() { return this.model; }
-  destroy() { this.alive = false; this.generation++; this.controller.abort(); if (!this.mutating) this.model.busy = false; }
+  destroy() { this.alive = false; this.generation++; this.planEpoch = (this.planEpoch || 0) + 1; this.controller.abort(); if (!this.mutating) this.model.busy = false; }
   invalidate() {
+    if (this.model.plan) this.planStale = true;
+    this.planEpoch = (this.planEpoch || 0) + 1;
+    this.autoReviewPending = false;
     this.model.plan = null;
     this.model.approved = false;
     this.model.confirmGroup = "";
-    if (this.model.stepOverrides) delete this.model.stepOverrides;
   }
   hasStage4Output() {
     return Boolean(this.model?.plan || this.model?.result || this.isJobRunning());
@@ -995,12 +1018,42 @@ export class BundlePanel {
   isStep3Expanded() {
     const ov = this.model?.stepOverrides;
     if (ov && Object.hasOwn(ov, 3)) return Boolean(ov[3]);
-    return !this.hasStage4Output();
+    return true;
   }
-  isStep4Expanded() {
-    const ov = this.model?.stepOverrides;
-    if (ov && Object.hasOwn(ov, 4)) return Boolean(ov[4]);
-    return this.hasStage4Output();
+  maybeAutoReview() {
+    if (!this.embedded || !this.alive || !this.graph) return;
+    const m = this.model;
+    if (!m || m.plan || m.result || m.busy || this.isJobRunning() || this.autoReviewPending) return;
+    if (!m.runId || m.runId === "current" || typeof this.api?.bundleReview !== "function") return;
+    if (m.mode === "clone" && typeof this.api?.restoreTargets === "function") {
+      const t = this.targets;
+      if (!t || (!t.loaded && !t.error) || t.loading) return;
+      if (t.networkLoading && Object.values(t.networkLoading).some(Boolean)) return;
+    }
+    const contextKey = `${m.runId}::${m.mode}::${(m.selected || []).map(key).sort().join(",")}`;
+    if (this.autoReviewDoneForKey === contextKey) return;
+    let payload;
+    try {
+      const { subnetLookup } = this.networkLookup();
+      payload = bundleReviewInput(m, this.graph, subnetLookup);
+    } catch {
+      this.autoReviewDoneForKey = contextKey;
+      return;
+    }
+    this.autoReviewDoneForKey = contextKey;
+    this.autoReviewPending = true;
+    const epoch = (this.planEpoch = (this.planEpoch || 0) + 1);
+    Promise.resolve(this.api.bundleReview(payload)).then((plan) => {
+      if (!this.alive || epoch !== this.planEpoch) return;
+      this.autoReviewPending = false;
+      this.planStale = false;
+      this.model.plan = plan;
+      this.render();
+    }).catch(() => {
+      if (!this.alive || epoch !== this.planEpoch) return;
+      this.autoReviewPending = false;
+      if (this.alive) this.render();
+    });
   }
   error(error) {
     if (!this.alive) return;
@@ -1233,6 +1286,7 @@ export class BundlePanel {
     if (this.embedded) {
       this.renderEmbedded();
       this.updateGates();
+      this.maybeAutoReview();
       return;
     }
     const m = this.model, graph = this.graph;
@@ -1303,53 +1357,133 @@ export class BundlePanel {
     this.updateGates();
   }
 
-  optionsSummaryInfo() {
+  orderedPlanNodes() {
     const m = this.model;
-    const isClone = m.mode === "clone";
-    const { topChosen } = this.relatedContext();
-    const deferredCount = Object.values(m.deferredPortal || {}).filter(Boolean).length;
-    const completed = this.hasStage4Output();
-    if (isClone) {
-      const { sourceRg, effectiveRegion, subLabel } = this.targetContextInfo();
-      const rgLabel = m.targetGroup || sourceRg || "현재 RG";
-      const locSuffix = effectiveRegion ? ` (${effectiveRegion})` : "";
-      const targetText = `${this.isCrossSubscription() ? `${subLabel} / ` : ""}${rgLabel}${locSuffix}`;
-      const nameMode = CLONE_NAME_MODES.includes(m.cloneNameMode) ? m.cloneNameMode : "prefix";
-      const namingText = nameMode === "suffix"
-        ? `접미사 "${m.cloneSuffix || "원본 유지"}"`
-        : nameMode === "sequence"
-          ? `일련 번호 "${m.cloneSequence || "자동"}"`
-          : nameMode === "direct"
-            ? "이름 직접 지정"
-            : `접두사 "${m.clonePrefix || "원본 유지"}"`;
-      const countText = `대상 ${topChosen.length}개${deferredCount ? ` · 포털 후속 ${deferredCount}건` : ""}`;
-      const summaryText = `${targetText} · ${namingText} · ${countText}`;
-      return {
-        completed,
-        state: completed ? "completed" : "active",
-        summaryText,
-        summaryHtml: `<strong>${esc(targetText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(namingText)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(countText)}</span>`,
-        badgeText: completed ? "선택 완료" : "진행 중",
-        badgeClass: completed ? "verified" : "step-current",
-      };
+    const clone = m.mode === "clone";
+    const { chosen, relatedEdges, nodes } = this.relatedContext();
+    if (!chosen.length) return [];
+    const chosenSet = new Set(chosen.map((n) => key(n.id)));
+    const directIds = new Set((m.selected || []).map(key));
+    const edgeByTarget = new Map(relatedEdges.map((edge) => [key(edge.to), edge]));
+    const leftOut = new Set((m.excludedRelated || []).map(key));
+    const sharedOriginNames = relatedEdges
+      .filter((edge) => !chosenSet.has(key(edge.to)) || leftOut.has(key(edge.to)))
+      .map((edge) => nodes.get(key(edge.to))?.name)
+      .filter(Boolean);
+
+    const prereqs = new Map(chosen.map((n) => [key(n.id), new Set()]));
+    for (const node of chosen) {
+      if (node.parentId && chosenSet.has(key(node.parentId))) {
+        prereqs.get(key(node.id))?.add(key(node.parentId));
+      }
     }
-    const modeText = m.mode === "create" ? "부재 리소스 재생성" : "기존 설정 업데이트";
-    const countText = `대상 ${topChosen.length}개${deferredCount ? ` · 포털 후속 ${deferredCount}건` : " · 안전 백업 후 적용"}`;
-    const summaryText = `${modeText} · ${countText}`;
-    return {
-      completed,
-      state: completed ? "completed" : "active",
-      summaryText,
-      summaryHtml: `<strong>${esc(modeText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(countText)}</span>`,
-      badgeText: completed ? "선택 완료" : "진행 중",
-      badgeClass: completed ? "verified" : "step-current",
+    for (const edge of this.graph?.edges || []) {
+      const fromKey = key(edge.from);
+      const toKey = key(edge.to);
+      if (!chosenSet.has(fromKey) || !chosenSet.has(toKey) || fromKey === toKey) continue;
+      if (edge.kind === "reference" || edge.kind === "configuration" || edge.kind === "contained") {
+        prereqs.get(fromKey)?.add(toKey);
+      }
+    }
+
+    const tierRank = (node) => {
+      if (node.parentId) return 3;
+      const nKey = key(node.id);
+      if (!directIds.has(nKey)) {
+        const rel = edgeByTarget.get(nKey);
+        return (rel?.relation === "required" || rel?.relationClass === "exclusive") ? 0 : 1;
+      }
+      return 2;
     };
+    const remaining = [...chosen].sort(
+      (a, b) => tierRank(a) - tierRank(b) || String(a.id).localeCompare(String(b.id), "en"),
+    );
+    const ordered = [];
+    const placed = new Set();
+    while (remaining.length) {
+      let nextIdx = remaining.findIndex((node) => {
+        const reqs = prereqs.get(key(node.id));
+        return !reqs || [...reqs].every((r) => placed.has(r));
+      });
+      if (nextIdx === -1) nextIdx = 0;
+      const [picked] = remaining.splice(nextIdx, 1);
+      ordered.push(picked);
+      placed.add(key(picked.id));
+    }
+
+    return ordered.map((node, idx) => {
+      const nKey = key(node.id);
+      const isChild = Boolean(node.parentId);
+      const isPrimary = !isChild && directIds.has(nKey);
+      const relEdge = edgeByTarget.get(nKey);
+      const isExclusive = relEdge?.relation === "required" || relEdge?.relationClass === "exclusive";
+      const parentNode = isChild ? nodes.get(key(node.parentId)) : null;
+      let targetName = node.name;
+      if (clone) {
+        if (isChild && parentNode) {
+          targetName = node.name;
+        } else {
+          targetName = resolveCloneTargetName(node, m) || "—";
+        }
+      }
+      let roleText = "";
+      let rationaleText = "";
+      if (clone) {
+        if (isChild) {
+          roleText = "하위 포함 · 생성";
+          rationaleText = `부모 리소스(${parentNode?.name || "상위"}) 생성 완료 후 하위 구성을 적용합니다.`;
+        } else if (isPrimary) {
+          roleText = "주 리소스 · 생성";
+          const sharedSuffix = sharedOriginNames.length ? ` · 원본 공유 참조(${sharedOriginNames.join(", ")})` : "";
+          rationaleText = ordered.some((o) => !o.parentId && !directIds.has(key(o.id)))
+            ? `선행 동반 리소스 준비 후 새 리소스로 복제 생성합니다${sharedSuffix}.`
+            : `백업 형상을 기반으로 새 리소스를 독립 생성합니다${sharedSuffix}.`;
+        } else if (isExclusive) {
+          roleText = "전용 동반 · 생성";
+          rationaleText = "1:1 배타 결합 리소스이므로 주 리소스보다 먼저 동반 복제합니다.";
+        } else {
+          roleText = "연관 포함 · 생성";
+          rationaleText = this.isCrossBoundary()
+            ? "타 구독·리전 경계를 넘어 원본 공유가 불가하여 새 리소스로 선행 복제합니다."
+            : "분기 선택에 따라 주 리소스가 연결할 새 연관 정책을 선행 복제합니다.";
+        }
+      } else {
+        const obsStatus = this.state?.current?.[nKey]?.status;
+        const willCreate = m.mode === "create" || obsStatus === "missing";
+        if (isChild) {
+          roleText = willCreate ? "하위 포함 · 생성" : "하위 포함 · 업데이트";
+          rationaleText = `부모 리소스(${parentNode?.name || "상위"}) 반영 직후 하위 구성을 동기화합니다.`;
+        } else if (isPrimary) {
+          roleText = willCreate ? "부재 재생성" : "기존 설정 업데이트";
+          rationaleText = willCreate
+            ? "부재가 확인된 주 리소스를 백업 형상으로 원래 위치에 재생성합니다."
+            : "현재 형상을 안전 백업으로 보관한 뒤 백업 시점 설정으로 복원합니다.";
+        } else {
+          roleText = willCreate ? "동반 재생성" : "동반 업데이트";
+          rationaleText = "주 리소스가 참조하는 연관 리소스를 먼저 복원하여 참조 정합성을 맞춥니다.";
+        }
+      }
+      return {
+        step: idx + 1,
+        node,
+        nodeKey: nKey,
+        isChild,
+        isPrimary,
+        parentNode,
+        targetName,
+        roleText,
+        rationaleText,
+      };
+    });
   }
 
-  planSummaryInfo() {
+  unifiedStepSummaryInfo() {
     const m = this.model, plan = m.plan;
     const isClone = m.mode === "clone";
-    const { topChosen } = this.relatedContext();
+    const orderedSteps = this.orderedPlanNodes();
+    const stepCount = plan ? plan.actions.length : orderedSteps.length;
+    const deferredCount = Object.values(m.deferredPortal || {}).filter(Boolean).length;
+
     if (this.isJobRunning()) {
       const job = this.activeJob;
       const total = Number(job.totalCount) || (job.steps?.length || 1);
@@ -1364,7 +1498,7 @@ export class BundlePanel {
       };
     }
     if (m.result) {
-      const rCount = Array.isArray(m.result.resourceIds) ? m.result.resourceIds.length : topChosen.length;
+      const rCount = Array.isArray(m.result.resourceIds) ? m.result.resourceIds.length : stepCount;
       const summaryText = `${isClone ? "복제" : "복원"} 완료 · 리소스 ${rCount}개 반영됨`;
       return {
         state: "completed",
@@ -1374,28 +1508,278 @@ export class BundlePanel {
         summaryHtml: `<strong>${esc(summaryText)}</strong>`,
       };
     }
+
+    let scopeText = "";
+    let branchText = "";
+    if (isClone) {
+      const { sourceRg, effectiveRegion, subLabel } = this.targetContextInfo();
+      const rgLabel = m.targetGroup || sourceRg || "현재 RG";
+      const locSuffix = effectiveRegion ? ` (${effectiveRegion})` : "";
+      scopeText = `${this.isCrossSubscription() ? `${subLabel} / ` : ""}${rgLabel}${locSuffix}`;
+      const nameMode = CLONE_NAME_MODES.includes(m.cloneNameMode) ? m.cloneNameMode : "prefix";
+      branchText = nameMode === "suffix"
+        ? `접미사 "${m.cloneSuffix || "원본 유지"}"`
+        : nameMode === "sequence"
+          ? `일련 번호 "${m.cloneSequence || "자동"}"`
+          : nameMode === "direct"
+            ? "이름 직접 지정"
+            : `접두사 "${m.clonePrefix || "원본 유지"}"`;
+    } else {
+      scopeText = m.mode === "create" ? "부재 리소스 재생성" : "기존 설정 업데이트";
+      branchText = deferredCount ? `포털 후속 ${deferredCount}건` : "안전 백업 후 적용";
+    }
+
     if (plan) {
-      const countLabel = `${plan.actions.length}개 리소스 ${isClone ? "생성" : "적용"}`;
-      const agentLabel = plan.agentPlan?.foundryConfigured ? `Foundry Agent (${plan.agentPlan.model || "gpt-4.1"})` : "";
+      const countLabel = `${plan.actions.length}단계 확정`;
       const expiryLabel = `유효 ${this.time(plan.expiresAt)}`;
-      const summaryText = [countLabel, agentLabel, expiryLabel].filter(Boolean).join(" · ");
+      const summaryText = [countLabel, scopeText, branchText, expiryLabel].filter(Boolean).join(" · ");
       return {
         state: "active",
-        badgeText: "검토 완료",
+        badgeText: "계획 확정됨",
         badgeClass: "verified",
         summaryText,
-        summaryHtml: `<strong>${esc(countLabel)}</strong>${agentLabel ? `<span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(agentLabel)}</span>` : ""}<span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(expiryLabel)}</span>`,
+        summaryHtml: `<strong>${esc(countLabel)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(scopeText)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(expiryLabel)}</span>`,
       };
     }
-    const countLabel = `${topChosen.length}개 리소스 ${isClone ? "예정" : "대상"}`;
-    const hintText = "3단계 옵션 확인 후 계획을 생성하세요";
+    const countLabel = this.autoReviewPending
+      ? "계획 검증 중"
+      : this.planStale
+        ? `${stepCount}단계 (옵션 변경됨)`
+        : `예상 ${stepCount}단계`;
+    const badgeText = this.autoReviewPending ? "검증 중" : this.planStale ? "재확정 필요" : "계획·옵션 구성";
+    const summaryText = [countLabel, scopeText, branchText].filter(Boolean).join(" · ");
     return {
-      state: "upcoming",
-      badgeText: "검토 전",
-      badgeClass: "unverified",
-      summaryText: `${countLabel} · ${hintText}`,
-      summaryHtml: `<span>${esc(countLabel)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(hintText)}</span>`,
+      state: "active",
+      badgeText,
+      badgeClass: "step-current",
+      summaryText,
+      summaryHtml: `<strong>${esc(countLabel)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(scopeText)}</span>${branchText ? `<span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(branchText)}</span>` : ""}`,
     };
+  }
+
+  extraBundleBranchHtml(locked) {
+    if (!this.embedded || !this.graph?.nodes) return "";
+    const topNodes = [...this.graph.nodes]
+      .filter((node) => !node.parentId)
+      .sort((a, b) => String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""), "en"));
+    if (topNodes.length <= 1) return "";
+    const { topChosen } = this.relatedContext();
+    const segments = topChosen.slice(0, 3).map((node) => ({
+      icon: node.icon || "box",
+      value: node.name,
+      sub: node.label || "",
+    }));
+    const moreCount = Math.max(0, topChosen.length - 3);
+    const bar = pickerTriggerHtml({
+      ariaLabel: "같은 백업 시점의 다른 리소스 함께 묶기",
+      segments,
+      metaHtml: moreCount ? `<span class="count-pill">외 ${moreCount}개</span>` : "",
+      buttonLabel: "묶을 리소스 선택",
+      actionAttr: 'data-bundle="pick-extra-resources"',
+      disabled: Boolean(locked),
+    }, { esc, icon });
+    return `<div class="field field-span-2"><span class="field-label">함께 실행할 백업 리소스 범위 (선택)</span>${bar}</div>`;
+  }
+
+  shareableBranchFieldsHtml(locked) {
+    if (this.isCrossBoundary()) return "";
+    const m = this.model;
+    const { relatedEdges, nodes } = this.relatedContext();
+    const leftOut = new Set((m.excludedRelated || []).map(key));
+    const shareableEdges = relatedEdges.filter(
+      (edge) => edge.relation !== "required" && edge.relationClass !== "exclusive",
+    );
+    if (!shareableEdges.length) return "";
+    return shareableEdges.map((edge) => {
+      const rNode = nodes.get(key(edge.to));
+      const sharedMode = !m.includeRelated || leftOut.has(key(edge.to));
+      return `<div class="field field-span-2">
+        <span class="field-label">연관 정책 분기 · <strong>${esc(rNode?.name || edge.to)}</strong> <small>(${esc(rNode?.label || "공유 가능 리소스")})</small></span>
+        <div class="segmented-choices" role="group" aria-label="${esc(rNode?.name || edge.to)} 복제 분기 선택">
+          <button type="button" class="segmented-choice ${!sharedMode ? "active" : ""}" data-shareable-choice="clone" data-shareable-id="${esc(edge.to)}" aria-pressed="${!sharedMode}" ${locked}>새 리소스로 함께 복제 (계획 단계 추가)</button>
+          <button type="button" class="segmented-choice ${sharedMode ? "active" : ""}" data-shareable-choice="share" data-shareable-id="${esc(edge.to)}" aria-pressed="${sharedMode}" ${locked}>원본 그대로 공유 (생성 생략)</button>
+        </div>
+        <small class="field-hint">${sharedMode ? "새 정책 생성 단계를 생략하고 원본 정책 공유 참조를 유지합니다." : "실행 계획 선행 단계에서 새 정책 리소스를 함께 생성한 뒤 주 리소스에 연결합니다."}</small>
+      </div>`;
+    }).join("");
+  }
+
+  branchingSectionHtml(locked) {
+    const m = this.model;
+    const isClone = m.mode === "clone";
+    const extraBundleHtml = this.extraBundleBranchHtml(locked);
+    if (isClone) {
+      const shareableHtml = this.shareableBranchFieldsHtml(locked);
+      const branchExtras = [shareableHtml, extraBundleHtml].filter(Boolean).join("");
+      return `<div class="plan-subsection plan-branch-section">
+        <div class="plan-subsection-head">
+          <div class="plan-subsection-title-group">
+            <h3 class="plan-subsection-title">계획 분기 및 대상 환경</h3>
+            <span class="plan-subsection-caption">배포 위치·이름 규칙·공유 여부에 따라 아래 실행 계획 단계와 맞춤 옵션이 실시간으로 분기됩니다</span>
+          </div>
+        </div>
+        ${this.targetFields(locked, { includePrefix: true })}
+        ${branchExtras ? `<div class="smart-clone-grid">${branchExtras}</div>` : ""}
+      </div>`;
+    }
+    const restoreControls = this.restoreConfigControlsHtml(locked);
+    if (!restoreControls && !extraBundleHtml) return "";
+    return `<div class="plan-subsection plan-branch-section">
+      <div class="plan-subsection-head">
+        <div class="plan-subsection-title-group">
+          <h3 class="plan-subsection-title">복원 범위 및 충돌 처리 분기</h3>
+        </div>
+      </div>
+      ${restoreControls}
+      ${extraBundleHtml ? `<div class="smart-clone-grid">${extraBundleHtml}</div>` : ""}
+    </div>`;
+  }
+
+  unifiedPlanZoneHtml(locked, orderedSteps = null, optionNotesBySource = null) {
+    const m = this.model, plan = m.plan;
+    const clone = m.mode === "clone";
+    const steps = orderedSteps || this.orderedPlanNodes();
+    if (plan) {
+      const showDest = Boolean(clone && plan.target && (m.targetGroup || this.isCrossSubscription()));
+      const hasAgentSteps = Boolean(plan.agentPlan && Array.isArray(plan.agentPlan.steps) && plan.agentPlan.steps.length);
+      const agentCardHtml = plan.agentPlan
+        ? renderAgentPlanCard(plan.agentPlan, {
+            esc,
+            icon,
+            formatTime: (val) => this.time(val),
+            actions: plan.actions || [],
+            clone,
+            optionNotesBySource,
+          })
+        : "";
+      const fallbackActionTable = hasAgentSteps
+        ? ""
+        : `<div class="plan-subsection">
+            <div class="plan-subsection-head">
+              <div class="plan-subsection-title-group">
+                <h3 class="plan-subsection-title">단계별 실행 계획</h3>
+                <span class="count-pill">${plan.actions.length}단계 확정</span>
+              </div>
+            </div>
+            <div class="table-scroll plan-table-wrap">
+              <table class="plan-table" aria-label="${clone ? "확정된 복제 실행 계획" : "확정된 복원 실행 계획"}">
+                <thead>
+                  <tr>
+                    <th class="plan-col-step">순서</th>
+                    <th class="plan-col-resource">${clone ? "원본 → 대상 리소스" : "대상 리소스"}</th>
+                    <th class="plan-col-op">작업</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${plan.actions.map((action, idx) => {
+                    const srcId = String(action.sourceResourceId || action.resourceId || "");
+                    const srcKey = srcId.toLowerCase();
+                    const srcName = srcId.split("/").at(-1);
+                    const label = clone && srcName && srcName !== action.name
+                      ? `${esc(srcName)} ${icon("arrow")} <strong data-preview-for="${esc(srcKey)}">${esc(action.name)}</strong>`
+                      : `<strong data-preview-for="${esc(srcKey)}">${esc(action.name)}</strong>`;
+                    return `<tr title="${esc(action.resourceId)}"><td class="plan-col-step"><span class="agent-step-num">${idx + 1}</span></td><td class="plan-col-resource"><span class="plan-item-mapping">${label}</span></td><td class="plan-col-op"><span class="relation-label">${action.wasPresent ? "업데이트" : "생성"}</span></td></tr>`;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>`;
+      return `${showDest ? `<p class="clone-destination">${icon("arrow")}확정 대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}${agentCardHtml}${fallbackActionTable}${adjustmentList(plan)}`;
+    }
+
+    const statusBadge = this.autoReviewPending
+      ? `<span class="side-badge step-current">서버·에이전트 검증 중…</span>`
+      : this.planStale
+        ? `<span class="side-badge status-warning">옵션 변경됨 · 확정 전 미리보기</span>`
+        : `<span class="count-pill">위상 순서 ${steps.length}단계</span>`;
+    const tableHtml = steps.length
+      ? `<div class="table-scroll plan-table-wrap">
+          <table class="plan-table unified-plan-table" aria-label="${clone ? "단계별 복제 실행 계획 미리보기" : "단계별 복원 실행 계획 미리보기"}">
+            <thead>
+              <tr>
+                <th class="plan-col-step">순서</th>
+                <th class="plan-col-resource">${clone ? "원본 → 생성될 리소스 · 종류" : "대상 리소스 · 종류"}</th>
+                <th class="plan-col-rationale">계획 근거 · 맞춤 옵션 연결</th>
+                <th class="plan-col-op">역할 · 처리</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${steps.map((entry) => {
+                const { step, node, nodeKey, isChild, parentNode, targetName, roleText, rationaleText } = entry;
+                const displayOrigin = isChild && parentNode ? `${parentNode.name} / ${node.name}` : node.name;
+                const mappingHtml = clone && !isChild
+                  ? `<span class="plan-item-mapping">${esc(displayOrigin)} ${icon("arrow")} <strong data-preview-for="${esc(nodeKey)}">${esc(targetName)}</strong></span>`
+                  : `<span class="plan-item-mapping"><strong data-preview-for="${esc(nodeKey)}">${esc(displayOrigin)}</strong></span>`;
+                const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(nodeKey) : "";
+                return `<tr title="${esc(node.id)}">
+                  <td class="plan-col-step"><span class="agent-step-num">${step}</span></td>
+                  <td class="plan-col-resource">
+                    <div class="agent-step-ident">
+                      ${mappingHtml}
+                      <small>${esc(node.label || node.resourceType || "")}${node.captureApiVersion ? ` · API <code>${esc(node.captureApiVersion)}</code>` : ""}</small>
+                    </div>
+                  </td>
+                  <td class="plan-col-rationale">
+                    <p class="agent-step-rationale">${esc(rationaleText)}</p>
+                    ${optNote ? `<small class="agent-step-check">${esc(optNote)}</small>` : ""}
+                  </td>
+                  <td class="plan-col-op"><span class="relation-label">${esc(roleText)}</span></td>
+                </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+    return `<div class="plan-draft plan-subsection">
+      <div class="plan-subsection-head">
+        <div class="plan-subsection-title-group">
+          <h3 class="plan-subsection-title">단계별 실행 계획</h3>
+          ${statusBadge}
+        </div>
+      </div>
+      ${tableHtml}
+    </div>`;
+  }
+
+  unifiedFooterZoneHtml(locked) {
+    const m = this.model, plan = m.plan;
+    const clone = m.mode === "clone";
+    if (plan) {
+      return `<div class="bundle-plan plan-confirmed-footer-wrap">
+        ${clone ? "" : `<label class="check-label"><input id="bundle-approve" type="checkbox" ${m.approved ? "checked" : ""} ${locked}>복원 전 현재 상태를 안전 백업으로 먼저 보관하고, 위 계획대로 실제 리소스를 복원합니다.</label>`}
+        <div class="plan-approval-footer">
+          <small class="plan-expiry-note">유효 시각 ${this.time(plan.expiresAt)} · 중간 실패 시 자동 롤백하지 않으며 안전 백업이 보존됩니다.</small>
+          <div class="plan-execute-row">
+            <button class="button primary" type="button" data-bundle="execute" disabled>${icon(clone ? "layers" : "restore")}${clone ? "복제 실행" : "안전 백업 후 복원"}</button>
+            <button class="button ghost small" type="button" data-bundle="review" ${locked}>${icon("refresh")}계획 다시 검증</button>
+            <small class="field-hint" data-gate="execute" role="status"></small>
+          </div>
+        </div>
+      </div>`;
+    }
+    const ids = new Set(bundleSelection(this.graph, m.selected, m.includeRelated, m.excludedRelated).map((n) => key(n.id)));
+    const hasAddresses = (this.graph?.addresses || []).some((addr) => ids.has(key(addr.from)));
+    const { topChosen } = this.relatedContext();
+    const gatewayWithAddresses = clone && hasAddresses && topChosen.some((node) => node.resourceType === "microsoft.network/applicationgateways");
+    const noteText = this.planStale
+      ? "계획 분기 또는 맞춤 옵션이 변경되었습니다. 변경된 내용으로 실행 계획을 다시 확정하세요."
+      : clone
+        ? (gatewayWithAddresses
+            ? "원본은 변경하지 않으며, 생성 후 지정한 백엔드 주소로 상태 프로브가 연결됩니다."
+            : "원본 리소스는 변경하지 않습니다. 위 실행 계획과 맞춤 옵션을 확인한 뒤 계획을 확정하세요.")
+        : (m.mode === "create"
+            ? "부재가 확인된 리소스를 원래 위치·이름으로 재생성할 계획을 검증·확정합니다."
+            : "적용 직전 현재 형상을 안전 백업으로 먼저 보관합니다. 복원 계획을 검증·확정하세요.");
+    const reviewLabel = this.planStale
+      ? (clone ? "변경 사항으로 복제 계획 확정" : "변경 사항으로 복원 계획 확정")
+      : (clone ? "복제 계획 확정" : "복원 계획 확정");
+    return `<div class="plan-approval-footer is-draft-footer">
+      <small class="plan-expiry-note">${esc(noteText)}</small>
+      <div class="plan-review-trigger">
+        <button class="button primary" type="button" data-bundle="review" ${locked}>${icon("shield")}${esc(reviewLabel)}</button>
+        <small class="field-hint" data-gate="review" role="status"></small>
+      </div>
+    </div>`;
   }
 
   renderEmbedded() {
@@ -1405,43 +1789,77 @@ export class BundlePanel {
     const locked = (m.busy || this.isJobRunning()) ? "disabled" : "";
     const gatewayNode = chosen.find((node) => node.resourceType === "microsoft.network/applicationgateways");
     const gatewayPresent = gatewayNode ? this.state.current?.[key(gatewayNode.id)]?.status : "";
-    const optInfo = this.optionsSummaryInfo();
-    const planInfo = this.planSummaryInfo();
+    const stepInfo = this.unifiedStepSummaryInfo();
     const step3Expanded = this.isStep3Expanded();
-    const step4Expanded = this.isStep4Expanded();
     const diagActionHtml = gatewayNode && !isClone && step3Expanded
       ? `<button type="button" class="button small" data-bundle="diagnose" data-id="${esc(gatewayNode.id)}" ${m.busy || this.isJobRunning() || gatewayPresent !== "present" ? "disabled" : ""}>${icon("pulse")}백엔드 · WAF 진단</button>`
       : "";
-    const step3ReviewBar = `<div class="step-review-bar" id="step3-review-bar" ${m.plan || step4Expanded || this.isJobRunning() || m.result ? "hidden" : ""}><span class="step-review-hint">${isClone ? "원본은 변경하지 않습니다. 옵션 지정을 마쳤다면 복제 계획을 생성하세요." : "적용 직전 현재 형상을 안전 백업으로 먼저 보관합니다. 옵션을 확인한 뒤 복원 계획을 생성하세요."}</span><div class="step-review-cta"><button class="button primary" type="button" data-bundle="review" ${locked}>${icon("shield")}${isClone ? "복제 계획 검토" : "복원 계획 검토"}</button><small class="field-hint" data-gate="review" role="status"></small></div></div>`;
+
+    let innerBodyHtml = "";
+    if (this.isJobRunning() || m.result) {
+      innerBodyHtml = `<div class="panel-body restore-plan-body">${this.activeJobView()}${this.resultView()}</div>`;
+    } else {
+      const orderedSteps = this.orderedPlanNodes();
+      const stepNumByNodeKey = new Map(orderedSteps.map((s) => [s.nodeKey, s.step]));
+      const confirmedSteps = Array.isArray(m.plan?.agentPlan?.steps) && m.plan.agentPlan.steps.length
+        ? m.plan.agentPlan.steps
+        : (Array.isArray(m.plan?.actions) ? m.plan.actions : []);
+      confirmedSteps.forEach((stepItem, idx) => {
+        const srcKey = key(stepItem.sourceResourceId || stepItem.resourceId || "");
+        if (srcKey) stepNumByNodeKey.set(srcKey, Number(stepItem.step) || (idx + 1));
+      });
+      const optionNotesBySource = new Map();
+      const tailoredMarkup = isClone
+        ? this.smartCloneFields(locked, {
+            includeShareable: false,
+            stepNumByNodeKey,
+            optionNotesBySource,
+            asFlatList: true,
+          })
+        : this.restorePropertyFields(locked, {
+            stepNumByNodeKey,
+            optionNotesBySource,
+            asFlatList: true,
+          });
+      const tailoredSectionHtml = tailoredMarkup
+        ? `<div class="plan-subsection plan-tailored-options">
+            <div class="plan-subsection-head">
+              <div class="plan-subsection-title-group">
+                <h3 class="plan-subsection-title">계획 리소스별 맞춤 옵션</h3>
+                <span class="plan-subsection-caption">체크 해제 시 안전한 기본값으로 먼저 실행하고 완료 후 Azure 포털 설정 항목으로 안내합니다</span>
+              </div>
+            </div>
+            ${tailoredMarkup}
+          </div>`
+        : "";
+      innerBodyHtml = `<div class="panel-body restore-plan-body"><div class="bundle-review unified-plan-workbench">
+        ${this.branchingSectionHtml(locked)}
+        <div id="unified-plan-zone" class="unified-plan-zone">${this.unifiedPlanZoneHtml(locked, orderedSteps, optionNotesBySource)}</div>
+        ${tailoredSectionHtml}
+        ${this.advancedOptionsDrawer(locked, { omitExtraBundle: true })}
+        <div id="unified-footer-zone" class="unified-footer-zone">${this.unifiedFooterZoneHtml(locked)}</div>
+      </div></div>`;
+    }
+
     const step3Html = restoreStepSectionHtml({
       step: 3,
-      title: isClone ? "복제 옵션 지정" : "복원 옵션 지정",
-      ariaLabel: isClone ? "복제 설정" : "복원 설정",
-      state: optInfo.state,
+      title: isClone ? "복제 계획 및 옵션" : "복원 계획 및 옵션",
+      ariaLabel: isClone ? "3단계 · 복제 계획 및 옵션" : "3단계 · 복원 계획 및 옵션",
+      state: stepInfo.state,
       expanded: step3Expanded,
       canToggle: true,
-      summaryHtml: optInfo.summaryHtml,
-      summaryTitle: optInfo.summaryText,
-      badgeText: optInfo.badgeText,
-      badgeClass: optInfo.badgeClass,
+      summaryHtml: stepInfo.summaryHtml,
+      summaryTitle: stepInfo.summaryText,
+      badgeText: stepInfo.badgeText,
+      badgeClass: stepInfo.badgeClass,
       headerActionsHtml: diagActionHtml,
-      extraClass: "restore-plan-panel restore-settings-pane",
-      bodyHtml: `<div class="panel-body restore-plan-body"><div class="bundle-review">${this.settingsFormHtml(locked)}${step3ReviewBar}</div></div>`,
+      extraClass: "restore-plan-panel restore-unified-pane",
+      bodyHtml: innerBodyHtml,
     }, { esc, icon });
-    const step4Cls = [
-      "panel",
-      "restore-step",
-      `is-${planInfo.state}`,
-      step4Expanded ? "is-open" : "is-collapsed",
-      "restore-plan-panel",
-      "restore-plan-pane",
-    ].join(" ");
-    const step4Html = `<section class="${step4Cls}" id="restore-step-4" data-restore-step="4" data-step-state="${esc(planInfo.state)}" aria-label="${isClone ? "복제 계획" : "복원 계획"}">${this.planPaneInnerHtml(locked)}</section>`;
     this.root.innerHTML = `<div class="restore-plan-workspace">
       ${m.error ? `<div class="notice error" role="alert">${icon("alert")}${esc(m.error)}</div>` : ""}
       <div class="restore-plan-steps-stack">
         ${step3Html}
-        ${step4Html}
       </div>
       ${this.diagnostics ? this.diagnosticView() : ""}
     </div>`;
@@ -1723,9 +2141,17 @@ export class BundlePanel {
     return `${alertsHtml}${gridHtml}`;
   }
 
-  smartCloneFields(locked, { prependHtml = "" } = {}) {
+  smartCloneFields(locked, {
+    prependHtml = "",
+    includeShareable = true,
+    stepNumByNodeKey = null,
+    optionNotesBySource = null,
+    asFlatList = false,
+  } = {}) {
     const { chosen, topChosen, relatedEdges, nodes } = this.relatedContext();
-    if (!chosen.length) return prependHtml ? `<div class="smart-clone-grid">${prependHtml}</div>` : "";
+    if (!chosen.length) {
+      return prependHtml ? `<div class="${asFlatList ? "plan-option-list" : "smart-clone-grid"}">${prependHtml}</div>` : "";
+    }
     const graph = this.graph;
     const m = this.model;
     const selectedIds = new Set(chosen.map((node) => key(node.id)));
@@ -1733,14 +2159,31 @@ export class BundlePanel {
     const smartDns = m.smartDnsLabels || {};
     const smartIps = m.smartPrivateIps || {};
     const bindings = m.referenceBindings || {};
-    const customModes = m.customBindingModes || {};
-    const prefix = m.clonePrefix || "";
 
-    const { sid, vnets, subnetLookup, vnetLookup } = this.networkLookup();
-    const effectiveLoc = (m.targetLocation || chosen.find((n) => n.location && n.location.toLowerCase() !== "global")?.location || "").toLowerCase().replace(/\s+/g, "");
-    const matchingVnets = effectiveLoc
-      ? vnets.filter((v) => !v.location || v.location.toLowerCase().replace(/\s+/g, "") === effectiveLoc)
-      : vnets;
+    const { subnetLookup, vnetLookup } = this.networkLookup();
+    const stepMeta = (node) => {
+      if (!node || !(stepNumByNodeKey instanceof Map)) {
+        return { stepOrder: 999, stepAnchor: "", sourceNodeKey: "", targetDisplay: "" };
+      }
+      const nKey = key(node.id);
+      const stepNum = stepNumByNodeKey.get(nKey);
+      if (!stepNum) return { stepOrder: 999, stepAnchor: "", sourceNodeKey: nKey, targetDisplay: "" };
+      const targetName = resolveCloneTargetName(node, m) || node.name;
+      return {
+        stepOrder: stepNum,
+        stepAnchor: String(stepNum),
+        sourceNodeKey: nKey,
+        targetDisplay: targetName,
+      };
+    };
+    const recordNote = (nodeKey, label) => {
+      if (!(optionNotesBySource instanceof Map) || !nodeKey) return;
+      const prev = optionNotesBySource.get(nodeKey);
+      optionNotesBySource.set(nodeKey, prev ? `${prev}, ${label}` : `맞춤 옵션: ${label}`);
+    };
+
+    const entries = [];
+    if (prependHtml) entries.push({ stepOrder: 0, html: prependHtml });
 
     const sharedNetEdges = [];
     const seenRefs = new Set();
@@ -1754,10 +2197,10 @@ export class BundlePanel {
         continue;
       }
       seenRefs.add(refLow);
-      sharedNetEdges.push({ refId, refLow, isSubnet: refLow.includes("/subnets/"), fromName: fromNode?.name || "" });
+      sharedNetEdges.push({ refId, refLow, isSubnet: refLow.includes("/subnets/"), fromNode, fromName: fromNode?.name || "" });
     }
 
-    const bindingFields = sharedNetEdges.map(({ refId, refLow, isSubnet, fromName }, idx) => {
+    sharedNetEdges.forEach(({ refId, refLow, isSubnet, fromNode, fromName }, idx) => {
       const boundVal = bindings[refLow] || "";
       const mustRebind = this.isCrossBoundary();
       const subHit = isSubnet && boundVal ? subnetLookup.get(key(boundVal)) : null;
@@ -1796,129 +2239,181 @@ export class BundlePanel {
         disabled: Boolean(locked),
         attention: Boolean(mustRebind && !boundVal),
       }, { esc, icon });
-      return `<div class="field field-span-2"><span class="field-label">${isSubnet ? "연결할 서브넷" : "연결할 가상 네트워크"} (${esc(fromName)})${mustRebind ? " — 필수" : ""}</span>${bar}</div>`;
-    }).join("");
-
-    const shareableEdges = !this.isCrossBoundary()
-      ? relatedEdges.filter((edge) => edge.relation !== "required" && edge.relationClass !== "exclusive")
-      : [];
-    const deferredMap = m.deferredPortal || {};
-    const shareableFields = shareableEdges.map((edge) => {
-      const rNode = nodes.get(key(edge.to));
-      const sharedMode = !m.includeRelated || leftOut.has(key(edge.to));
-      const itemKey = `companion:${key(edge.to)}`;
-      return configItemCardHtml({
-        itemKey,
-        title: `${rNode?.label || "연관 정책"} 함께 복제·생성`,
-        subtitle: rNode?.name || edge.to,
-        checked: !sharedMode,
-        deferredHint: "새 정책 리소스를 만들지 않고 원본 정책 공유를 유지합니다 · 완료 후 포털에서 별도 정책 생성·연결 가능",
-        bodyHtml: `<div class="segmented-choices" role="group" aria-label="${esc(rNode?.name || edge.to)} 처리 방식"><button type="button" class="segmented-choice ${!sharedMode ? "active" : ""}" data-shareable-choice="clone" data-shareable-id="${esc(edge.to)}" aria-pressed="${!sharedMode}" ${locked}>새 리소스로 함께 복제</button><button type="button" class="segmented-choice ${sharedMode ? "active" : ""}" data-shareable-choice="share" data-shareable-id="${esc(edge.to)}" aria-pressed="${sharedMode}" ${locked}>원본 그대로 공유</button></div>`,
-        locked,
+      const meta = stepMeta(fromNode);
+      recordNote(meta.sourceNodeKey, isSubnet ? "서브넷 연결" : "VNet 연결");
+      const anchorHtml = meta.stepAnchor
+        ? `<span class="option-step-anchor">단계 ${esc(meta.stepAnchor)} · <b data-option-name-for="${esc(meta.sourceNodeKey)}">${esc(meta.targetDisplay)}</b></span> `
+        : "";
+      entries.push({
+        stepOrder: meta.stepOrder,
+        html: `<div class="field config-item-card is-active field-span-2"><span class="field-label">${anchorHtml}${isSubnet ? "연결할 서브넷" : "연결할 가상 네트워크"} (${esc(fromName)})${mustRebind ? " — 필수" : ""}</span>${bar}</div>`,
       });
-    }).join("");
+    });
+
+    const deferredMap = m.deferredPortal || {};
+    if (includeShareable && !this.isCrossBoundary()) {
+      const shareableEdges = relatedEdges.filter((edge) => edge.relation !== "required" && edge.relationClass !== "exclusive");
+      for (const edge of shareableEdges) {
+        const rNode = nodes.get(key(edge.to));
+        const sharedMode = !m.includeRelated || leftOut.has(key(edge.to));
+        const itemKey = `companion:${key(edge.to)}`;
+        entries.push({
+          stepOrder: 1,
+          html: configItemCardHtml({
+            itemKey,
+            title: `${rNode?.label || "연관 정책"} 함께 복제·생성`,
+            subtitle: rNode?.name || edge.to,
+            checked: !sharedMode,
+            deferredHint: "새 정책 리소스를 만들지 않고 원본 정책 공유를 유지합니다 · 완료 후 포털에서 별도 정책 생성·연결 가능",
+            bodyHtml: `<div class="segmented-choices" role="group" aria-label="${esc(rNode?.name || edge.to)} 처리 방식"><button type="button" class="segmented-choice ${!sharedMode ? "active" : ""}" data-shareable-choice="clone" data-shareable-id="${esc(edge.to)}" aria-pressed="${!sharedMode}" ${locked}>새 리소스로 함께 복제</button><button type="button" class="segmented-choice ${sharedMode ? "active" : ""}" data-shareable-choice="share" data-shareable-id="${esc(edge.to)}" aria-pressed="${sharedMode}" ${locked}>원본 그대로 공유</button></div>`,
+            locked,
+          }),
+        });
+      }
+    }
 
     const smartPoolIps = m.smartPoolIps || {};
-    const poolFields = topChosen.flatMap((node) => (node.cloneHints?.backendPools || []).map((pool) => {
-      const pKey = `${key(node.id)}::${key(pool.name)}`;
-      const itemKey = `lbpool:${pKey}`;
-      const checked = !deferredMap[itemKey] && m.backendPoolMode !== "empty";
-      const poolMode = m.backendPoolMode === "empty" ? "placeholder" : (m.backendPoolMode || "placeholder");
-      const vnetMeta = vnetLookup.get(key(bindings[key(pool.vnetId || "")] || pool.vnetId || ""));
-      const cidrs = (vnetMeta?.subnets || []).flatMap((s) => s.addressPrefixes || []);
-      const autoIp = m.smartPoolIps?.[pKey] || suggestSampleIp(cidrs, pool.sampleIps || [], pool.sampleIps || []) || pool.suggestedPlaceholderIp || "";
-      const autoLabel = autoIp && !this.isCrossBoundary() ? ` · ${autoIp}` : "";
-      const ipInputHtml = poolMode === "placeholder"
-        ? `<label class="field"><span class="field-label">백엔드 사설 IP 지정 (쉼표로 복수 입력 가능)</span><input type="text" data-smart-pool-ip="${esc(pKey)}" value="${esc(smartPoolIps[pKey] ?? "")}" placeholder="${esc(autoIp || "예: 10.224.0.250, 10.224.0.251")}" ${locked}></label>`
-        : `<small class="field-hint">원본 백엔드 사설 IP(${esc((pool.sampleIps || []).join(", ") || `${pool.ipCount}개`)})를 그대로 유지합니다.</small>`;
-      return configItemCardHtml({
-        itemKey,
-        title: `Load Balancer 백엔드 풀 (${pool.name})`,
-        subtitle: node.name,
-        checked,
-        deferredHint: "빈 백엔드 풀로 먼저 생성하여 원본 NIC·서버 간섭을 방지합니다 · 완료 후 포털(백엔드 풀)에서 대상 직접 연결",
-        bodyHtml: `<div class="segmented-choices" role="group" aria-label="백엔드 풀 구성 방식"><button type="button" class="segmented-choice ${poolMode === "placeholder" ? "active" : ""}" data-pool-choice="placeholder" aria-pressed="${poolMode === "placeholder"}" ${locked}>사설 IP 지정 생성 (권장${esc(autoLabel)})</button><button type="button" class="segmented-choice ${poolMode === "keep" ? "active" : ""}" data-pool-choice="keep" aria-pressed="${poolMode === "keep"}" ${locked}>원본 IP 유지</button></div>${ipInputHtml}`,
-        locked,
-        span2: true,
-      });
-    })).join("");
+    for (const node of topChosen) {
+      for (const pool of node.cloneHints?.backendPools || []) {
+        const pKey = `${key(node.id)}::${key(pool.name)}`;
+        const itemKey = `lbpool:${pKey}`;
+        const checked = !deferredMap[itemKey] && m.backendPoolMode !== "empty";
+        const poolMode = m.backendPoolMode === "empty" ? "placeholder" : (m.backendPoolMode || "placeholder");
+        const vnetMeta = vnetLookup.get(key(bindings[key(pool.vnetId || "")] || pool.vnetId || ""));
+        const cidrs = (vnetMeta?.subnets || []).flatMap((s) => s.addressPrefixes || []);
+        const autoIp = m.smartPoolIps?.[pKey] || suggestSampleIp(cidrs, pool.sampleIps || [], pool.sampleIps || []) || pool.suggestedPlaceholderIp || "";
+        const autoLabel = autoIp && !this.isCrossBoundary() ? ` · ${autoIp}` : "";
+        const ipInputHtml = poolMode === "placeholder"
+          ? `<label class="field"><span class="field-label">백엔드 사설 IP 지정 (쉼표로 복수 입력 가능)</span><input type="text" data-smart-pool-ip="${esc(pKey)}" value="${esc(smartPoolIps[pKey] ?? "")}" placeholder="${esc(autoIp || "예: 10.224.0.250, 10.224.0.251")}" ${locked}></label>`
+          : `<small class="field-hint">원본 백엔드 사설 IP(${esc((pool.sampleIps || []).join(", ") || `${pool.ipCount}개`)})를 그대로 유지합니다.</small>`;
+        const childPoolNode = chosen.find((c) => c.parentId && key(c.parentId) === key(node.id) && key(c.name) === key(pool.name));
+        const meta = childPoolNode && stepNumByNodeKey?.has(key(childPoolNode.id))
+          ? { stepOrder: stepNumByNodeKey.get(key(childPoolNode.id)), stepAnchor: String(stepNumByNodeKey.get(key(childPoolNode.id))), sourceNodeKey: key(node.id), targetDisplay: `${resolveCloneTargetName(node, m) || node.name} / ${pool.name}` }
+          : stepMeta(node);
+        recordNote(childPoolNode ? key(childPoolNode.id) : meta.sourceNodeKey, `백엔드 풀(${pool.name})`);
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: configItemCardHtml({
+            itemKey,
+            ...meta,
+            title: `Load Balancer 백엔드 풀 (${pool.name})`,
+            subtitle: node.name,
+            checked,
+            deferredHint: "빈 백엔드 풀로 먼저 생성하여 원본 NIC·서버 간섭을 방지합니다 · 완료 후 포털(백엔드 풀)에서 대상 직접 연결",
+            bodyHtml: `<div class="segmented-choices" role="group" aria-label="백엔드 풀 구성 방식"><button type="button" class="segmented-choice ${poolMode === "placeholder" ? "active" : ""}" data-pool-choice="placeholder" aria-pressed="${poolMode === "placeholder"}" ${locked}>사설 IP 지정 생성 (권장${esc(autoLabel)})</button><button type="button" class="segmented-choice ${poolMode === "keep" ? "active" : ""}" data-pool-choice="keep" aria-pressed="${poolMode === "keep"}" ${locked}>원본 IP 유지</button></div>${ipInputHtml}`,
+            locked,
+            span2: true,
+          }),
+        });
+      }
+    }
 
     const smartAgwPools = m.smartAgwPools || {};
-    const agwPoolFields = topChosen.flatMap((node) => (node.cloneHints?.agwBackendPools || []).map((pool) => {
-      const pKey = `${key(node.id)}::${key(pool.name)}`;
-      const itemKey = `agwpool:${pKey}`;
-      const checked = !deferredMap[itemKey];
-      const currentVal = smartAgwPools[pKey] ?? (pool.targets || []).join(", ");
-      return configItemCardHtml({
-        itemKey,
-        title: `Application Gateway 백엔드 풀 (${pool.name})`,
-        subtitle: node.name,
-        checked,
-        deferredHint: "빈 백엔드 풀로 먼저 생성하여 원본 운영 서버 호출을 방지합니다 · 완료 후 포털(백엔드 풀)에서 대상 IP·FQDN 입력",
-        bodyHtml: `<label class="field"><span class="field-label">대상 백엔드 서버 IP · FQDN (쉼표 구분)</span><input type="text" data-smart-agw-pool="${esc(pKey)}" value="${esc(currentVal)}" placeholder="예: 10.2.0.10, app-dr.contoso.com" ${locked}></label><small class="field-hint">원본 대상: ${esc((pool.targets || []).join(", ") || "없음")}</small>`,
-        locked,
-        span2: true,
-      });
-    })).join("");
+    for (const node of topChosen) {
+      for (const pool of node.cloneHints?.agwBackendPools || []) {
+        const pKey = `${key(node.id)}::${key(pool.name)}`;
+        const itemKey = `agwpool:${pKey}`;
+        const checked = !deferredMap[itemKey];
+        const currentVal = smartAgwPools[pKey] ?? (pool.targets || []).join(", ");
+        const meta = stepMeta(node);
+        recordNote(meta.sourceNodeKey, `백엔드 풀(${pool.name})`);
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: configItemCardHtml({
+            itemKey,
+            ...meta,
+            title: `Application Gateway 백엔드 풀 (${pool.name})`,
+            subtitle: node.name,
+            checked,
+            deferredHint: "빈 백엔드 풀로 먼저 생성하여 원본 운영 서버 호출을 방지합니다 · 완료 후 포털(백엔드 풀)에서 대상 IP·FQDN 입력",
+            bodyHtml: `<label class="field"><span class="field-label">대상 백엔드 서버 IP · FQDN (쉼표 구분)</span><input type="text" data-smart-agw-pool="${esc(pKey)}" value="${esc(currentVal)}" placeholder="예: 10.2.0.10, app-dr.contoso.com" ${locked}></label><small class="field-hint">원본 대상: ${esc((pool.targets || []).join(", ") || "없음")}</small>`,
+            locked,
+            span2: true,
+          }),
+        });
+      }
+    }
 
-    const dnsFields = topChosen.filter((node) => node.cloneHints?.dnsLabel).map((node) => {
+    for (const node of topChosen.filter((n) => n.cloneHints?.dnsLabel)) {
       const baseDns = node.cloneHints.dnsLabel;
       const itemKey = `dns:${key(node.id)}`;
       const checked = !deferredMap[itemKey];
       const currentVal = smartDns[key(node.id)] ?? "";
       const autoHint = suggestCloneDnsLabel(baseDns, m, resolveCloneTargetName(node, m), node.name);
-      return configItemCardHtml({
-        itemKey,
-        title: "공용 IP DNS 도메인 레이블",
-        subtitle: node.name,
-        checked,
-        deferredHint: "DNS 이름 레이블 없이 공용 IP를 먼저 생성해 중복 충돌을 방지합니다 · 완료 후 포털(구성)에서 직접 입력",
-        bodyHtml: `<label class="field"><span class="field-label">새 DNS 도메인 레이블</span><input type="text" data-smart-dns="${esc(node.id)}" maxlength="63" value="${esc(currentVal)}" placeholder="${esc(autoHint || baseDns)}" ${locked}></label><small class="field-hint">리전 전체에서 유일해야 합니다 (원본: ${esc(baseDns)}).</small>`,
-        locked,
+      const meta = stepMeta(node);
+      recordNote(meta.sourceNodeKey, "공용 IP DNS 레이블");
+      entries.push({
+        stepOrder: meta.stepOrder,
+        html: configItemCardHtml({
+          itemKey,
+          ...meta,
+          title: "공용 IP DNS 도메인 레이블",
+          subtitle: node.name,
+          checked,
+          deferredHint: "DNS 이름 레이블 없이 공용 IP를 먼저 생성해 중복 충돌을 방지합니다 · 완료 후 포털(구성)에서 직접 입력",
+          bodyHtml: `<label class="field"><span class="field-label">새 DNS 도메인 레이블</span><input type="text" data-smart-dns="${esc(node.id)}" maxlength="63" value="${esc(currentVal)}" placeholder="${esc(autoHint || baseDns)}" ${locked}></label><small class="field-hint">리전 전체에서 유일해야 합니다 (원본: ${esc(baseDns)}).</small>`,
+          locked,
+        }),
       });
-    }).join("");
+    }
 
-    const requiredIpFields = topChosen.flatMap((node) => (node.cloneHints?.staticFrontends || []).flatMap((fe) => {
-      const ipKey = `${key(node.id)}::${key(fe.name)}`;
-      const itemKey = `ip:${ipKey}`;
-      const checked = !deferredMap[itemKey];
-      const currentIp = smartIps[ipKey] ?? "";
-      const subLow = key(fe.subnetId || "");
-      const boundSub = String(bindings[subLow] || "").trim();
-      const sameSubnet = Boolean(subLow) && (!boundSub || key(boundSub) === subLow);
-      const targetSubMeta = subnetLookup.get(key(boundSub || fe.subnetId || ""));
-      const cidrs = targetSubMeta?.sub?.addressPrefixes || [];
-      const outOfCidr = Boolean(boundSub && cidrs.length && !ipInCidrs(fe.privateIPAddress, cidrs));
-      if (!fe.requiresStatic && !sameSubnet && !outOfCidr && !currentIp && checked) return [];
-      const cidrHint = cidrs.length ? cidrs.join(", ") : "대상 서브넷";
-      const sampleIp = suggestSampleIp(cidrs, [fe.privateIPAddress], sameSubnet ? [fe.privateIPAddress] : []) || fe.suggestedPrivateIp || "";
-      const restoreSample = !currentIp && sampleIp
-        ? `<div class="sample-bar"><button type="button" class="sample-chip" data-sample-field="smartPrivateIps" data-sample-key="${esc(ipKey)}" data-sample-value="${esc(sampleIp)}" ${locked}>추천 IP 입력: ${esc(sampleIp)}</button></div>`
-        : "";
-      const deferredHint = fe.requiresStatic
-        ? "대상 서브넷 대역의 충돌 없는 임시 정적 IP로 먼저 생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 변경"
-        : "동적(Dynamic) 사설 IP 자동 배정으로 먼저 생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 정적 IP 지정 가능";
-      return [configItemCardHtml({
-        itemKey,
-        title: `사설 프런트엔드 정적 IP (${fe.name})`,
-        subtitle: node.name,
-        checked,
-        deferredHint,
-        bodyHtml: `<label class="field"><span class="field-label">지정할 정적 사설 IP</span><input type="text" data-smart-ip="${esc(ipKey)}" value="${esc(currentIp)}" placeholder="${esc(sampleIp || "예: 10.0.1.250")}" ${locked}></label>${restoreSample}<small class="field-hint">${esc(cidrHint)} 대역 · 원본 ${esc(fe.privateIPAddress)}${sameSubnet ? " 제외" : ""}</small>`,
-        locked,
-      })];
-    })).join("");
+    for (const node of topChosen) {
+      for (const fe of node.cloneHints?.staticFrontends || []) {
+        const ipKey = `${key(node.id)}::${key(fe.name)}`;
+        const itemKey = `ip:${ipKey}`;
+        const checked = !deferredMap[itemKey];
+        const currentIp = smartIps[ipKey] ?? "";
+        const subLow = key(fe.subnetId || "");
+        const boundSub = String(bindings[subLow] || "").trim();
+        const sameSubnet = Boolean(subLow) && (!boundSub || key(boundSub) === subLow);
+        const targetSubMeta = subnetLookup.get(key(boundSub || fe.subnetId || ""));
+        const cidrs = targetSubMeta?.sub?.addressPrefixes || [];
+        const outOfCidr = Boolean(boundSub && cidrs.length && !ipInCidrs(fe.privateIPAddress, cidrs));
+        if (!fe.requiresStatic && !sameSubnet && !outOfCidr && !currentIp && checked) continue;
+        const cidrHint = cidrs.length ? cidrs.join(", ") : "대상 서브넷";
+        const sampleIp = suggestSampleIp(cidrs, [fe.privateIPAddress], sameSubnet ? [fe.privateIPAddress] : []) || fe.suggestedPrivateIp || "";
+        const restoreSample = !currentIp && sampleIp
+          ? `<div class="sample-bar"><button type="button" class="sample-chip" data-sample-field="smartPrivateIps" data-sample-key="${esc(ipKey)}" data-sample-value="${esc(sampleIp)}" ${locked}>추천 IP 입력: ${esc(sampleIp)}</button></div>`
+          : "";
+        const deferredHint = fe.requiresStatic
+          ? "대상 서브넷 대역의 충돌 없는 임시 정적 IP로 먼저 생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 변경"
+          : "동적(Dynamic) 사설 IP 자동 배정으로 먼저 생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 정적 IP 지정 가능";
+        const meta = stepMeta(node);
+        recordNote(meta.sourceNodeKey, `정적 사설 IP(${fe.name})`);
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: configItemCardHtml({
+            itemKey,
+            ...meta,
+            title: `사설 프런트엔드 정적 IP (${fe.name})`,
+            subtitle: node.name,
+            checked,
+            deferredHint,
+            bodyHtml: `<label class="field"><span class="field-label">지정할 정적 사설 IP</span><input type="text" data-smart-ip="${esc(ipKey)}" value="${esc(currentIp)}" placeholder="${esc(sampleIp || "예: 10.0.1.250")}" ${locked}></label>${restoreSample}<small class="field-hint">${esc(cidrHint)} 대역 · 원본 ${esc(fe.privateIPAddress)}${sameSubnet ? " 제외" : ""}</small>`,
+            locked,
+          }),
+        });
+      }
+    }
 
-    const pfxFields = this.pfxCertificateFields(topChosen, locked);
-    const decisionBlocks = [prependHtml, bindingFields, shareableFields, poolFields, agwPoolFields, requiredIpFields, dnsFields, pfxFields].filter(Boolean);
-    return decisionBlocks.length ? `<div class="smart-clone-grid">${decisionBlocks.join("")}</div>` : "";
+    for (const pfxEntry of this.pfxCertificateEntries(topChosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
+      entries.push(pfxEntry);
+    }
+
+    if (!entries.length) return "";
+    if (stepNumByNodeKey instanceof Map) {
+      entries.sort((a, b) => a.stepOrder - b.stepOrder);
+    }
+    const inner = entries.map((e) => e.html).join("");
+    return asFlatList ? `<div class="plan-option-list">${inner}</div>` : `<div class="smart-clone-grid">${inner}</div>`;
   }
 
-  pfxCertificateFields(topChosen, locked) {
+  pfxCertificateEntries(topChosen, locked, { stepNumByNodeKey = null, optionNotesBySource = null } = {}) {
     const m = this.model;
     const deferredMap = m.deferredPortal || {};
     const smartKv = m.smartKeyVaultCerts || {};
     const isUpdate = m.mode === "update";
+    const isClone = m.mode === "clone";
     return topChosen.flatMap((node) => (node.cloneHints?.pfxCertificates || []).map((certName) => {
       const kvKey = `${key(node.id)}::${key(certName)}`;
       const itemKey = `cert:${kvKey}`;
@@ -1927,20 +2422,40 @@ export class BundlePanel {
       const deferredHint = isUpdate
         ? "현재 게이트웨이에 등록된 인증서를 유지하고 나머지 설정을 복원합니다 · 완료 후 포털(SSL 인증서)에서 교체 가능"
         : "PFX 비밀값이 백업에 없어 호환 리스너(또는 임시 HTTP)로 먼저 생성합니다 · 완료 후 포털(SSL 인증서·수신기)에서 등록";
-      return configItemCardHtml({
-        itemKey,
-        title: `SSL 인증서 연결 (${certName})`,
-        subtitle: node.name,
-        checked,
-        deferredHint,
-        bodyHtml: `<label class="field"><span class="field-label">Key Vault 인증서 Secret URI</span><input type="text" data-smart-kv="${esc(kvKey)}" value="${esc(currentKv)}" placeholder="https://<keyvault>.vault.azure.net/secrets/<cert>" ${locked}></label><small class="field-hint">업로드형 PFX 개인키는 백업에 포함되지 않습니다. 게이트웨이 관리 ID에 Key Vault 조회 권한이 있는 Secret URI를 입력하세요.</small>`,
-        locked,
-      });
-    })).join("");
+      const nKey = key(node.id);
+      const stepNum = stepNumByNodeKey instanceof Map ? stepNumByNodeKey.get(nKey) : 0;
+      if (optionNotesBySource instanceof Map) {
+        const prev = optionNotesBySource.get(nKey);
+        optionNotesBySource.set(nKey, prev ? `${prev}, SSL 인증서(${certName})` : `맞춤 옵션: SSL 인증서(${certName})`);
+      }
+      return {
+        stepOrder: stepNum || 999,
+        html: configItemCardHtml({
+          itemKey,
+          stepAnchor: stepNum ? String(stepNum) : "",
+          sourceNodeKey: stepNum ? nKey : "",
+          targetDisplay: stepNum ? (isClone ? (resolveCloneTargetName(node, m) || node.name) : node.name) : "",
+          title: `SSL 인증서 연결 (${certName})`,
+          subtitle: node.name,
+          checked,
+          deferredHint,
+          bodyHtml: `<label class="field"><span class="field-label">Key Vault 인증서 Secret URI</span><input type="text" data-smart-kv="${esc(kvKey)}" value="${esc(currentKv)}" placeholder="https://<keyvault>.vault.azure.net/secrets/<cert>" ${locked}></label><small class="field-hint">업로드형 PFX 개인키는 백업에 포함되지 않습니다. 게이트웨이 관리 ID에 Key Vault 조회 권한이 있는 Secret URI를 입력하세요.</small>`,
+          locked,
+        }),
+      };
+    }));
   }
 
-  restorePropertyFields(locked) {
-    const { topChosen } = this.relatedContext();
+  pfxCertificateFields(topChosen, locked) {
+    return this.pfxCertificateEntries(topChosen, locked).map((e) => e.html).join("");
+  }
+
+  restorePropertyFields(locked, {
+    stepNumByNodeKey = null,
+    optionNotesBySource = null,
+    asFlatList = false,
+  } = {}) {
+    const { chosen, topChosen } = this.relatedContext();
     if (!topChosen.length || this.model.mode === "clone") return "";
     const m = this.model;
     const deferredMap = m.deferredPortal || {};
@@ -1949,7 +2464,26 @@ export class BundlePanel {
     const smartDns = m.smartDnsLabels || {};
     const smartPoolIps = m.smartPoolIps || {};
     const smartAgwPools = m.smartAgwPools || {};
-    const blocks = [];
+    const entries = [];
+    const stepMeta = (node) => {
+      if (!node || !(stepNumByNodeKey instanceof Map)) {
+        return { stepOrder: 999, stepAnchor: "", sourceNodeKey: "", targetDisplay: "" };
+      }
+      const nKey = key(node.id);
+      const stepNum = stepNumByNodeKey.get(nKey);
+      if (!stepNum) return { stepOrder: 999, stepAnchor: "", sourceNodeKey: nKey, targetDisplay: "" };
+      return {
+        stepOrder: stepNum,
+        stepAnchor: String(stepNum),
+        sourceNodeKey: nKey,
+        targetDisplay: node.name,
+      };
+    };
+    const recordNote = (nodeKey, label) => {
+      if (!(optionNotesBySource instanceof Map) || !nodeKey) return;
+      const prev = optionNotesBySource.get(nodeKey);
+      optionNotesBySource.set(nodeKey, prev ? `${prev}, ${label}` : `맞춤 옵션: ${label}`);
+    };
 
     if (m.mode === "update" && this.state?.current) {
       for (const node of topChosen) {
@@ -1962,16 +2496,22 @@ export class BundlePanel {
             const itemKey = `subnet:${key(node.id)}::${key(gwSub.name)}`;
             const checked = !deferredMap[itemKey];
             const curBound = bindings[key(gwSub.subnetId)] || "";
-            blocks.push(configItemCardHtml({
-              itemKey,
-              title: `게이트웨이 서브넷 충돌 해소 (${gwSub.name})`,
-              subtitle: node.name,
-              checked,
-              deferredHint: `현재 연결된 서브넷(${shortNetworkPath(liveSubId)})을 그대로 유지해 중단 없이 복원합니다 · 완료 후 포털에서 확인`,
-              bodyHtml: `<label class="field"><span class="field-label">연결할 서브넷 ARM ID</span><input type="text" data-smart-binding-custom="${esc(gwSub.subnetId)}" value="${esc(curBound)}" placeholder="${esc(liveSubId)}" ${locked}></label><div class="sample-bar"><button type="button" class="sample-chip" data-sample-field="referenceBindings" data-sample-key="${esc(key(gwSub.subnetId))}" data-sample-value="${esc(liveSubId)}" ${locked}>현재 서브넷 유지: ${esc(shortNetworkPath(liveSubId))}</button></div><small class="field-hint">백업 서브넷(${esc(shortNetworkPath(gwSub.subnetId))})과 현재 서브넷이 다릅니다.</small>`,
-              locked,
-              span2: true,
-            }));
+            const meta = stepMeta(node);
+            recordNote(meta.sourceNodeKey, `게이트웨이 서브넷(${gwSub.name})`);
+            entries.push({
+              stepOrder: meta.stepOrder,
+              html: configItemCardHtml({
+                itemKey,
+                ...meta,
+                title: `게이트웨이 서브넷 충돌 해소 (${gwSub.name})`,
+                subtitle: node.name,
+                checked,
+                deferredHint: `현재 연결된 서브넷(${shortNetworkPath(liveSubId)})을 그대로 유지해 중단 없이 복원합니다 · 완료 후 포털에서 확인`,
+                bodyHtml: `<label class="field"><span class="field-label">연결할 서브넷 ARM ID</span><input type="text" data-smart-binding-custom="${esc(gwSub.subnetId)}" value="${esc(curBound)}" placeholder="${esc(liveSubId)}" ${locked}></label><div class="sample-bar"><button type="button" class="sample-chip" data-sample-field="referenceBindings" data-sample-key="${esc(key(gwSub.subnetId))}" data-sample-value="${esc(liveSubId)}" ${locked}>현재 서브넷 유지: ${esc(shortNetworkPath(liveSubId))}</button></div><small class="field-hint">백업 서브넷(${esc(shortNetworkPath(gwSub.subnetId))})과 현재 서브넷이 다릅니다.</small>`,
+                locked,
+                span2: true,
+              }),
+            });
           }
         }
       }
@@ -1983,31 +2523,43 @@ export class BundlePanel {
           const ipKey = `${key(node.id)}::${key(fe.name)}`;
           const itemKey = `ip:${ipKey}`;
           const checked = !deferredMap[itemKey];
-          blocks.push(configItemCardHtml({
-            itemKey,
-            title: `사설 프런트엔드 정적 IP (${fe.name})`,
-            subtitle: node.name,
-            checked,
-            deferredHint: fe.requiresStatic
-              ? "충돌 없는 임시 정적 사설 IP로 먼저 재생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 변경"
-              : "동적(Dynamic) 사설 IP 배정으로 먼저 재생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 변경",
-            bodyHtml: `<label class="field"><span class="field-label">복원할 정적 사설 IP</span><input type="text" data-smart-ip="${esc(ipKey)}" value="${esc(smartIps[ipKey] ?? "")}" placeholder="${esc(`백업 원본: ${fe.privateIPAddress}`)}" ${locked}></label><small class="field-hint">비워 두면 백업 시점 사설 IP(${esc(fe.privateIPAddress)})로 재생성합니다.</small>`,
-            locked,
-          }));
+          const meta = stepMeta(node);
+          recordNote(meta.sourceNodeKey, `정적 사설 IP(${fe.name})`);
+          entries.push({
+            stepOrder: meta.stepOrder,
+            html: configItemCardHtml({
+              itemKey,
+              ...meta,
+              title: `사설 프런트엔드 정적 IP (${fe.name})`,
+              subtitle: node.name,
+              checked,
+              deferredHint: fe.requiresStatic
+                ? "충돌 없는 임시 정적 사설 IP로 먼저 재생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 변경"
+                : "동적(Dynamic) 사설 IP 배정으로 먼저 재생성합니다 · 완료 후 포털(프런트엔드 IP 구성)에서 변경",
+              bodyHtml: `<label class="field"><span class="field-label">복원할 정적 사설 IP</span><input type="text" data-smart-ip="${esc(ipKey)}" value="${esc(smartIps[ipKey] ?? "")}" placeholder="${esc(`백업 원본: ${fe.privateIPAddress}`)}" ${locked}></label><small class="field-hint">비워 두면 백업 시점 사설 IP(${esc(fe.privateIPAddress)})로 재생성합니다.</small>`,
+              locked,
+            }),
+          });
         }
         if (node.cloneHints?.dnsLabel) {
           const baseDns = node.cloneHints.dnsLabel;
           const itemKey = `dns:${key(node.id)}`;
           const checked = !deferredMap[itemKey];
-          blocks.push(configItemCardHtml({
-            itemKey,
-            title: "공용 IP DNS 도메인 레이블",
-            subtitle: node.name,
-            checked,
-            deferredHint: "DNS 이름 레이블 없이 공용 IP를 먼저 재생성합니다 · 완료 후 포털(구성)에서 설정",
-            bodyHtml: `<label class="field"><span class="field-label">복원할 DNS 도메인 레이블</span><input type="text" data-smart-dns="${esc(node.id)}" maxlength="63" value="${esc(smartDns[key(node.id)] ?? "")}" placeholder="${esc(`백업 원본: ${baseDns}`)}" ${locked}></label><small class="field-hint">비워 두면 백업 시점 DNS 레이블(${esc(baseDns)})로 재생성합니다.</small>`,
-            locked,
-          }));
+          const meta = stepMeta(node);
+          recordNote(meta.sourceNodeKey, "공용 IP DNS 레이블");
+          entries.push({
+            stepOrder: meta.stepOrder,
+            html: configItemCardHtml({
+              itemKey,
+              ...meta,
+              title: "공용 IP DNS 도메인 레이블",
+              subtitle: node.name,
+              checked,
+              deferredHint: "DNS 이름 레이블 없이 공용 IP를 먼저 재생성합니다 · 완료 후 포털(구성)에서 설정",
+              bodyHtml: `<label class="field"><span class="field-label">복원할 DNS 도메인 레이블</span><input type="text" data-smart-dns="${esc(node.id)}" maxlength="63" value="${esc(smartDns[key(node.id)] ?? "")}" placeholder="${esc(`백업 원본: ${baseDns}`)}" ${locked}></label><small class="field-hint">비워 두면 백업 시점 DNS 레이블(${esc(baseDns)})로 재생성합니다.</small>`,
+              locked,
+            }),
+          });
         }
       }
     }
@@ -2023,16 +2575,25 @@ export class BundlePanel {
         const bodyHtml = m.mode === "update"
           ? `<small class="field-hint">백업 시점 사설 IP 멤버(${esc((pool.sampleIps || []).join(", ") || `${pool.ipCount}개`)})로 복원합니다${pool.nicCount ? ` (NIC 연결 ${pool.nicCount}개는 NIC 소유여서 유지)` : ""}.</small>`
           : `<label class="field"><span class="field-label">재생성할 백엔드 사설 IP (쉼표 구분)</span><input type="text" data-smart-pool-ip="${esc(pKey)}" value="${esc(smartPoolIps[pKey] ?? "")}" placeholder="${esc((pool.sampleIps || []).join(", ") || pool.suggestedPlaceholderIp || "예: 10.0.1.4")}" ${locked}></label><small class="field-hint">${pool.nicCount ? `원본 NIC 멤버 ${pool.nicCount}개는 VM NIC에서 소유합니다. IP로 지정하거나 체크를 해제해 포털에서 연결하세요.` : `백업 원본: ${esc((pool.sampleIps || []).join(", ") || "없음")}`}</small>`;
-        blocks.push(configItemCardHtml({
-          itemKey,
-          title: `Load Balancer 백엔드 풀 (${pool.name})`,
-          subtitle: node.name,
-          checked,
-          deferredHint,
-          bodyHtml,
-          locked,
-          span2: m.mode === "create",
-        }));
+        const childPoolNode = chosen.find((c) => c.parentId && key(c.parentId) === key(node.id) && key(c.name) === key(pool.name));
+        const meta = childPoolNode && stepNumByNodeKey?.has(key(childPoolNode.id))
+          ? { stepOrder: stepNumByNodeKey.get(key(childPoolNode.id)), stepAnchor: String(stepNumByNodeKey.get(key(childPoolNode.id))), sourceNodeKey: key(node.id), targetDisplay: `${node.name} / ${pool.name}` }
+          : stepMeta(node);
+        recordNote(childPoolNode ? key(childPoolNode.id) : meta.sourceNodeKey, `백엔드 풀(${pool.name})`);
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: configItemCardHtml({
+            itemKey,
+            ...meta,
+            title: `Load Balancer 백엔드 풀 (${pool.name})`,
+            subtitle: node.name,
+            checked,
+            deferredHint,
+            bodyHtml,
+            locked,
+            span2: m.mode === "create",
+          }),
+        });
       }
       for (const pool of node.cloneHints?.agwBackendPools || []) {
         const pKey = `${key(node.id)}::${key(pool.name)}`;
@@ -2042,22 +2603,34 @@ export class BundlePanel {
         const deferredHint = m.mode === "update"
           ? "현재 게이트웨이에 연결된 백엔드 대상 주소를 그대로 유지합니다 · 완료 후 포털(백엔드 풀)에서 직접 조정"
           : "빈 백엔드 풀로 먼저 재생성합니다 · 완료 후 포털(백엔드 풀)에서 대상 IP·FQDN 직접 입력";
-        blocks.push(configItemCardHtml({
-          itemKey,
-          title: `Application Gateway 백엔드 풀 (${pool.name})`,
-          subtitle: node.name,
-          checked,
-          deferredHint,
-          bodyHtml: `<label class="field"><span class="field-label">복원할 대상 백엔드 IP · FQDN (쉼표 구분)</span><input type="text" data-smart-agw-pool="${esc(pKey)}" value="${esc(currentVal)}" placeholder="예: 10.1.0.5, api.contoso.com" ${locked}></label><small class="field-hint">백업 원본 대상: ${esc((pool.targets || []).join(", ") || "없음")}</small>`,
-          locked,
-          span2: true,
-        }));
+        const meta = stepMeta(node);
+        recordNote(meta.sourceNodeKey, `백엔드 풀(${pool.name})`);
+        entries.push({
+          stepOrder: meta.stepOrder,
+          html: configItemCardHtml({
+            itemKey,
+            ...meta,
+            title: `Application Gateway 백엔드 풀 (${pool.name})`,
+            subtitle: node.name,
+            checked,
+            deferredHint,
+            bodyHtml: `<label class="field"><span class="field-label">복원할 대상 백엔드 IP · FQDN (쉼표 구분)</span><input type="text" data-smart-agw-pool="${esc(pKey)}" value="${esc(currentVal)}" placeholder="예: 10.1.0.5, api.contoso.com" ${locked}></label><small class="field-hint">백업 원본 대상: ${esc((pool.targets || []).join(", ") || "없음")}</small>`,
+            locked,
+            span2: true,
+          }),
+        });
       }
     }
 
-    const pfxHtml = this.pfxCertificateFields(topChosen, locked);
-    if (!blocks.length && !pfxHtml) return "";
-    return `<div class="smart-clone-grid">${blocks.join("")}${pfxHtml}</div>`;
+    for (const pfxEntry of this.pfxCertificateEntries(topChosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
+      entries.push(pfxEntry);
+    }
+    if (!entries.length) return "";
+    if (stepNumByNodeKey instanceof Map) {
+      entries.sort((a, b) => a.stepOrder - b.stepOrder);
+    }
+    const inner = entries.map((e) => e.html).join("");
+    return asFlatList ? `<div class="plan-option-list">${inner}</div>` : `<div class="smart-clone-grid">${inner}</div>`;
   }
 
   overrideSampleBar(locked) {
@@ -2078,7 +2651,7 @@ export class BundlePanel {
     return `<div class="sample-bar">${samples.map((s) => `<button type="button" class="sample-chip" data-sample-override="${esc(s.line)}" ${locked}>${esc(s.label)}</button>`).join("")}</div>`;
   }
 
-  advancedOptionsDrawer(locked) {
+  advancedOptionsDrawer(locked, { omitExtraBundle = false } = {}) {
     const m = this.model;
     const isClone = m.mode === "clone";
     const { topChosen } = this.relatedContext();
@@ -2092,7 +2665,7 @@ export class BundlePanel {
       ? `<div class="field field-span-2"><span class="field-label">불변·충돌 속성 처리</span><div class="segmented-choices" role="group" aria-label="불변 및 충돌 속성 처리 방식"><button type="button" class="segmented-choice ${m.immutableConflict !== "block" ? "active" : ""}" data-immutable-choice="keep-current" aria-pressed="${m.immutableConflict !== "block"}" ${locked}>가능한 속성 복원 · 불변 항목 현재 값 유지 (권장)</button><button type="button" class="segmented-choice ${m.immutableConflict === "block" ? "active" : ""}" data-immutable-choice="block" aria-pressed="${m.immutableConflict === "block"}" ${locked}>불변·충돌 차이 시 중단</button></div></div>`
       : "";
 
-    const extraBundleSection = this.embedded && this.graph?.nodes
+    const extraBundleSection = !omitExtraBundle && this.embedded && this.graph?.nodes
       ? (() => {
           const topNodes = [...this.graph.nodes].filter((node) => !node.parentId).sort((a, b) => String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""), "en"));
           if (topNodes.length <= 1) return "";
@@ -2119,7 +2692,7 @@ export class BundlePanel {
       || m.ticket
       || m.reason
       || (!this.embedded && m.immutableConflict === "block")
-      || (m.selected && m.selected.length > 1)
+      || (!omitExtraBundle && m.selected && m.selected.length > 1)
       || Object.values(smartNames).some((v) => String(v || "").trim()),
     );
 
@@ -2279,61 +2852,51 @@ export class BundlePanel {
     </div>`;
   }
 
-  planPaneInnerHtml(locked) {
-    const m = this.model;
-    const isClone = m.mode === "clone";
-    const planInfo = this.planSummaryInfo();
-    const expanded = this.isStep4Expanded();
-    const markerInner = planInfo.state === "completed" && !expanded ? icon("check") : "04";
-    const title = isClone ? "복제 계획 검토" : "복원 계획 검토";
-    const bodyInner = this.isJobRunning() || m.result
-      ? `${this.activeJobView()}${this.resultView()}`
-      : this.planBodyHtml(locked);
-    return `<div class="restore-step-head"><h2 class="restore-step-h2"><button type="button" class="restore-step-trigger" data-action="toggle-restore-step" data-restore-step-toggle="4" data-step="4" aria-expanded="${Boolean(expanded)}" aria-controls="restore-step-body-4" aria-describedby="restore-step-summary-4"><span class="section-number restore-step-num" aria-hidden="true">${markerInner}</span><span class="restore-step-title">${esc(title)}</span></button></h2><div class="restore-step-summary" id="restore-step-summary-4" title="${esc(planInfo.summaryText)}">${planInfo.summaryHtml}</div><div class="restore-step-meta"><span class="side-badge ${esc(planInfo.badgeClass)}">${esc(planInfo.badgeText)}</span><span class="restore-step-chevron" aria-hidden="true">${icon("down")}</span></div></div><div class="restore-step-body" id="restore-step-body-4" ${expanded ? "" : "hidden"}><div class="panel-body restore-plan-body">${bodyInner}</div></div>`;
-  }
-
   syncStep3HeaderInPlace() {
     if (!this.embedded || !this.root?.querySelector) return;
-    const step3 = this.root.querySelector(".restore-settings-pane");
+    const step3 = this.root.querySelector(".restore-unified-pane");
     if (!step3) return;
-    const optInfo = this.optionsSummaryInfo();
+    const stepInfo = this.unifiedStepSummaryInfo();
     const step3Expanded = this.isStep3Expanded();
-    const step4Expanded = this.isStep4Expanded();
-    if (step3.dataset) step3.dataset.stepState = optInfo.state;
-    step3.classList?.toggle?.("is-completed", optInfo.state === "completed");
-    step3.classList?.toggle?.("is-active", optInfo.state === "active");
+    if (step3.dataset) step3.dataset.stepState = stepInfo.state;
+    step3.classList?.toggle?.("is-completed", stepInfo.state === "completed");
+    step3.classList?.toggle?.("is-active", stepInfo.state === "active");
     step3.classList?.toggle?.("is-open", step3Expanded);
     step3.classList?.toggle?.("is-collapsed", !step3Expanded);
     const summaryEl = step3.querySelector?.("#restore-step-summary-3");
     if (summaryEl) {
-      summaryEl.innerHTML = optInfo.summaryHtml;
-      summaryEl.setAttribute?.("title", optInfo.summaryText);
+      summaryEl.innerHTML = stepInfo.summaryHtml;
+      summaryEl.setAttribute?.("title", stepInfo.summaryText);
     }
     const badgeEl = step3.querySelector?.(".restore-step-meta .side-badge");
     if (badgeEl) {
-      badgeEl.className = `side-badge ${optInfo.badgeClass}`;
-      badgeEl.textContent = optInfo.badgeText;
+      badgeEl.className = `side-badge ${stepInfo.badgeClass}`;
+      badgeEl.textContent = stepInfo.badgeText;
     }
     const numEl = step3.querySelector?.(".restore-step-num");
-    if (numEl) numEl.innerHTML = optInfo.state === "completed" && !step3Expanded ? icon("check") : "03";
-    const reviewBar = step3.querySelector?.("#step3-review-bar");
-    if (reviewBar) reviewBar.hidden = Boolean(this.model.plan || step4Expanded || this.isJobRunning() || this.model.result);
+    if (numEl) numEl.innerHTML = stepInfo.state === "completed" && !step3Expanded ? icon("check") : "03";
   }
 
   syncPlanPaneAfterInput(hadPlan) {
     if (this.embedded) {
       this.syncStep3HeaderInPlace();
       if (hadPlan && !this.model.plan) {
-        const planPane = this.root?.querySelector?.(".restore-plan-pane");
-        if (planPane) {
-          const planInfo = this.planSummaryInfo();
-          const expanded = this.isStep4Expanded();
-          if (planPane.dataset) planPane.dataset.stepState = planInfo.state;
-          planPane.classList?.remove?.("is-completed", "is-active", "is-upcoming");
-          planPane.classList?.add?.(`is-${planInfo.state}`);
-          planPane.classList?.toggle?.("is-open", expanded);
-          planPane.classList?.toggle?.("is-collapsed", !expanded);
-          planPane.innerHTML = this.planPaneInnerHtml(this.model.busy ? "disabled" : "");
+        const locked = (this.model.busy || this.isJobRunning()) ? "disabled" : "";
+        const orderedSteps = this.orderedPlanNodes();
+        const stepNumByNodeKey = new Map(orderedSteps.map((s) => [s.nodeKey, s.step]));
+        const optionNotesBySource = new Map();
+        if (this.model.mode === "clone") {
+          this.smartCloneFields(locked, { includeShareable: false, stepNumByNodeKey, optionNotesBySource, asFlatList: true });
+        } else {
+          this.restorePropertyFields(locked, { stepNumByNodeKey, optionNotesBySource, asFlatList: true });
+        }
+        const planZone = this.root?.querySelector?.("#unified-plan-zone");
+        if (planZone) {
+          planZone.innerHTML = this.unifiedPlanZoneHtml(locked, orderedSteps, optionNotesBySource);
+        }
+        const footerZone = this.root?.querySelector?.("#unified-footer-zone");
+        if (footerZone) {
+          footerZone.innerHTML = this.unifiedFooterZoneHtml(locked);
         }
       }
     } else if (!this.model.plan) {
@@ -2421,17 +2984,20 @@ export class BundlePanel {
     if (!this.graph || !this.root?.querySelectorAll) return;
     for (const node of this.graph.nodes) {
       if (node.parentId) continue;
+      const nKey = key(node.id);
       const targetName = resolveCloneTargetName(node, this.model);
-      const chip = [...this.root.querySelectorAll("[data-preview-for]")].find((el) => el.dataset.previewFor === key(node.id));
-      if (chip) {
-        chip.textContent = targetName || "—";
+      for (const chip of this.root.querySelectorAll("[data-preview-for]")) {
+        if (chip.dataset.previewFor === nKey) chip.textContent = targetName || "—";
       }
-      if (node.cloneHints?.dnsLabel && this.autoPrefilledDns?.has(key(node.id))) {
+      for (const optLabel of this.root.querySelectorAll("[data-option-name-for]")) {
+        if (optLabel.dataset.optionNameFor === nKey) optLabel.textContent = targetName || node.name;
+      }
+      if (node.cloneHints?.dnsLabel && this.autoPrefilledDns?.has(nKey)) {
         const nextDns = suggestCloneDnsLabel(node.cloneHints.dnsLabel, this.model, targetName, node.name);
         if (nextDns) {
-          this.model.smartDnsLabels[key(node.id)] = nextDns;
-          this.autoPrefilledDns.set(key(node.id), nextDns);
-          const dnsInput = [...this.root.querySelectorAll("[data-smart-dns]")].find((el) => key(el.dataset.smartDns) === key(node.id));
+          this.model.smartDnsLabels[nKey] = nextDns;
+          this.autoPrefilledDns.set(nKey, nextDns);
+          const dnsInput = [...this.root.querySelectorAll("[data-smart-dns]")].find((el) => key(el.dataset.smartDns) === nKey);
           if (dnsInput) dnsInput.value = nextDns;
         }
       }
@@ -2858,18 +3424,15 @@ export class BundlePanel {
     const stepToggle = event.target.closest?.("[data-restore-step-toggle]");
     if (stepToggle?.dataset?.restoreStepToggle && !stepToggle.disabled) {
       const stepNum = Number(stepToggle.dataset.restoreStepToggle);
-      if (stepNum === 3 || stepNum === 4) {
+      if (stepNum === 3) {
         event.stopPropagation?.();
         this.model.stepOverrides ||= {};
-        const currentOpen = stepNum === 3 ? this.isStep3Expanded() : this.isStep4Expanded();
-        this.model.stepOverrides[stepNum] = !currentOpen;
-        if (stepNum === 4 && !currentOpen && !this.model.plan) {
-          this.model.stepOverrides[3] = false;
-        }
+        const currentOpen = this.isStep3Expanded();
+        this.model.stepOverrides[3] = !currentOpen;
         this.render();
-        this.root.querySelector?.(`[data-restore-step-toggle="${stepNum}"]`)?.focus?.({ preventScroll: true });
+        this.root.querySelector?.('[data-restore-step-toggle="3"]')?.focus?.({ preventScroll: true });
         if (!currentOpen) {
-          scrollRestoreSectionIntoView(this.root.querySelector?.(`#restore-step-${stepNum}`) || this.root);
+          scrollRestoreSectionIntoView(this.root.querySelector?.("#restore-step-3") || this.root);
         }
         return;
       }
@@ -3032,8 +3595,9 @@ export class BundlePanel {
         const plan = await this.api.bundleReview(bundleReviewInput(m, this.graph, subnetLookup));
         if (this.alive) {
           m.plan = plan;
+          this.planStale = false;
           if (m.stepOverrides) delete m.stepOverrides;
-          scrollTargetStep = 4;
+          scrollTargetStep = 3;
           const skipped = nonRestorableItems(plan);
           if (skipped.length) {
             const sample = skipped.slice(0, 3).map((item) => `• ${item.name} · ${item.path}: ${item.reason}`).join("\n");
@@ -3071,14 +3635,14 @@ export class BundlePanel {
           if (this.alive) {
             this.render();
             if (this.embedded) {
-              scrollRestoreSectionIntoView(this.root?.querySelector?.("#restore-step-4") || this.root);
+              scrollRestoreSectionIntoView(this.root?.querySelector?.("#restore-step-3") || this.root);
             }
           }
           return;
         }
         const job = await this.run(actionName, payload);
-        m.result = job.result; this.invalidate(); m.busy = false;
-        scrollTargetStep = 4;
+        m.result = job.result; this.invalidate(); this.planStale = false; m.busy = false;
+        scrollTargetStep = 3;
         if (action === "backup") m.runId = job.result.runId;
         else {
           const portalPrimary = portalTargetLinks(job.result, job.result?.tenantId || this.state?.workspace?.tenantId || "")[0] || null;

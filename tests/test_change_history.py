@@ -166,3 +166,63 @@ def test_history_records_preserve_scheduled_and_manual_run_kinds():
     data = history_records(runs)
     assert [item["runKind"] for item in data["observations"]] == ["scheduled", "manual"]
     assert [item["runKind"] for item in data["records"]] == ["scheduled", "manual"]
+
+
+def test_app_service_config_web_and_cross_api_changes_roll_up_to_parent_site():
+    from armbackup.change_history import history_detail
+
+    site_id = f"/subscriptions/{SID}/resourceGroups/rg/providers/Microsoft.Web/sites/webapp-prod"
+    cfg_id = f"{site_id}/config/web"
+    site_v1 = {
+        "schemaVersion": 1,
+        "resourceId": site_id,
+        "resourceType": "microsoft.web/sites",
+        "captureApiVersion": "2023-12-01",
+        "capturedAt": "2026-11-01T00:00:00Z",
+        "raw": {
+            "id": site_id,
+            "name": "webapp-prod",
+            "type": "Microsoft.Web/sites",
+            "location": "koreacentral",
+            "properties": {"provisioningState": "Succeeded", "httpsOnly": True},
+        },
+    }
+    site_v2 = {
+        **site_v1,
+        "captureApiVersion": "2024-11-01",
+        "capturedAt": "2026-11-02T00:00:00Z",
+    }
+    cfg_v1 = {
+        "schemaVersion": 1,
+        "resourceId": cfg_id,
+        "resourceType": "microsoft.web/sites/config",
+        "captureApiVersion": "2024-11-01",
+        "capturedAt": "2026-11-01T00:00:00Z",
+        "metadata": {"ownershipParent": site_id},
+        "raw": {
+            "id": cfg_id,
+            "name": "web",
+            "type": "Microsoft.Web/sites/config",
+            "properties": {"alwaysOn": False, "minTlsVersion": "1.2", "ftpsState": "AllAllowed"},
+        },
+    }
+    cfg_v2 = {
+        **cfg_v1,
+        "capturedAt": "2026-11-02T00:00:00Z",
+        "raw": {
+            "id": cfg_id,
+            "name": "web",
+            "type": "Microsoft.Web/sites/config",
+            "properties": {"alwaysOn": True, "minTlsVersion": "1.2", "ftpsState": "Disabled"},
+        },
+    }
+    detail = history_detail(
+        run("r1", "2026-11-01T00:00:00Z", [site_v1, cfg_v1]),
+        run("r2", "2026-11-02T00:00:00Z", [site_v2, cfg_v2]),
+        site_id,
+    )
+    assert detail["status"] == "changed"
+    diff_paths = {d["path"] for d in detail["diffs"]}
+    assert "config.properties.alwaysOn" in diff_paths
+    assert "config.properties.ftpsState" in diff_paths
+

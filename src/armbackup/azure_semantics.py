@@ -50,6 +50,9 @@ from armbackup.resource_profiles import (
     STORAGE_ACCOUNT,
     STORAGE_BLOB_SERVICE,
     STORAGE_FILE_SERVICE,
+    STORAGE_MANAGEMENT_POLICY,
+    STORAGE_QUEUE_SERVICE,
+    STORAGE_TABLE_SERVICE,
     UAMI,
     VM,
     VM_EXT,
@@ -59,6 +62,7 @@ from armbackup.resource_profiles import (
     WAF,
     WEB_PLAN,
     WEB_SITE,
+    WEB_SITE_CONFIG,
     arm_identity,
     references,
 )
@@ -207,10 +211,14 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
     ),
     WEB_SITE: ResourceTypeSpec(
         resource_type=WEB_SITE, category="compute", exposure="top-level", stage="official",
+        contained_types=(WEB_SITE_CONFIG,),
         shareable_types=(WEB_PLAN, UAMI), shared_infra_types=(SUBNET_TYPE,),
         immutable_paths=(
             ("kind", "App Service 종류(kind)는 만든 뒤에 바꿀 수 없습니다."),
         ),
+    ),
+    WEB_SITE_CONFIG: ResourceTypeSpec(
+        resource_type=WEB_SITE_CONFIG, category="compute", exposure="parent-blade", stage="companion",
     ),
     WEB_PLAN: ResourceTypeSpec(
         resource_type=WEB_PLAN, category="compute", exposure="top-level", stage="companion",
@@ -249,7 +257,13 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
     ),
     STORAGE_ACCOUNT: ResourceTypeSpec(
         resource_type=STORAGE_ACCOUNT, category="network", exposure="top-level", stage="official",
-        contained_types=(STORAGE_BLOB_SERVICE, STORAGE_FILE_SERVICE),
+        contained_types=(
+            STORAGE_BLOB_SERVICE,
+            STORAGE_FILE_SERVICE,
+            STORAGE_QUEUE_SERVICE,
+            STORAGE_TABLE_SERVICE,
+            STORAGE_MANAGEMENT_POLICY,
+        ),
         shared_infra_types=(SUBNET_TYPE,),
         immutable_paths=(
             ("properties.isHnsEnabled", "Storage Account의 계층적 네임스페이스(Data Lake Gen2) 설정은 만든 뒤에 바꿀 수 없습니다."),
@@ -260,6 +274,15 @@ RESOURCE_SPECS: dict[str, ResourceTypeSpec] = {
     ),
     STORAGE_FILE_SERVICE: ResourceTypeSpec(
         resource_type=STORAGE_FILE_SERVICE, category="network", exposure="parent-blade", stage="companion",
+    ),
+    STORAGE_QUEUE_SERVICE: ResourceTypeSpec(
+        resource_type=STORAGE_QUEUE_SERVICE, category="network", exposure="parent-blade", stage="companion",
+    ),
+    STORAGE_TABLE_SERVICE: ResourceTypeSpec(
+        resource_type=STORAGE_TABLE_SERVICE, category="network", exposure="parent-blade", stage="companion",
+    ),
+    STORAGE_MANAGEMENT_POLICY: ResourceTypeSpec(
+        resource_type=STORAGE_MANAGEMENT_POLICY, category="network", exposure="parent-blade", stage="companion",
     ),
     UAMI: ResourceTypeSpec(
         resource_type=UAMI, category="compute", exposure="top-level", stage="companion",

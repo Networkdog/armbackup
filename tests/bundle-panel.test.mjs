@@ -213,25 +213,36 @@ test("empty gateway diagnostics omit an orphan log table header and row clicks t
   assert.equal(rendered, 1);
 });
 
-test("embedded workspace places settings on the left and deduplicated plan on the right, updating draft live on input", () => {
+test("unified Step 03 combines branching decisions, topological plan, and step-anchored tailored options, updating live on input", async () => {
+  const agwId = "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/agw-web";
+  const pipId = "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/publicIPAddresses/pip-web";
+  const wafId = "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/ApplicationGatewayWebApplicationFirewallPolicies/waf-web";
   const cloneGraph = {
     nodes: [
-      { id: "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/agw-web", name: "agw-web", label: "Application Gateway", resourceType: "microsoft.network/applicationgateways", restoreSupported: true },
-      { id: "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/publicIPAddresses/pip-web", name: "pip-web", label: "Public IP", resourceType: "microsoft.network/publicipaddresses", restoreSupported: true },
+      { id: agwId, name: "agw-web", label: "Application Gateway", resourceType: "microsoft.network/applicationgateways", restoreSupported: true },
+      { id: pipId, name: "pip-web", label: "Public IP", resourceType: "microsoft.network/publicipaddresses", restoreSupported: true, cloneHints: { dnsLabel: "contoso-web" } },
+      { id: wafId, name: "waf-web", label: "WAF Policy", resourceType: "microsoft.network/applicationgatewaywebapplicationfirewallpolicies", restoreSupported: true },
     ],
-    edges: [{ from: "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/applicationGateways/agw-web", to: "/subscriptions/s1/resourceGroups/rg1/providers/Microsoft.Network/publicIPAddresses/pip-web", kind: "reference", relation: "required", relationClass: "exclusive" }],
+    edges: [
+      { from: agwId, to: pipId, kind: "reference", relation: "required", relationClass: "exclusive" },
+      { from: agwId, to: wafId, kind: "reference", relation: "optional", relationClass: "shareable" },
+    ],
     addresses: [],
   };
-  const planPane = { innerHTML: "" };
-  const previewNode = { dataset: { previewFor: cloneGraph.nodes[0].id.toLowerCase() }, textContent: "" };
+  const planZone = { innerHTML: "" };
+  const footerZone = { innerHTML: "" };
+  const previewNode = { dataset: { previewFor: agwId.toLowerCase() }, textContent: "" };
+  const optionNameNode = { dataset: { optionNameFor: pipId.toLowerCase() }, textContent: "" };
   const root = {
     innerHTML: "",
     querySelector(sel) {
-      if (sel === ".restore-plan-pane") return planPane;
+      if (sel === "#unified-plan-zone") return planZone;
+      if (sel === "#unified-footer-zone") return footerZone;
       return null;
     },
     querySelectorAll(sel) {
       if (sel === "[data-preview-for]") return [previewNode];
+      if (sel === "[data-option-name-for]") return [optionNameNode];
       return [];
     },
   };
@@ -245,7 +256,7 @@ test("embedded workspace places settings on the left and deduplicated plan on th
     state: { runs: [{ id: "run1", capturedAt: "2026-11-22T07:00:00Z" }], current: {}, workspace: { subscription: "s1", resourceGroup: "rg1" } },
     targets: { loading: false, loaded: true, error: "", enabled: true, currentSubscription: "s1", subscriptions: [{ subscriptionId: "s1", name: "운영 구독" }], groups: { s1: [{ name: "rg1", location: "koreacentral" }] } },
     model: {
-      runId: "run1", selected: [cloneGraph.nodes[0].id], includeRelated: true, excludedRelated: [],
+      runId: "run1", selected: [agwId], includeRelated: true, excludedRelated: [],
       mode: "clone", clonePrefix: "copy", targetSubscription: "", targetGroup: "", targetLocation: "",
       smartNames: {}, smartDnsLabels: {}, smartPrivateIps: {}, smartPoolIps: {}, smartKeyVaultCerts: {},
       referenceBindings: {}, ticket: "", reason: "", overridesText: "", ack: true,
@@ -253,40 +264,58 @@ test("embedded workspace places settings on the left and deduplicated plan on th
     },
   });
   panel.renderEmbedded();
-  const settingsIdx = root.innerHTML.indexOf(' restore-settings-pane"');
-  const planIdx = root.innerHTML.indexOf(' restore-plan-pane"');
-  assert.ok(settingsIdx !== -1 && planIdx > settingsIdx);
-  const settingsSlice = root.innerHTML.slice(settingsIdx, planIdx);
-  const planSlice = root.innerHTML.slice(planIdx);
-  // Settings pane contains controls only, with no duplicate resource mapping or timestamp
-  assert.doesNotMatch(settingsSlice, /decision-summary|clone-name-preview|data-preview-for|백업 기준|새 리소스 2개/);
-  assert.match(planSlice, /복제 계획/);
-  assert.match(planSlice, /copy-agw-web/);
-  assert.match(planSlice, /copy-pip-web/);
+  assert.match(root.innerHTML, /복제 계획 및 옵션/);
+  assert.doesNotMatch(root.innerHTML, /id="restore-step-4"/);
+  const branchIdx = root.innerHTML.indexOf("계획 분기 및 대상 환경");
+  const planIdx = root.innerHTML.indexOf("단계별 실행 계획");
+  const optIdx = root.innerHTML.indexOf("계획 리소스별 맞춤 옵션");
+  assert.ok(branchIdx !== -1 && planIdx > branchIdx && optIdx > planIdx);
+  // Default branch includes all 3 topological steps (pip-web & waf-web before agw-web) + step-anchored DNS option
+  assert.match(root.innerHTML, /위상 순서 3단계/);
+  assert.match(root.innerHTML, /copy-pip-web/);
+  assert.match(root.innerHTML, /copy-waf-web/);
+  assert.match(root.innerHTML, /copy-agw-web/);
+  assert.match(root.innerHTML, /option-step-anchor/);
 
-  // Simulate reviewed plan -> Step 3 auto-collapses with summary and Step 4 auto-expands; clicking Step 3 header re-expands it!
+  // Branching decision: switching shareable WAF Policy to "share" immediately branches the plan from 3 steps -> 2 steps!
+  await panel.click({
+    target: {
+      closest: (sel) => sel === "[data-shareable-choice]"
+        ? { dataset: { shareableChoice: "share", shareableId: wafId }, disabled: false }
+        : null,
+    },
+  });
+  assert.match(root.innerHTML, /위상 순서 2단계/);
+  assert.doesNotMatch(root.innerHTML, /copy-waf-web/);
+  assert.match(root.innerHTML, /원본 공유 참조\(waf-web\)/);
+
+  // Confirmed plan renders inside the same unified Step 03 and collapses/re-expands via header toggle
   panel.model.plan = {
     id: "p1", approvalSha256: "sha", expiresAt: "2026-11-23T00:00:00Z",
-    actions: [{ name: "copy-agw-web", sourceResourceId: cloneGraph.nodes[0].id, resourceId: "/new", wasPresent: false }],
+    actions: [
+      { name: "copy-pip-web", sourceResourceId: pipId, resourceId: "/new-pip", wasPresent: false },
+      { name: "copy-agw-web", sourceResourceId: agwId, resourceId: "/new-agw", wasPresent: false },
+    ],
   };
   panel.renderEmbedded();
-  assert.equal(panel.isStep3Expanded(), false);
-  assert.equal(panel.isStep4Expanded(), true);
-  assert.match(root.innerHTML, /id="restore-step-body-3" hidden/);
-  assert.doesNotMatch(root.innerHTML, /id="restore-step-body-4" hidden/);
-
-  panel.click({ target: { closest: (sel) => sel === "[data-restore-step-toggle]" ? { dataset: { restoreStepToggle: "3" }, disabled: false } : null } });
   assert.equal(panel.isStep3Expanded(), true);
-  assert.doesNotMatch(root.innerHTML, /id="restore-step-body-3" hidden/);
+  assert.match(root.innerHTML, /계획 확정됨/);
+  assert.match(root.innerHTML, /복제 실행/);
 
-  // Editing prefix invalidates reviewed plan -> resets Step 3 open & Step 4 back to collapsed draft without destroying focus
+  await panel.click({ target: { closest: (sel) => sel === "[data-restore-step-toggle]" ? { dataset: { restoreStepToggle: "3" }, disabled: false } : null } });
+  assert.equal(panel.isStep3Expanded(), false);
+  assert.match(root.innerHTML, /id="restore-step-body-3" hidden/);
+  await panel.click({ target: { closest: (sel) => sel === "[data-restore-step-toggle]" ? { dataset: { restoreStepToggle: "3" }, disabled: false } : null } });
+  assert.equal(panel.isStep3Expanded(), true);
+
+  // Editing prefix invalidates confirmed plan in-place without re-rendering inputs and updates preview names live
   panel.input({ target: { id: "bundle-prefix", value: "dr" } });
   assert.equal(panel.model.plan, null);
-  assert.equal(panel.isStep3Expanded(), true);
-  assert.equal(panel.isStep4Expanded(), false);
-  assert.match(planPane.innerHTML, /검토 전/);
-  assert.match(planPane.innerHTML, /data-bundle="review"/);
+  assert.equal(panel.planStale, true);
+  assert.match(planZone.innerHTML, /옵션 변경됨 · 확정 전 미리보기/);
+  assert.match(footerZone.innerHTML, /변경 사항으로 복제 계획 확정/);
   assert.equal(previewNode.textContent, "dr-agw-web");
+  assert.equal(optionNameNode.textContent, "dr-pip-web");
 });
 
 test("completed restore or clone renders safe Azure Portal resource links for primary and companion targets", () => {

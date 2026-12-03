@@ -305,8 +305,9 @@ test("restore stepper stacks collapsible step sections vertically and keeps spac
   assert.match(rule(".advanced-subsection"), /display:\s*flex;[^}]*flex-direction:\s*column;[^}]*gap:\s*0\.4375rem/);
   assert.match(rule(".smart-clone-grid"), /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(demo, /class="restore-plan-steps-stack"/);
-  assert.match(demo, /restore-settings-pane/);
-  assert.match(demo, /restore-plan-pane/);
+  assert.match(demo, /restore-unified-pane/);
+  assert.match(rule(".unified-plan-workbench"), /display:\s*flex;[^}]*flex-direction:\s*column/);
+  assert.match(rule(".plan-option-list > .config-item-card"), /border:\s*0;[^}]*border-bottom:\s*0\.0625rem/);
   assert.match(demo, /toggle-restore-step/);
   assert.match(liveApp, /toggle-restore-step/);
   assert.match(demo, /scrollRestoreSectionIntoView\(/);

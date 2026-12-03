@@ -1236,13 +1236,19 @@ function updateTree(reveal = false) {
     const toggle = node.expandable
       ? `<button class="tree-toggle ${open ? "open" : ""}" data-action="toggle-scope" data-id="${esc(node.id)}" aria-label="${esc(row.resource.name)} 하위 리소스 ${deps.length}개 ${open ? "접기" : "펼치기"}" tabindex="-1">${icon("chevron")}</button>`
       : "";
+    const containedChildDiff = deps.some(
+      (dep) => dep.dependent?.relation === "contained" && dep.row?.status && !["same", "unknown"].includes(dep.row.status),
+    );
+    const shapeSummaryText = row.status === "same"
+      ? (containedChildDiff ? "하위 구성 차이 있음" : "현재 형상 같음")
+      : row.status === "unknown" ? "현재 비교 미확인" : "현재 형상 차이 있음";
     return `<tbody class="resource-group"><tr ${common} class="resource-row backup-${health.status} ${dependent ? "dependent-row" : ""} ${ui.selected === node.id ? "selected" : ""}" aria-selected="${ui.selected === node.id}" data-action="select-resource" data-id="${esc(node.id)}">
       <td role="gridcell"><input type="checkbox" tabindex="-1" aria-label="${esc(row.resource.name)} 선택" ${ui.selected === node.id ? "checked" : ""}></td>
       <td role="gridcell"><div class="resource-identity">${resourceSymbol(row.resource)}<span class="resource-name-wrap"><span class="resource-name-line"><span class="resource-name" title="${esc(node.id)}">${esc(row.resource.name)}</span>${toggle}</span>${relation ? `<span class="resource-region">${relation}</span>` : ""}</span></div></td>
       <td role="gridcell"><span class="type-text">${esc(row.resource.typeLabel)}</span><span class="table-sub">${row.snapshot.restoreSupported ? (row.snapshot.omittedCount ? `가능 속성 복원 · 제외 ${row.snapshot.omittedCount}개` : "형상 복원 지원") : "비교만 지원"}</span></td>
       <td role="gridcell"><time class="table-time" datetime="${esc(row.snapshot.capturedAt || "")}" title="${row.snapshot.capturedAt ? date(row.snapshot.capturedAt) + " " + timezone() : "검증된 백업 없음"}">${relativeTime(row.snapshot.capturedAt)}</time><span class="table-sub backup-health-sub" title="${esc(health.lastAttemptAt)}">${icon(BACKUP_STATUS[health.status].icon)}${health.label}</span></td>
       <td role="gridcell"><span class="table-time">${current?.status === "present" ? date(current.observedAt, true) : current?.status === "missing" ? "현재 부재 확인" : "조회 미확인"}</span><span class="table-sub">${esc(current?.code || current?.provisioningState || "ARM REST")}</span>${current?.warnings?.length ? `<span class="table-sub resource-warning">${icon("alert")}현재 형상 경고 · ${current.warnings.map(esc).join("<br>")}</span>` : ""}</td>
-      <td role="gridcell">${miniCalendar(row.resource.id)}<span class="table-sub">${row.status === "same" ? "현재 형상 같음" : row.status === "unknown" ? "현재 비교 미확인" : "현재 형상 차이 있음"}</span></td>
+      <td role="gridcell">${miniCalendar(row.resource.id)}<span class="table-sub">${shapeSummaryText}</span></td>
       <td role="gridcell">${actor ? `<span class="actor-name" title="${esc(actor.operation)} · ${esc(actor.eventResourceId || row.resource.id)}">${esc(actor.caller)}</span><span class="table-sub">${date(actor.at, true)} · 최근 ${state.workspace.activityDays}일</span>` : '<span class="actor-empty">미확인</span><span class="table-sub">기간 내 없음·지연·권한 확인</span>'}<span class="sr-only">${esc(availability.reason)}</span></td>
           </tr></tbody>`;
   }).join("");

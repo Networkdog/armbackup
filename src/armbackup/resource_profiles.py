@@ -40,6 +40,7 @@ VMSS = "microsoft.compute/virtualmachinescalesets"
 VMSS_EXT = VMSS + "/extensions"
 DISK = "microsoft.compute/disks"
 WEB_SITE = "microsoft.web/sites"
+WEB_SITE_CONFIG = WEB_SITE + "/config"
 WEB_PLAN = "microsoft.web/serverfarms"
 CONTAINER_APP = "microsoft.app/containerapps"
 CONTAINER_ENV = "microsoft.app/managedenvironments"
@@ -48,6 +49,9 @@ KEY_VAULT = "microsoft.keyvault/vaults"
 STORAGE_ACCOUNT = "microsoft.storage/storageaccounts"
 STORAGE_BLOB_SERVICE = STORAGE_ACCOUNT + "/blobservices"
 STORAGE_FILE_SERVICE = STORAGE_ACCOUNT + "/fileservices"
+STORAGE_QUEUE_SERVICE = STORAGE_ACCOUNT + "/queueservices"
+STORAGE_TABLE_SERVICE = STORAGE_ACCOUNT + "/tableservices"
+STORAGE_MANAGEMENT_POLICY = STORAGE_ACCOUNT + "/managementpolicies"
 UAMI = "microsoft.managedidentity/userassignedidentities"
 
 CONTAINED_PARENT_PREFIXES = (
@@ -58,6 +62,7 @@ CONTAINED_PARENT_PREFIXES = (
     STORAGE_ACCOUNT + "/",
     VM + "/",
     VMSS + "/",
+    WEB_SITE + "/",
 )
 
 PROFILE_LABELS = {
@@ -76,13 +81,18 @@ PROFILE_LABELS = {
     VM: ("Virtual Machine", "box"), VM_EXT: ("VM Extension", "sliders"),
     VMSS: ("VM Scale Set", "layers"), VMSS_EXT: ("VMSS Extension", "sliders"),
     DISK: ("Managed Disk", "storage"),
-    WEB_SITE: ("App Service", "cloud"), WEB_PLAN: ("App Service Plan", "layers"),
+    WEB_SITE: ("App Service", "cloud"),
+    WEB_SITE_CONFIG: ("Site Config (런타임·보안 설정)", "sliders"),
+    WEB_PLAN: ("App Service Plan", "layers"),
     CONTAINER_APP: ("Container App", "layers"), CONTAINER_ENV: ("Container Apps Env", "cloud"),
     AKS: ("AKS Cluster", "layers"),
     KEY_VAULT: ("Key Vault", "shield"),
     STORAGE_ACCOUNT: ("Storage Account", "storage"),
     STORAGE_BLOB_SERVICE: ("Blob Service (데이터 보호·정적 웹)", "storage"),
     STORAGE_FILE_SERVICE: ("File Service (파일 공유 보호)", "storage"),
+    STORAGE_QUEUE_SERVICE: ("Queue Service (CORS 규칙)", "storage"),
+    STORAGE_TABLE_SERVICE: ("Table Service (CORS 규칙)", "storage"),
+    STORAGE_MANAGEMENT_POLICY: ("Lifecycle Policy (수명주기 관리)", "storage"),
     UAMI: ("Managed Identity", "shield"),
 }
 SUPPORTED_TYPES = set(PROFILE_LABELS)
@@ -93,22 +103,24 @@ def _default_api_version(kind: str) -> str:
         return "2024-02-01"
     if kind.startswith("microsoft.network/privatednszones"):
         return "2024-06-01"
-    if kind == DISK:
-        return "2024-03-02"
-    if kind.startswith("microsoft.compute/"):
+    if kind in {AZFW, FW_POLICY, FW_RCG, NAT_GW, NIC}:
         return "2024-07-01"
+    if kind == DISK:
+        return "2025-01-02"
+    if kind.startswith("microsoft.compute/"):
+        return "2024-11-01"
     if kind.startswith("microsoft.web/"):
-        return "2023-12-01"
+        return "2024-11-01"
     if kind.startswith("microsoft.app/"):
-        return "2024-03-01"
+        return "2025-01-01"
     if kind.startswith("microsoft.containerservice/"):
-        return "2024-08-01"
+        return "2025-05-01"
     if kind.startswith("microsoft.keyvault/"):
-        return "2023-07-01"
+        return "2024-11-01"
     if kind.startswith("microsoft.storage/"):
         return "2025-08-01"
     if kind.startswith("microsoft.managedidentity/"):
-        return "2023-01-31"
+        return "2024-11-30"
     return "2024-05-01"
 
 
@@ -399,6 +411,29 @@ _ADAPTIVE_READONLY_PROPERTIES: dict[str, set[str]] = {
         "failoverInProgress",
     },
     UAMI: {"tenantId", "principalId", "clientId"},
+    WEB_SITE_CONFIG: {
+        "minimumElasticInstanceCount",
+        "functionAppScaleLimit",
+        "clusteringEnabled",
+        "webJobsEnabled",
+        "numberOfWorkers",
+        "publishingUsername",
+        "machineKey",
+        "scmIpSecurityRestrictionsUseMain",
+        "appSettings",
+        "connectionStrings",
+        "azureStorageAccounts",
+        "metadata",
+    },
+}
+
+_SINGLETON_CHILD_CONFIG_TYPES = {
+    STORAGE_BLOB_SERVICE,
+    STORAGE_FILE_SERVICE,
+    STORAGE_QUEUE_SERVICE,
+    STORAGE_TABLE_SERVICE,
+    STORAGE_MANAGEMENT_POLICY,
+    WEB_SITE_CONFIG,
 }
 
 _ADAPTIVE_WRITABLE_ROOT_PROPERTIES: dict[str, set[str]] = {
@@ -590,7 +625,7 @@ def _project_adaptive(raw: JsonObject, resource_type: str, omissions: list[JsonO
     kind = resource_type.lower()
     own_id = str(raw.get("id", "")).lower()
     body: JsonObject = {}
-    if kind not in {STORAGE_BLOB_SERVICE, STORAGE_FILE_SERVICE}:
+    if kind not in _SINGLETON_CHILD_CONFIG_TYPES:
         for top_key in ("location", "extendedLocation", "zones", "sku", "kind", "plan", "tags"):
             if top_key in raw and raw[top_key] is not None:
                 body[top_key] = deepcopy(raw[top_key])

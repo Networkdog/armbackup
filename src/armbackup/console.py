@@ -74,6 +74,7 @@ from armbackup.resource_profiles import (
     AFD_ORIGIN_GROUP,
     AFD_RULESET,
     AGW,
+    CONTAINED_PARENT_PREFIXES,
     FW_POLICY,
     LB,
     PRIVATE_DNS,
@@ -81,11 +82,18 @@ from armbackup.resource_profiles import (
     STORAGE_ACCOUNT,
     STORAGE_BLOB_SERVICE,
     STORAGE_FILE_SERVICE,
+    STORAGE_MANAGEMENT_POLICY,
+    STORAGE_QUEUE_SERVICE,
+    STORAGE_TABLE_SERVICE,
     SUPPORTED_TYPES,
     VM,
     VMSS,
+    WEB_SITE,
+    WEB_SITE_CONFIG,
     active_learned_api_versions,
     arm_identity,
+    learned_evolution_scope,
+    ownership_parent,
     references,
     restore_body,
     snapshot_tags,
@@ -475,13 +483,57 @@ class LiveConsole:
             lab_id=config.lab_id,
         )
         self.agent_memory = AgentMemoryStore(archive)
+        self.api_resolver = ProviderApiResolver(arm)
+        self._runtime_api_overrides: dict[str, str] = {}
         self.agent_orchestrator = RestoreAgentOrchestrator(
             config=config.foundry,
             memory_store=self.agent_memory,
-            api_resolver=ProviderApiResolver(arm),
+            api_resolver=self.api_resolver,
             reasoner=agent_reasoner,
         )
         self.views = StateRefresher(self.state_view, self.collect_state)
+
+    def _effective_api(self, resource_type: str) -> str:
+        kind = resource_type.lower()
+        if kind in self._runtime_api_overrides:
+            return self._runtime_api_overrides[kind]
+        return self.config.api_version(kind)
+
+    def _fallback_ga_api(self, resource: Resource, current_api: str, exc: ArmHttpError) -> str:
+        if self.config.inventory_scope != "subscription" or exc.status != 400:
+            return ""
+        if exc.code not in {
+            "InvalidApiVersionParameter",
+            "NoRegisteredProviderFound",
+            "NoRegisteredResourceType",
+            "UnsupportedApiVersion",
+        }:
+            return ""
+        resolved = self.api_resolver.resolve_latest_api_version(
+            resource.subscription,
+            resource.type,
+            error_message=str(exc),
+            supported_from_error=getattr(exc, "supported_api_versions", ()),
+            current_api=current_api,
+        )
+        if not resolved or resolved.endswith("-preview") or resolved == current_api:
+            return ""
+        kind = resource.type.lower()
+        self._runtime_api_overrides[kind] = resolved
+        try:
+            self.agent_memory.record_memories([{
+                "kind": "api_version_override",
+                "resourceType": kind,
+                "apiVersion": resolved,
+                "previousApiVersion": current_api,
+                "reason": (
+                    f"ARM API 폐기·미지원 감지({exc.code}: {current_api})로 "
+                    f"구독 프로바이더 최신 정식(GA) 버전({resolved})으로 자동 승격"
+                ),
+            }])
+        except Exception:
+            pass
+        return resolved
 
     def bootstrap_storage(self, seed_dir: Path | None = None) -> bool:
         """Creates the isolated Storage container and writes any startup seed blobs over Private Endpoint."""
@@ -668,11 +720,15 @@ class LiveConsole:
             try:
                 return list(self.arm.pages(parent["id"] + "/" + collection, api))
             except ArmHttpError as exc:
+                parent_res = self.config.read_resource(parent["id"])
+                alt_api = self._fallback_ga_api(parent_res, api, exc)
+                if alt_api:
+                    return list(self.arm.pages(parent["id"] + "/" + collection, alt_api))
                 if exc.status == 403 and self.config.inventory_scope == "subscription":
                     return []
                 if exc.status != 404:
                     raise
-                observed = self.observe(self.config.read_resource(parent["id"]), api,
+                observed = self.observe(parent_res, api,
                                         require_ownership=self.config.inventory_scope == "lab")
                 if observed["status"] == "missing":
                     prefix = parent["id"].lower()
@@ -687,7 +743,7 @@ class LiveConsole:
 
         for parent in [raw for raw in result if str(raw["type"]).lower() == LB]:
             parent_created = resource_created_at(parent)
-            for child in children(parent, "backendAddressPools", self.config.api_version(LB)):
+            for child in children(parent, "backendAddressPools", self._effective_api(LB)):
                 self.config.read_resource(child.get("id", ""))
                 child_created = resource_created_at(child) or parent_created
                 child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
@@ -708,7 +764,7 @@ class LiveConsole:
                 ):
                     continue
                 parent_created = resource_created_at(parent)
-                for child in children(parent, collection_name, self.config.api_version(parent_type), strict_404=False):
+                for child in children(parent, collection_name, self._effective_api(parent_type), strict_404=False):
                     self.config.read_resource(child.get("id", ""))
                     child_created = resource_created_at(child) or parent_created
                     child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
@@ -716,14 +772,49 @@ class LiveConsole:
                     if child["id"].lower() not in seen:
                         result.append(child)
                         seen.add(child["id"].lower())
+        for parent in [raw for raw in result if str(raw["type"]).lower() == WEB_SITE]:
+            parent_created = resource_created_at(parent)
+            cfg_id = parent["id"] + "/config/web"
+            cfg_api = self._effective_api(WEB_SITE_CONFIG)
+            try:
+                cfg_raw = self.arm.request("GET", cfg_id, cfg_api)
+            except ArmHttpError as exc:
+                alt_api = self._fallback_ga_api(self.config.read_resource(cfg_id), cfg_api, exc)
+                if alt_api:
+                    try:
+                        cfg_raw = self.arm.request("GET", cfg_id, alt_api)
+                    except ArmHttpError as retry_exc:
+                        if retry_exc.status in {400, 403, 404, 405} and self.config.inventory_scope == "subscription":
+                            cfg_raw = None
+                        else:
+                            raise
+                elif exc.status in {400, 403, 404, 405} and self.config.inventory_scope == "subscription":
+                    cfg_raw = None
+                else:
+                    raise
+            if isinstance(cfg_raw, dict) and isinstance(cfg_raw.get("id"), str):
+                self.config.read_resource(cfg_raw["id"])
+                child_created = resource_created_at(cfg_raw) or parent_created
+                cfg_child = {
+                    **cfg_raw,
+                    "tags": parent.get("tags", {}),
+                    "ownershipParent": parent["id"],
+                    **({"createdTime": child_created} if child_created else {}),
+                }
+                if cfg_child["id"].lower() not in seen:
+                    result.append(cfg_child)
+                    seen.add(cfg_child["id"].lower())
         for parent in [raw for raw in result if str(raw["type"]).lower() == STORAGE_ACCOUNT]:
             acct_kind = str(parent.get("kind") or "").lower()
             parent_created = resource_created_at(parent)
             storage_subservices: list[tuple[str, str]] = []
             if acct_kind != "filestorage":
-                storage_subservices.append(("blobServices", self.config.api_version(STORAGE_BLOB_SERVICE)))
+                storage_subservices.append(("blobServices", self._effective_api(STORAGE_BLOB_SERVICE)))
             if acct_kind not in {"blobstorage", "blockblobstorage"}:
-                storage_subservices.append(("fileServices", self.config.api_version(STORAGE_FILE_SERVICE)))
+                storage_subservices.append(("fileServices", self._effective_api(STORAGE_FILE_SERVICE)))
+            if acct_kind not in {"blobstorage", "blockblobstorage", "filestorage"}:
+                storage_subservices.append(("queueServices", self._effective_api(STORAGE_QUEUE_SERVICE)))
+                storage_subservices.append(("tableServices", self._effective_api(STORAGE_TABLE_SERVICE)))
             for collection_name, svc_api in storage_subservices:
                 try:
                     svc_children = children(parent, collection_name, svc_api, strict_404=False)
@@ -740,12 +831,34 @@ class LiveConsole:
                     if child["id"].lower() not in seen:
                         result.append(child)
                         seen.add(child["id"].lower())
+            if acct_kind != "filestorage":
+                mgmt_id = parent["id"] + "/managementPolicies/default"
+                mgmt_api = self._effective_api(STORAGE_MANAGEMENT_POLICY)
+                try:
+                    mgmt_raw = self.arm.request("GET", mgmt_id, mgmt_api)
+                except ArmHttpError as exc:
+                    if exc.status in {400, 403, 404, 405}:
+                        mgmt_raw = None
+                    else:
+                        raise
+                if isinstance(mgmt_raw, dict) and isinstance(mgmt_raw.get("id"), str):
+                    self.config.read_resource(mgmt_raw["id"])
+                    child_created = resource_created_at(mgmt_raw) or parent_created
+                    mgmt_child = {
+                        **mgmt_raw,
+                        "tags": parent.get("tags", {}),
+                        "ownershipParent": parent["id"],
+                        **({"createdTime": child_created} if child_created else {}),
+                    }
+                    if mgmt_child["id"].lower() not in seen:
+                        result.append(mgmt_child)
+                        seen.add(mgmt_child["id"].lower())
         for profile in roots:
             profile_created = resource_created_at(profile)
             for collection in ("afdEndpoints", "originGroups", "ruleSets", "securityPolicies"):
                 if profile["id"].lower() not in seen:
                     break
-                for child in children(profile, collection, self.config.api_version(AFD)):
+                for child in children(profile, collection, self._effective_api(AFD)):
                     self.config.read_resource(child.get("id", ""))
                     child_created = resource_created_at(child) or profile_created
                     child = {**child, "tags": profile.get("tags", {}), "ownershipParent": profile["id"],
@@ -756,7 +869,7 @@ class LiveConsole:
                     kind = str(child["type"]).lower()
                     subcollection = {AFD_ENDPOINT: "routes", AFD_ORIGIN_GROUP: "origins", AFD_RULESET: "rules"}.get(kind)
                     if subcollection:
-                        for nested in children(child, subcollection, self.config.api_version(AFD)):
+                        for nested in children(child, subcollection, self._effective_api(AFD)):
                             self.config.read_resource(nested.get("id", ""))
                             nested_created = resource_created_at(nested) or child_created
                             nested = {**nested, "tags": profile.get("tags", {}), "ownershipParent": profile["id"],
@@ -776,25 +889,35 @@ class LiveConsole:
         try:
             raw = self.arm.request("GET", resource.id, api)
         except ArmHttpError as exc:
-            if exc.status == 404 and exc.code in {"ResourceNotFound", "NotFound", "ParentResourceNotFound"}:
-                self.guard_scope()
-                return {"status": "missing", "confirmed": True, "observedAt": utc_now(),
+            alt_api = self._fallback_ga_api(resource, api, exc)
+            if alt_api:
+                try:
+                    raw = self.arm.request("GET", resource.id, alt_api)
+                    api = alt_api
+                except ArmHttpError as retry_exc:
+                    exc = retry_exc
+                else:
+                    exc = None  # type: ignore[assignment]
+            if exc is not None:
+                if exc.status == 404 and exc.code in {"ResourceNotFound", "NotFound", "ParentResourceNotFound"}:
+                    self.guard_scope()
+                    return {"status": "missing", "confirmed": True, "observedAt": utc_now(),
+                            "apiVersion": api}
+                return {"status": "error", "code": str(exc), "observedAt": utc_now(),
                         "apiVersion": api}
-            return {"status": "error", "code": str(exc), "observedAt": utc_now(),
-                    "apiVersion": api}
         except BackupError as exc:
             return {"status": "error", "code": str(exc), "observedAt": utc_now(),
                     "apiVersion": api}
         ownership_tags = raw.get("tags", {})
-        if resource.type.startswith((AFD + "/", LB + "/")):
-            pattern = (r".+/providers/Microsoft\.Cdn/profiles/[^/]+" if resource.type.startswith(AFD)
-                       else r".+/providers/Microsoft\.Network/loadBalancers/[^/]+")
-            root = re.match(pattern, resource.id, re.IGNORECASE)
-            if root is None:
+        if resource.type.startswith((AFD + "/", LB + "/")) or (
+            require_ownership and resource.type.startswith(CONTAINED_PARENT_PREFIXES)
+        ):
+            owner_id = ownership_parent(resource.id)
+            if not owner_id:
                 raise BackupError("Owned resource parent could not be identified")
-            parent_kind = AFD if resource.type.startswith(AFD) else LB
+            parent_kind = arm_identity(owner_id)[0]
             try:
-                parent = self.arm.request("GET", root[0], self.config.api_version(parent_kind))
+                parent = self.arm.request("GET", owner_id, self._effective_api(parent_kind))
             except (ArmHttpError, BackupError) as exc:
                 return {"status": "error", "code": "OwnershipParentUnconfirmed: " + str(exc),
                         "observedAt": utc_now(), "apiVersion": api}
@@ -1017,6 +1140,10 @@ class LiveConsole:
         return targets
 
     def state(self) -> JsonObject:
+        with self.agent_memory.evolution_scope():
+            return self._state_impl()
+
+    def _state_impl(self) -> JsonObject:
         started = utc_now()
         inventory = self.inventory()
         warnings: list[str] = []
@@ -1107,7 +1234,7 @@ class LiveConsole:
         def observe_resource(item: tuple[str, JsonObject]) -> tuple[str, JsonObject]:
             rid, raw = item
             resource = self.config.read_resource(raw["id"])
-            api = self.config.api_version(resource.type)
+            api = self._effective_api(resource.type)
             return rid, self.observe(resource, api, require_ownership=self.config.inventory_scope == "lab")
 
         with ThreadPoolExecutor(max_workers=self.config.capture.workers) as pool:
@@ -1442,7 +1569,7 @@ class LiveConsole:
                  "groupId": "/".join(str(raw["id"]).split("/")[:5]).lower(),
                  "location": raw.get("location", ""), "tags": raw.get("tags", {}),
                  "createdAt": resource_created_at(raw) or resource_created_at((observations.get(rid) or {}).get("raw")),
-                 "apiVersion": self.config.api_version(str(raw["type"]).lower())}
+                 "apiVersion": self._effective_api(str(raw["type"]).lower())}
                 for rid, raw in resources.items()
             ],
             "runs": dto_runs, "current": dto_current, "warnings": warnings, "journal": journal,
@@ -1592,6 +1719,10 @@ class LiveConsole:
         return section
 
     def archive_history(self) -> JsonObject:
+        with self.agent_memory.evolution_scope():
+            return self._archive_history_impl()
+
+    def _archive_history_impl(self) -> JsonObject:
         self.guard_scope()
         all_names = set(self.archive.names("runs", limit=10000))
         v2_runs = self.catalog.reconcile(locked=False)
@@ -1628,12 +1759,13 @@ class LiveConsole:
         }
 
     def change_detail(self, before_run: str, after_run: str, resource_id: str) -> JsonObject:
-        if not self.snapshot_only:
-            self.guard_scope()
-        self.config.read_resource(resource_id)
-        before = self.read_run_resource(before_run, resource_id) if before_run else None
-        after = self.read_run_resource(after_run, resource_id)
-        return history_detail(before, after, resource_id)
+        with self.agent_memory.evolution_scope():
+            if not self.snapshot_only:
+                self.guard_scope()
+            self.config.read_resource(resource_id)
+            before = self.read_run_resource(before_run, resource_id) if before_run else None
+            after = self.read_run_resource(after_run, resource_id)
+            return history_detail(before, after, resource_id)
 
     def agent_status(self) -> JsonObject:
         return self.agent_orchestrator.status_summary()
@@ -1686,6 +1818,10 @@ class LiveConsole:
         return ScopedEvents(self.events_factory(run_id), self.config.scope, correlation_id, ticket)
 
     def backup(self, job: JsonObject, payload: JsonObject) -> JsonObject:
+        with self.agent_memory.evolution_scope():
+            return self._backup_impl(job, payload)
+
+    def _backup_impl(self, job: JsonObject, payload: JsonObject) -> JsonObject:
         keys(payload, {"label", "policy"}, "backup request")
         label = payload.get("label", "")
         if not isinstance(label, str) or len(label) > 120:
@@ -1730,8 +1866,12 @@ class LiveConsole:
                 if profile is None:
                     continue
                 resource = self.config.read_resource(raw["id"])
-                expected_profile_api = active_learned_api_versions().get(resource.type) or profile["apiVersion"]
-                if self.config.api_version(resource.type) != expected_profile_api:
+                expected_profile_api = (
+                    self._runtime_api_overrides.get(resource.type)
+                    or active_learned_api_versions().get(resource.type)
+                    or profile["apiVersion"]
+                )
+                if self._effective_api(resource.type) != expected_profile_api:
                     err_msg = "Configured capture API differs from the official support profile"
                     pre_capture_failures.append({"id": resource.id, "error": err_msg})
                     if first_failed_detail is None:
@@ -1742,7 +1882,7 @@ class LiveConsole:
                             "reason": err_msg,
                         }
                     continue
-                observed = self.observe(resource, self.config.api_version(resource.type))
+                observed = self.observe(resource, self._effective_api(resource.type))
                 if observed["status"] != "present":
                     obs_reason = str(observed.get("code") or observed.get("status") or "unconfirmed")
                     err_msg = f"Official backup source cannot be confirmed: {resource.id} ({obs_reason})"
@@ -1806,7 +1946,7 @@ class LiveConsole:
                                 "error": f"{exc} (referenced by {parent_name}: {dep_name})",
                             })
                             continue
-                        current = self.observe(dependency, self.config.api_version(dependency.type))
+                        current = self.observe(dependency, self._effective_api(dependency.type))
                         if current["status"] != "present":
                             dep_reason = str(current.get("code") or current.get("status") or "unconfirmed")
                             skipped_related_ids.add(key)
@@ -1854,30 +1994,37 @@ class LiveConsole:
             **({"argDiscoveryDegraded": True} if failures else {}),
         }
         job["phase"] = "capturing"
+        merged_capture_apis = {
+            **PROFILE_APIS,
+            **self.config.capture.api_versions,
+            **active_learned_api_versions(),
+            **self._runtime_api_overrides,
+        }
         capture_config = replace(self.config.capture,
                                  resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
-                                 api_versions={**PROFILE_APIS, **self.config.capture.api_versions, **active_learned_api_versions()})
-        manifest = Backup(
-            capture_config, self.arm, self.archive, events,
-            catalog=self.catalog,
-            inventory_scope=self.config.inventory_scope,
-            lab_id=self.config.lab_id,
-        ).run(
-            run_id, inventory=selected, inventory_source="ARM allowed-scope list reconciled with ARG",
-            selection=selection,
-            resource_metadata={str(raw["id"]).lower(): {"tags": raw.get("tags", {}),
-                                                      "ownershipParent": raw.get("ownershipParent", "")}
-                               for raw in inventory if raw["id"].lower() in {resource.id.lower() for resource in selected}},
-            verify_capture=(
-                (lambda env, cids: verify_official_capture(env, cids, skipped_related_ids=skipped_related_ids))
-                if official else None
-            ),
-            kind="scheduled" if job.get("scheduled") else None,
-            label=label,
-            allow_partial=True,
-            required_any_ids=required_roots,
-            extra_failures=pre_capture_failures,
-        )
+                                 api_versions=merged_capture_apis)
+        with learned_evolution_scope(api_versions=self._runtime_api_overrides):
+            manifest = Backup(
+                capture_config, self.arm, self.archive, events,
+                catalog=self.catalog,
+                inventory_scope=self.config.inventory_scope,
+                lab_id=self.config.lab_id,
+            ).run(
+                run_id, inventory=selected, inventory_source="ARM allowed-scope list reconciled with ARG",
+                selection=selection,
+                resource_metadata={str(raw["id"]).lower(): {"tags": raw.get("tags", {}),
+                                                          "ownershipParent": raw.get("ownershipParent", "")}
+                                   for raw in inventory if raw["id"].lower() in {resource.id.lower() for resource in selected}},
+                verify_capture=(
+                    (lambda env, cids: verify_official_capture(env, cids, skipped_related_ids=skipped_related_ids))
+                    if official else None
+                ),
+                kind="scheduled" if job.get("scheduled") else None,
+                label=label,
+                allow_partial=True,
+                required_any_ids=required_roots,
+                extra_failures=pre_capture_failures,
+            )
         cap_failures = list(manifest.get("captureFailures") or [])
         disc_failures = list(manifest.get("discoveryFailures") or [])
         if cap_failures:

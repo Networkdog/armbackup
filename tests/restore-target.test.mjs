@@ -162,10 +162,11 @@ test("4-step restore stepper collapses completed steps with accurate summaries a
   assert.match(completedStep2, /id="restore-step-body-2" hidden/);
   assert.match(completedStep2, /복제.*2026\.11\.02 09:00:00 KST/);
 
-  // 4) Upcoming Steps 03 & 04 render collapsed placeholders before backup selection
+  // 4) Unified Step 03 renders a single upcoming placeholder ("복원·복제 계획 및 옵션") before backup selection
   const upcoming = restoreUpcomingStepsHtml(true, stepHelpers);
   assert.match(upcoming, /data-restore-step="3"[^>]*data-step-state="upcoming"/);
-  assert.match(upcoming, /data-restore-step="4"[^>]*data-step-state="upcoming"/);
+  assert.match(upcoming, /복원·복제 계획 및 옵션/);
+  assert.doesNotMatch(upcoming, /data-restore-step="4"/);
   assert.equal(formatRestoreTargetSummary(state, "/a", stepHelpers).completed, true);
   assert.equal(formatRestoreBackupSummary(state, "/a", { intent: "restore", runId: "r1" }, stepHelpers).completed, true);
   assert.ok(restoreStepSectionHtml({ step: 3, title: "옵션", state: "completed", expanded: false, canToggle: true }, stepHelpers).includes('data-i="check"'));
