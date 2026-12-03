@@ -142,7 +142,8 @@ def _child_diff_prefix(parent_id: str, child_id: str) -> str:
     rel = child_id[len(parent_id) + 1:] if len(child_id) > len(parent_id) + 1 else child_id.rsplit("/", 1)[-1]
     parts = [part for part in rel.split("/") if part]
     if len(parts) == 2:
-        return parts[0] if parts[1].lower() == "default" else f"{parts[0]}[{parts[1]}]"
+        is_singleton = parts[1].lower() == "default" or (parts[0].lower() == "config" and parts[1].lower() == "web")
+        return parts[0] if is_singleton else f"{parts[0]}[{parts[1]}]"
     if len(parts) == 4:
         left = parts[0] if parts[1].lower() == "default" else f"{parts[0]}[{parts[1]}]"
         right = parts[2] if parts[3].lower() == "default" else f"{parts[2]}[{parts[3]}]"

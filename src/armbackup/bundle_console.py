@@ -1057,6 +1057,19 @@ class BundleConsole:
                 "portalTodos": portal_todos,
                 "agentPlan": agent_plan}
 
+    def _expected_action_api(self, resource_type: str, source_capture_api: str) -> str:
+        rtype = resource_type.lower()
+        learned_apis = active_learned_api_versions()
+        configured_api = self.config.api_version(rtype)
+        if (
+            rtype not in learned_apis
+            and rtype not in self.config.capture.api_versions
+            and bool(API_VERSION.fullmatch(source_capture_api))
+            and not source_capture_api.endswith("-preview")
+        ):
+            return source_capture_api
+        return configured_api
+
     def _safety(self, plan: JsonObject, job: JsonObject, events: Events) -> str:
         run_id = new_run_id()
         manifest: JsonObject = {"schemaVersion": 1, "runId": run_id, "kind": "safety",
@@ -1182,7 +1195,11 @@ class BundleConsole:
                 if self._target(target["subscriptionId"], target["resourceGroup"])["id"] != target_scope:
                     raise BackupError("Clone target changed after review; no write performed")
             for action in plan["actions"]:
-                if action["apiVersion"] != self.config.api_version(action["resourceType"]):
+                expected_api = self._expected_action_api(
+                    str(action["resourceType"]),
+                    str(action.get("sourceCaptureApiVersion") or ""),
+                )
+                if action["apiVersion"] != expected_api:
                     raise BackupError("Bundle API configuration changed after review")
             claim = f"console/bundle-claims/{identifier}.json"
             if self.console.archive.names(claim):

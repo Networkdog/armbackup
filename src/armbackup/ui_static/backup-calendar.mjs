@@ -4,7 +4,9 @@ function childDiffPrefix(parentId, childId) {
     : childId.split("/").at(-1) || childId;
   const parts = rel.split("/").filter(Boolean);
   if (parts.length === 2) {
-    return parts[1].toLowerCase() === "default" ? parts[0] : `${parts[0]}[${parts[1]}]`;
+    const isSingleton = parts[1].toLowerCase() === "default"
+      || (parts[0].toLowerCase() === "config" && parts[1].toLowerCase() === "web");
+    return isSingleton ? parts[0] : `${parts[0]}[${parts[1]}]`;
   }
   if (parts.length === 4) {
     const left = parts[1].toLowerCase() === "default" ? parts[0] : `${parts[0]}[${parts[1]}]`;

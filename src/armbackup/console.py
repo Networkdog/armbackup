@@ -22,7 +22,6 @@ from armbackup.catalog import CatalogManager, summarize_envelope_for_catalog
 from armbackup.change_history import captured_time, history_detail
 from armbackup.comparison import NETWORK_TYPES, TYPE_LABELS, compare, configuration
 from armbackup.config import (
-    API_VERSION,
     LOG_ENV_KEYS,
     TABLES,
     UUID,

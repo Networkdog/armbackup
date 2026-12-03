@@ -1,7 +1,7 @@
 import copy
 
 import pytest
-from conftest import RID, nsg
+from conftest import RID, SID, nsg
 
 from armbackup.change_history import captured_time, history_detail, history_records, selection_key
 from armbackup.contracts import BackupError
@@ -221,8 +221,8 @@ def test_app_service_config_web_and_cross_api_changes_roll_up_to_parent_site():
         run("r2", "2026-11-02T00:00:00Z", [site_v2, cfg_v2]),
         site_id,
     )
-    assert detail["status"] == "changed"
-    diff_paths = {d["path"] for d in detail["diffs"]}
+    assert detail["comparison"]["status"] == "warning"
+    diff_paths = {d["path"] for d in detail["comparison"]["diffs"]}
     assert "config.properties.alwaysOn" in diff_paths
     assert "config.properties.ftpsState" in diff_paths
 

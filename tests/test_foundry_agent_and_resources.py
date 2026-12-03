@@ -25,7 +25,6 @@ from armbackup.resource_profiles import (
     STORAGE_ACCOUNT,
     STORAGE_BLOB_SERVICE,
     STORAGE_FILE_SERVICE,
-    STORAGE_MANAGEMENT_POLICY,
     STORAGE_QUEUE_SERVICE,
     STORAGE_TABLE_SERVICE,
     VM,
@@ -934,7 +933,6 @@ def test_backup_auto_upgrades_retired_api_version_and_captures_app_service_confi
             raise ArmHttpError(
                 400,
                 "InvalidApiVersionParameter",
-                "The api-version '2024-11-01' is invalid. Supported versions are '2025-07-01, 2025-09-01-preview'.",
                 supported_api_versions=("2025-07-01", "2025-09-01-preview"),
             )
         return orig_request(method, path, api_version, body)
