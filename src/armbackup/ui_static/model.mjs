@@ -303,6 +303,47 @@ export async function executeRestore(store, plan, onPhase = async () => {}, now 
   return { safetyId, targetId: plan.targetId, mode: plan.mode };
 }
 
+export function executeDemoResourceBackup(store, sourceId, now = new Date()) {
+  store.assertFresh();
+  const resource = store.state.resources.find((item) => key(item.id) === key(sourceId));
+  if (!resource) throw new DemoError("선택한 예시 리소스를 찾을 수 없습니다.");
+  const observed = store.state.current[key(sourceId)];
+  if (observed?.status === "missing") {
+    throw new DemoError("현재 존재하지 않는 예시 리소스는 즉시 백업할 수 없습니다.");
+  }
+  if (!observed || observed.status !== "present" || !observed.raw) {
+    throw new DemoError(`현재 예시 리소스 상태를 조회하지 못해(${observed?.code || "조회 미확인"}) 백업할 수 없습니다.`);
+  }
+  const capturedAt = now.toISOString();
+  const runId = `demo-bundle-${crypto.randomUUID().slice(0, 8)}`;
+  const snapshot = {
+    resourceId: resource.id,
+    apiVersion: observed.apiVersion,
+    complete: true,
+    capturedAt,
+    raw: clone(observed.raw),
+  };
+  const next = clone(store.state);
+  next.runs.unshift({
+    id: runId,
+    kind: "bundle",
+    capturedAt,
+    status: "Captured",
+    snapshots: [snapshot],
+    absences: [],
+  });
+  next.logs.unshift(event(
+    "bundle_backup_completed",
+    `${resource.name} 예시 개별 즉시 백업을 브라우저에 보관했습니다. 실제 Azure 변경은 없습니다.`,
+    resource.id,
+    runId,
+    "Information",
+    now,
+  ));
+  store.commit(next);
+  return { runId, resourceId: resource.id, resourceName: resource.name, capturedCount: 1 };
+}
+
 export function queryLogs(state, filters = {}, now = new Date()) {
   const cutoff = filters.days ? now.getTime() - filters.days * 86_400_000 : -Infinity;
   return state.logs.filter((log) => new Date(log.time).getTime() >= cutoff

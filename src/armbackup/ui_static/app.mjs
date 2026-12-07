@@ -1,6 +1,6 @@
 import {
   STORAGE_KEY, STATUS, DemoError, DemoStore, ancestors, scopeResources, matchesScope, matchesPolicy,
-  comparisonRows, compareResource, visibleTree, savePolicy, makeTargetId, prepareRestore, executeRestore, queryLogs, logQueryExample, previewStorageData,
+  comparisonRows, compareResource, visibleTree, savePolicy, makeTargetId, prepareRestore, executeRestore, executeDemoResourceBackup, queryLogs, logQueryExample, previewStorageData,
 } from "./model.mjs";
 import {
   createStorageState, buildStorageIndex, defaultCollapsedDirs, defaultExpandedTableDirs, defaultInitialScope,
@@ -40,7 +40,7 @@ notifier.setDetailHandler((item) => showNotificationDetail(item));
 notifier.watch($("#main"));
 const PAGE_NAMES = { settings: "백업 대상", status: "백업 현황", restore: "복원·복제", logs: "로그", storage: "저장소" };
 const KIND_NAMES = { managementGroup: "Management Group", subscription: "Subscription", resourceGroup: "Resource Group", resourceType: "리소스 종류" };
-const RUN_NAMES = { scheduled: "일일 백업", safety: "복원 전 안전 백업" };
+const RUN_NAMES = { scheduled: "일일 백업", safety: "복원 전 안전 백업", bundle: "개별 즉시 백업", manual: "수동 백업" };
 const dateFormatter = new Intl.DateTimeFormat("en-CA", {
   timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
   hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -158,6 +158,18 @@ function demoRestoreReason(row, run) {
   }
   return "";
 }
+function demoBackupReason(row) {
+  if (!row) return "즉시 백업할 항목을 먼저 선택해 주세요.";
+  if (ui?.restore?.busy) return "예시 작업이 진행 중입니다. 작업이 끝난 뒤 다시 시도해 주세요.";
+  if (row.observation?.status === "missing") {
+    return "현재 존재하지 않는 예시 리소스여서 즉시 백업할 수 없습니다. 보관된 백업으로 복원을 검토하세요.";
+  }
+  if (!row.observation || row.observation.status !== "present") {
+    return `현재 리소스 상태를 조회하지 못해(${row.observation?.code || "조회 오류"}) 즉시 백업할 수 없습니다.`;
+  }
+  return "";
+}
+
 function currentOnly(run) {
   const ids = new Set(run.snapshots.map((snapshot) => snapshot.resourceId.toLowerCase()));
   return store.state.resources.filter((resource) => !ids.has(resource.id.toLowerCase())
@@ -384,7 +396,7 @@ function renderStatus() {
   $("#main").innerHTML = `
     <h1 class="sr-only">백업 현황</h1>
     <section class="panel" aria-labelledby="comparison-title">
-      <div class="panel-header"><h2 class="panel-title" id="comparison-title">리소스 형상 비교 <span class="count-pill">${totals.length}개 백업</span></h2><div class="panel-header-actions"><span class="panel-header-note">${icon("clock")}모든 시각 KST · 예시 관측값</span><span class="selection-hint" id="selection-hint">리소스를 선택해 주세요</span><button class="button primary small" type="button" id="restore-selected" data-action="restore-selected" aria-disabled="true" data-tooltip="복원할 백업 항목을 먼저 선택해 주세요.">${icon("restore")}선택 리소스 복원</button></div></div>
+      <div class="panel-header"><h2 class="panel-title" id="comparison-title">리소스 형상 비교 <span class="count-pill">${totals.length}개 백업</span></h2><div class="panel-header-actions"><span class="panel-header-note">${icon("clock")}모든 시각 KST · 예시 관측값</span><span class="selection-hint" id="selection-hint">리소스를 선택해 주세요</span><button class="button small" type="button" id="backup-selected" data-action="backup-selected" aria-disabled="true" data-tooltip="즉시 백업할 항목을 먼저 선택해 주세요.">${icon("plus")}선택 리소스 백업</button><button class="button primary small" type="button" id="restore-selected" data-action="restore-selected" aria-disabled="true" data-tooltip="복원할 백업 항목을 먼저 선택해 주세요.">${icon("restore")}선택 리소스 복원</button></div></div>
     <div class="toolbar">
         <label class="search-field">${icon("search")}<input type="search" id="resource-search" aria-label="리소스 검색" placeholder="리소스 이름, ID 또는 계층 검색" value="${esc(ui.filters.query)}"></label>
         <select id="status-filter" class="filter-select" aria-label="비교 상태 필터"><option value="all">모든 리소스</option><option value="changed">형상 차이 있음</option><option value="unknown">비교 미확인</option></select>
@@ -472,11 +484,14 @@ function updateStatusResults(reveal = false) {
       const currentLabel = observation?.status === "present" ? date(observation.observedAt, true)
         : observation?.status === "missing" && observation.confirmed ? "현재 부재 확인" : "조회 미확인";
       const health = demoHealth(resource.id);
+      const shownCapturedAt = run?.id === latestRun()?.id && health.lastSuccessAt && health.lastSuccessAt > snapshot.capturedAt
+        ? health.lastSuccessAt
+        : snapshot.capturedAt;
       return `<tbody class="resource-group"><tr ${attributes} class="resource-row backup-${health.status} ${selected ? "selected" : ""}" aria-selected="${selected}" data-action="select-resource" data-id="${esc(resource.id)}">
         <td role="gridcell"><input type="checkbox" tabindex="-1" aria-label="${esc(resource.name)} 선택" ${selected ? "checked" : ""}></td>
         <td role="gridcell"><div class="resource-identity">${symbol(resource)}<span class="resource-name-wrap"><span class="resource-name" title="${esc(resource.id)}">${esc(resource.name)}</span></span></div></td>
         <td role="gridcell"><span class="type-text">${esc(resource.typeLabel)}</span></td>
-        <td role="gridcell"><time class="table-time" datetime="${snapshot.capturedAt}" title="${date(snapshot.capturedAt)} KST">${relativeTime(snapshot.capturedAt)}</time><span class="table-sub backup-health-sub">${icon(BACKUP_STATUS[health.status].icon)}${health.label}</span></td>
+        <td role="gridcell"><time class="table-time" datetime="${shownCapturedAt}" title="${date(shownCapturedAt)} KST">${relativeTime(shownCapturedAt)}</time><span class="table-sub backup-health-sub">${icon(BACKUP_STATUS[health.status].icon)}${health.label}</span></td>
         <td role="gridcell"><span class="table-time">${currentLabel}</span><span class="table-sub">${observation?.status === "present" ? "예시 REST 관측" : observation?.status === "missing" ? "예시 부재 관측" : esc(observation?.code || "대기")}</span></td>
         <td role="gridcell">${demoMiniCalendar(resource.id)}</td>
         <td role="gridcell">${observation?.actor ? `<span class="actor-name" title="${esc(observation.actor.source)}">${esc(observation.actor.caller)}</span><span class="table-sub">${date(observation.actor.at, true)} · 예시</span>` : '<span class="actor-empty">미확인</span><span class="table-sub">변경 주체 미확인</span>'}</td>
@@ -485,9 +500,24 @@ function updateStatusResults(reveal = false) {
     $("#tree-container").innerHTML = `<table class="resource-table tree-grid" role="treegrid" aria-label="백업과 현재 리소스의 계층형 형상 비교" aria-multiselectable="false" aria-colcount="7" aria-rowcount="${nodes.length + 1}"><colgroup><col class="selection-col"><col class="resource-col"><col class="type-col"><col class="time-col"><col class="time-col"><col class="recent-col"><col class="actor-col"></colgroup><thead><tr role="row" aria-rowindex="1"><th role="columnheader"><span class="sr-only">선택</span></th><th role="columnheader">리소스 체계 / 이름</th><th role="columnheader">리소스 종류</th><th role="columnheader">백업 형상 · KST</th><th role="columnheader">현재 형상 · KST</th>    <th role="columnheader">변경 달력 · 최근 10일</th><th role="columnheader">마지막 변경 주체</th></tr></thead>${body}</table>`;
   }
   const row = rows.find((item) => item.resource.id === ui.selectedId);
+  const canBackup = Boolean(row && row.observation?.status === "present" && !ui.restore?.busy);
+  const backupBlockReason = canBackup ? "" : demoBackupReason(row);
   const canRestore = Boolean(restorable(row, run) && !ui.restore?.busy);
   const blockReason = canRestore ? "" : demoRestoreReason(row, run);
   $("#selection-hint").innerHTML = row ? `<strong>${esc(row.resource.name)}</strong> 선택${canRestore ? "" : " · 복원 불가"}` : "리소스를 선택해 주세요";
+  const backupBtn = $("#backup-selected");
+  if (backupBtn) {
+    backupBtn.disabled = false;
+    if (canBackup) {
+      backupBtn.removeAttribute("aria-disabled");
+      backupBtn.removeAttribute("data-tooltip");
+    } else {
+      backupBtn.setAttribute("aria-disabled", "true");
+      backupBtn.setAttribute("data-tooltip", backupBlockReason);
+    }
+    backupBtn.removeAttribute("title");
+    syncTooltipTarget(backupBtn);
+  }
   const restoreBtn = $("#restore-selected");
   restoreBtn.disabled = false;
   if (canRestore) {
@@ -1165,6 +1195,14 @@ async function handleAction(action, target) {
     ui.focusId = target.dataset.id;
     updateStatusResults();
     focusTree(target.dataset.id);
+  }
+  if (action === "backup-selected") {
+    const row = comparisonRows(store.state, ui.runId, ui.filters).find((item) => item.resource.id === ui.selectedId);
+    if (!row || row.observation?.status !== "present" || ui.restore?.busy) return;
+    const saved = executeDemoResourceBackup(store, row.resource.id);
+    render();
+    toast(`${saved.resourceName} 예시 개별 즉시 백업을 브라우저에 보관했습니다 (${saved.runId}). 실제 Azure 변경은 없습니다.`);
+    return;
   }
   if (action === "restore-selected") {
     const run = store.state.runs.find((item) => item.id === ui.runId);

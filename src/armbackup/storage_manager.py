@@ -609,9 +609,13 @@ class BackupRetentionManager:
                 else:
                     keep, reason = False, "safety-expired"
             else:
-                # Verified normal backup: GFS evaluation + guardrails
+                # Verified normal backup: GFS evaluation + guardrails.
+                # Partial/single-item bundle backups keep daily retention and per-resource latest
+                # guardrails without displacing weekly/monthly full-backup archive slots.
                 if age_days <= daily_days:
                     keep, reason = True, "daily"
+                elif r["kind"] == "bundle":
+                    keep, reason = False, "bundle-daily-expired"
                 elif age_days <= weekly_days:
                     iso_year, iso_week, _ = kst_dt.isocalendar()
                     week_key = (iso_year, iso_week)

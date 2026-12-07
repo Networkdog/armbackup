@@ -169,6 +169,162 @@ export function restoreAvailability(state, row) {
   };
 }
 
+const IN_PROGRESS_PROVISIONING_STATES = new Set([
+  "updating",
+  "creating",
+  "deleting",
+  "provisioning",
+  "migrating",
+  "upgrading",
+  "moving",
+  "inprogress",
+  "running",
+  "accepted",
+  "pending",
+  "starting",
+  "stopping",
+  "deallocating",
+]);
+
+const CONTAINED_PARENT_PREFIXES = [
+  "microsoft.cdn/profiles/",
+  "microsoft.network/loadbalancers/",
+  "microsoft.network/firewallpolicies/",
+  "microsoft.network/privatednszones/",
+  "microsoft.storage/storageaccounts/",
+  "microsoft.compute/virtualmachines/",
+  "microsoft.compute/virtualmachinescalesets/",
+  "microsoft.web/sites/",
+];
+
+export function isProvisioningInProgress(value) {
+  if (typeof value !== "string" || !value.trim()) return false;
+  return IN_PROGRESS_PROVISIONING_STATES.has(value.trim().toLowerCase());
+}
+
+export function containedParentId(resourceId = "", resourceType = "") {
+  const type = String(resourceType || "").toLowerCase();
+  if (!CONTAINED_PARENT_PREFIXES.some((prefix) => type.startsWith(prefix))) return "";
+  const parts = String(resourceId || "").split("/");
+  return parts.length > 9 ? parts.slice(0, 9).join("/") : "";
+}
+
+export function immediateBackupAvailability(state, row, { busy = false, stale = false } = {}) {
+  if (!row?.resource?.id) {
+    return {
+      allowed: false,
+      targetResourceId: "",
+      targetName: "",
+      promotedFromChild: false,
+      reason: "즉시 백업할 항목을 먼저 선택해 주세요.",
+    };
+  }
+  if (busy) {
+    return {
+      allowed: false,
+      targetResourceId: row.resource.id,
+      targetName: row.resource.name,
+      promotedFromChild: false,
+      reason: "진행 중인 작업이 끝난 뒤 즉시 백업을 실행할 수 있습니다.",
+    };
+  }
+  if (stale) {
+    return {
+      allowed: false,
+      targetResourceId: row.resource.id,
+      targetName: row.resource.name,
+      promotedFromChild: false,
+      reason: "최신 ARM 상태 확인 전입니다. 새로고침 후 즉시 백업을 실행해 주세요.",
+    };
+  }
+  const parentId = containedParentId(row.resource.id, row.resource.type);
+  if (parentId) {
+    const parentRes = state?.resources?.find((item) => item.id.toLowerCase() === parentId.toLowerCase());
+    const parentName = parentRes?.name || parentId.split("/").at(-1) || "";
+    const parentObs = state?.current?.[parentId.toLowerCase()];
+    if (parentObs?.status === "missing") {
+      return {
+        allowed: false,
+        targetResourceId: parentRes?.id || parentId,
+        targetName: parentName,
+        promotedFromChild: true,
+        reason: `상위 주 리소스(${parentName})가 현재 Azure에 존재하지 않아 즉시 백업할 수 없습니다.`,
+      };
+    }
+    if (!parentObs || parentObs.status !== "present") {
+      return {
+        allowed: false,
+        targetResourceId: parentRes?.id || parentId,
+        targetName: parentName,
+        promotedFromChild: true,
+        reason: `상위 주 리소스(${parentName})의 현재 상태를 조회하지 못해 즉시 백업할 수 없습니다.`,
+      };
+    }
+    if (isProvisioningInProgress(parentObs.provisioningState)) {
+      return {
+        allowed: false,
+        targetResourceId: parentRes?.id || parentId,
+        targetName: parentName,
+        promotedFromChild: true,
+        reason: `상위 주 리소스(${parentName})가 프로비저닝 변경 진행 중(${parentObs.provisioningState})입니다. 작업이 정착된 뒤 백업해 주세요.`,
+      };
+    }
+    const childObs = row.observation || state?.current?.[row.resource.id.toLowerCase()];
+    if (childObs?.status === "present" && isProvisioningInProgress(childObs.provisioningState)) {
+      return {
+        allowed: false,
+        targetResourceId: parentRes?.id || parentId,
+        targetName: parentName,
+        promotedFromChild: true,
+        reason: `현재 하위 리소스가 프로비저닝 변경 진행 중(${childObs.provisioningState})입니다. 작업이 정착된 뒤 백업해 주세요.`,
+      };
+    }
+    return {
+      allowed: true,
+      targetResourceId: parentRes?.id || parentId,
+      targetName: parentName,
+      promotedFromChild: true,
+      reason: `포함 하위 리소스이므로 상위 주 리소스(${parentName}) 및 연관 구성과 함께 즉시 백업합니다.`,
+    };
+  }
+  const observed = row.observation || state?.current?.[row.resource.id.toLowerCase()];
+  if (observed?.status === "missing") {
+    return {
+      allowed: false,
+      targetResourceId: row.resource.id,
+      targetName: row.resource.name,
+      promotedFromChild: false,
+      reason: "현재 Azure에 존재하지 않는 리소스여서 즉시 백업할 수 없습니다. 보관된 백업으로 복원·복제를 검토하세요.",
+    };
+  }
+  if (!observed || observed.status !== "present") {
+    const code = observed?.code || "조회 미확인";
+    return {
+      allowed: false,
+      targetResourceId: row.resource.id,
+      targetName: row.resource.name,
+      promotedFromChild: false,
+      reason: `현재 리소스 상태를 조회하지 못해(${code}) 즉시 백업할 수 없습니다.`,
+    };
+  }
+  if (isProvisioningInProgress(observed.provisioningState)) {
+    return {
+      allowed: false,
+      targetResourceId: row.resource.id,
+      targetName: row.resource.name,
+      promotedFromChild: false,
+      reason: `현재 프로비저닝 변경 진행 중(${observed.provisioningState})입니다. 작업이 정착된 뒤 백업해 주세요.`,
+    };
+  }
+  return {
+    allowed: true,
+    targetResourceId: row.resource.id,
+    targetName: row.resource.name,
+    promotedFromChild: false,
+    reason: "",
+  };
+}
+
 export function currentOnly(state, runId) {
   const run = runId === "latest" ? state.latestView : state.runs.find((item) => item.id === runId);
   const ids = new Set((run?.snapshots || []).map((snapshot) => snapshot.resourceId.toLowerCase()));
@@ -191,7 +347,7 @@ export function readableJob(job) {
     return job.policySaved ? "대상 저장 완료 · 백업 실패" : "대상 저장 실패 · 백업 미실행";
   }
   const actions = { backup: "백업", policy: "대상 설정 저장", restore: "복원",
-    "bundle-backup": "묶음 백업",
+    "bundle-backup": job.origin === "status" ? "개별 항목 백업" : "묶음 백업",
     "bundle-restore": job.operationMode === "clone" ? "단일·묶음 복제" : "단일·묶음 복원",
     purge: "모든 백업 삭제",
     maintenance: "저장소 보존 정리",

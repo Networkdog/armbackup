@@ -265,3 +265,39 @@ test("the status table is a flat scoped list while the tree is open and heading 
   context.updateTree();
   assert.equal(ui.pane.scope, null);
 });
+
+test("backupHealth preserves healthy, overdue, failed, and never states via resourceBackupSummary beyond 30 runs", () => {
+  const overflowState = {
+    runs: Array.from({ length: 30 }, (_, i) => run(`single-${i}`, "2026-11-01T02:50:00Z")),
+    historyLimited: true,
+    catalogComplete: true,
+    resourceBackupSummary: {
+      "/agw-healthy": {
+        lastSuccessAt: "2026-11-01T01:00:00Z",
+        lastAttemptAt: "2026-11-01T01:00:00Z",
+        lastAttemptStatus: "Captured",
+        lastRunStatus: "Captured",
+        runId: "old-full-run",
+      },
+      "/agw-overdue": {
+        lastSuccessAt: "2026-10-29T01:00:00Z",
+        lastAttemptAt: "2026-10-29T01:00:00Z",
+        lastAttemptStatus: "Captured",
+        lastRunStatus: "Captured",
+        runId: "older-full-run",
+      },
+      "/agw-failed": {
+        lastSuccessAt: "2026-10-29T01:00:00Z",
+        lastAttemptAt: "2026-11-01T01:30:00Z",
+        lastAttemptStatus: "Failed",
+        lastRunStatus: "Incomplete",
+        runId: "older-failed-run",
+      },
+    },
+  };
+  assert.equal(backupHealth(overflowState, "/agw-healthy", now).status, "healthy");
+  assert.equal(backupHealth(overflowState, "/agw-overdue", now).status, "overdue");
+  assert.equal(backupHealth(overflowState, "/agw-failed", now).status, "failed");
+  assert.equal(backupHealth(overflowState, "/truly-unbacked", now).status, "never");
+});
+

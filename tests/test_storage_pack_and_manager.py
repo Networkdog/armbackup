@@ -528,6 +528,76 @@ def test_internal_data_retention_and_backup_gfs_retention_with_guardrails_and_co
         assert f"{config.prefix}/{pack_blob_name(run_d1)}" not in cooled
 
 
+def test_bundle_runs_do_not_displace_weekly_or_monthly_full_backup_slots(tmp_path):
+    now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+    archive = LocalArchive(tmp_path / "archive")
+    catalog = CatalogManager(archive, inventory_scope="lab", lab_id="unit-lab")
+    manager = StorageManager(archive, catalog, inventory_scope="lab", lab_id="unit-lab")
+
+    rid_other = RID + "-other"
+    rare_bundle_rid = RID + "-bundle-only"
+
+    # Weekly window (14 < age <= 60): full scheduled backup earlier in the week + single-item bundle backup later in same ISO week
+    dt_sched_w = datetime(2026, 10, 13, 2, 0, tzinfo=UTC)  # Tue
+    dt_bundle_w = datetime(2026, 10, 15, 2, 0, tzinfo=UTC)  # Thu (same ISO week, newer!)
+    run_sched_w = _make_run_id(dt_sched_w, 21)
+    run_bundle_w = _make_run_id(dt_bundle_w, 22)
+    _write_synthetic_pack(
+        archive, catalog, run_sched_w, dt_sched_w.isoformat(),
+        [_make_envelope(RID, dt_sched_w.isoformat()), _make_envelope(rid_other, dt_sched_w.isoformat())],
+        kind="scheduled",
+    )
+    _write_synthetic_pack(
+        archive, catalog, run_bundle_w, dt_bundle_w.isoformat(),
+        [_make_envelope(RID, dt_bundle_w.isoformat())],
+        kind="bundle",
+    )
+
+    # Monthly window (60 < age <= 365): full scheduled backup earlier in July + bundle backup later in July
+    dt_sched_m = datetime(2026, 7, 5, 2, 0, tzinfo=UTC)
+    dt_bundle_m = datetime(2026, 7, 20, 2, 0, tzinfo=UTC)
+    run_sched_m = _make_run_id(dt_sched_m, 23)
+    run_bundle_m = _make_run_id(dt_bundle_m, 24)
+    _write_synthetic_pack(
+        archive, catalog, run_sched_m, dt_sched_m.isoformat(),
+        [_make_envelope(RID, dt_sched_m.isoformat()), _make_envelope(rid_other, dt_sched_m.isoformat())],
+        kind="scheduled",
+    )
+    _write_synthetic_pack(
+        archive, catalog, run_bundle_m, dt_bundle_m.isoformat(),
+        [_make_envelope(RID, dt_bundle_m.isoformat())],
+        kind="bundle",
+    )
+
+    # Old bundle run that is STILL the latest verified backup of rare_bundle_rid -> protected by latest-per-resource!
+    dt_rare_bundle = datetime(2026, 8, 10, 2, 0, tzinfo=UTC)
+    run_rare_bundle = _make_run_id(dt_rare_bundle, 25)
+    _write_synthetic_pack(
+        archive, catalog, run_rare_bundle, dt_rare_bundle.isoformat(),
+        [_make_envelope(rare_bundle_rid, dt_rare_bundle.isoformat())],
+        kind="bundle",
+    )
+
+    # Recent daily full run + 2 more recent daily runs so minVerifiedRuns=3 is satisfied by recent runs
+    for offset in (3, 2, 1):
+        dt_recent = now - timedelta(days=offset)
+        _write_synthetic_pack(
+            archive, catalog, _make_run_id(dt_recent, 30 + offset), dt_recent.isoformat(),
+            [_make_envelope(RID, dt_recent.isoformat()), _make_envelope(rid_other, dt_recent.isoformat())],
+            kind="scheduled",
+        )
+
+    plan = manager.backups.evaluate(manager.read_policy()["policy"]["backup"], now=now)
+    expired_by_id = {entry["runId"]: entry for entry in plan["expiredRuns"]}
+    protected_by_id = {entry["runId"]: entry for entry in plan["protectedRuns"]}
+    assert run_sched_w not in expired_by_id
+    assert expired_by_id[run_bundle_w]["reason"] == "bundle-daily-expired"
+    assert run_sched_m not in expired_by_id
+    assert expired_by_id[run_bundle_m]["reason"] == "bundle-daily-expired"
+    assert run_rare_bundle not in expired_by_id
+    assert protected_by_id[run_rare_bundle]["reason"] == "latest-per-resource"
+
+
 def test_admin_retention_migration_http_routes_and_cli_commands(live_url, config, capsys):
     url, server = live_url
     headers = {"X-Console-Token": server.session_token, "Origin": url}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import time
 import uuid
+from collections import deque
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -40,6 +41,7 @@ from armbackup.contracts import (
     JsonObject,
     digest,
     encode_json,
+    is_in_progress_provisioning,
     object_value,
     utc_now,
 )
@@ -51,14 +53,16 @@ from armbackup.resource_profiles import (
     LB_POOL,
     PIP,
     PROFILE_APIS,
+    SUPPORTED_TYPES,
     active_learned_api_versions,
     arm_identity,
     configuration_body,
+    learned_evolution_scope,
     ownership_parent,
     references,
     restore_body,
 )
-from armbackup.support import restore_profile_reason
+from armbackup.support import CATALOG, related_kind, restore_profile_reason, verify_official_capture
 
 if TYPE_CHECKING:
     from armbackup.console import LiveConsole
@@ -127,44 +131,257 @@ class BundleConsole:
         self._mark_profile(graph, source["envelopes"])
         return {**self._public_graph(graph), "sourceRunId": run_id, "scope": self.config.scope}
 
+    def _targeted_backup_state(
+        self,
+        requested_ids: list[str],
+        *,
+        include_related: bool,
+        exclude_related: tuple[str, ...] | list[str] = (),
+    ) -> tuple[JsonObject, list[str], dict[str, JsonObject], set[str], list[JsonObject]]:
+        self.console.guard_scope()
+        if not requested_ids or len(requested_ids) > 50:
+            raise BackupError("Select 1..50 resource roots")
+        target_roots: list[str] = []
+        seen_target_keys: set[str] = set()
+        for resource_id in requested_ids:
+            res = self.config.read_resource(resource_id)
+            parent_id = ownership_parent(res.id)
+            root_id = self.config.read_resource(parent_id).id if parent_id else res.id
+            rkey = root_id.lower()
+            if rkey not in seen_target_keys:
+                seen_target_keys.add(rkey)
+                target_roots.append(root_id)
+
+        requested_root_keys = {rid.lower() for rid in target_roots}
+        excluded_keys = {rid.lower() for rid in exclude_related} - requested_root_keys
+        own_sub_prefix = f"/subscriptions/{self.config.subscription.lower()}/"
+
+        queue: deque[str] = deque(target_roots)
+        raw_by_id: dict[str, JsonObject] = {}
+        envelopes: list[JsonObject] = []
+        valid_roots: list[str] = []
+        failed_root_keys: set[str] = set()
+        skipped_related_ids: set[str] = set()
+        pre_capture_failures: list[JsonObject] = []
+
+        while queue:
+            cand_id = queue.popleft()
+            ckey = cand_id.lower()
+            if ckey in raw_by_id or ckey in skipped_related_ids or ckey in failed_root_keys:
+                continue
+            if len(raw_by_id) >= 50:
+                raise BackupError("Expanded bundle exceeds 50 resources")
+            is_requested_root = ckey in requested_root_keys
+            try:
+                res = self.config.read_resource(cand_id)
+            except BackupError as exc:
+                if is_requested_root:
+                    raise
+                skipped_related_ids.add(ckey)
+                pre_capture_failures.append({"id": cand_id, "error": str(exc)})
+                continue
+
+            observed = self.console.observe(
+                res,
+                self.console._effective_api(res.type),
+                require_ownership=self.config.inventory_scope == "lab",
+            )
+            if observed["status"] != "present":
+                obs_reason = str(observed.get("code") or observed.get("status") or "unconfirmed")
+                if is_requested_root:
+                    failed_root_keys.add(ckey)
+                    pre_capture_failures.append({
+                        "id": res.id,
+                        "error": f"Selected resource is not in the verified backup/inventory: {res.id} ({obs_reason})",
+                    })
+                else:
+                    skipped_related_ids.add(ckey)
+                    pre_capture_failures.append({
+                        "id": res.id,
+                        "error": f"Required related resource cannot be confirmed: {res.id} ({obs_reason})",
+                    })
+                continue
+
+            raw_obj = observed["raw"]
+            if self._official():
+                raw_props = raw_obj.get("properties") if isinstance(raw_obj.get("properties"), dict) else {}
+                if is_in_progress_provisioning(raw_props.get("provisioningState")):
+                    prov = str(raw_props.get("provisioningState") or "Unknown")
+                    res_name = str(raw_obj.get("name") or res.id.rsplit("/", 1)[-1])
+                    err_msg = f"Official backup requires a stable non-mutating resource ({res_name}: provisioningState={prov})"
+                    if is_requested_root:
+                        failed_root_keys.add(ckey)
+                    else:
+                        skipped_related_ids.add(ckey)
+                    pre_capture_failures.append({"id": res.id, "error": err_msg})
+                    continue
+
+            root_tags = raw_obj.get("tags") if isinstance(raw_obj.get("tags"), dict) else {}
+            seed_item: JsonObject = {
+                **raw_obj,
+                "tags": root_tags,
+                "ownershipParent": ownership_parent(res.id) or "",
+            }
+            expanded = self.console.expand_contained_children([seed_item], limit=50)
+            if not any(str(item["id"]).lower() == ckey for item in expanded):
+                if is_requested_root:
+                    failed_root_keys.add(ckey)
+                else:
+                    skipped_related_ids.add(ckey)
+                pre_capture_failures.append({
+                    "id": res.id,
+                    "error": f"Selected resource is not in the verified backup/inventory: {res.id} (missing)",
+                })
+                continue
+
+            added_envelopes: list[JsonObject] = []
+            for item_raw in expanded:
+                ikey = str(item_raw["id"]).lower()
+                if ikey in raw_by_id:
+                    continue
+                if len(raw_by_id) >= 50:
+                    raise BackupError("Expanded bundle exceeds 50 resources")
+                if ikey == ckey:
+                    raw_by_id[ckey] = item_raw
+                    env_obj: JsonObject = {
+                        "resourceId": res.id,
+                        "resourceType": res.type,
+                        "captureApiVersion": observed["apiVersion"],
+                        "raw": raw_obj,
+                        "metadata": {
+                            "tags": item_raw.get("tags", {}),
+                            "ownershipParent": item_raw.get("ownershipParent", ""),
+                        },
+                    }
+                    envelopes.append(env_obj)
+                    added_envelopes.append(env_obj)
+                    if is_requested_root:
+                        valid_roots.append(res.id)
+                else:
+                    child_res = self.config.read_resource(item_raw["id"])
+                    child_obs = self.console.observe(
+                        child_res,
+                        self.console._effective_api(child_res.type),
+                        require_ownership=self.config.inventory_scope == "lab",
+                    )
+                    if child_obs["status"] != "present":
+                        if not self._official():
+                            raise BackupError(f"{item_raw.get('name', child_res.id)}: current inventory is unconfirmed")
+                        continue
+                    raw_by_id[ikey] = item_raw
+                    child_env: JsonObject = {
+                        "resourceId": child_res.id,
+                        "resourceType": child_res.type,
+                        "captureApiVersion": child_obs["apiVersion"],
+                        "raw": child_obs["raw"],
+                        "metadata": {
+                            "tags": item_raw.get("tags", {}),
+                            "ownershipParent": item_raw.get("ownershipParent", ""),
+                        },
+                    }
+                    envelopes.append(child_env)
+                    added_envelopes.append(child_env)
+
+            profile = next((entry for entry in CATALOG["resources"] if entry["type"] == res.type.lower()), None)
+            for env_item in added_envelopes:
+                for ref in references(env_item["raw"]):
+                    ref_id = str(ref["id"])
+                    rkey = ref_id.lower()
+                    if not rkey.startswith(own_sub_prefix) or rkey == ckey or rkey.startswith(ckey + "/"):
+                        continue
+                    ref_kind = related_kind(ref_id)
+                    eligible = (
+                        ref_kind in profile["relatedTypes"]
+                        if profile is not None
+                        else (ref_kind in SUPPORTED_TYPES and ownership_parent(ref_id) is None)
+                    )
+                    if not eligible:
+                        continue
+                    if not include_related or rkey in excluded_keys:
+                        skipped_related_ids.add(rkey)
+                    elif rkey not in raw_by_id and rkey not in skipped_related_ids and rkey not in failed_root_keys:
+                        queue.append(ref_id)
+
+        if not valid_roots:
+            raise BackupError(
+                str(pre_capture_failures[0]["error"])
+                if pre_capture_failures
+                else "Selected resource is not in the verified backup/inventory"
+            )
+
+        graph = topology(envelopes)
+        self._mark_profile(graph, envelopes)
+        return graph, valid_roots, raw_by_id, skipped_related_ids, pre_capture_failures
+
     def backup(self, job: JsonObject, payload: JsonObject) -> JsonObject:
-        keys(payload, {"resourceIds", "includeRelated", "excludedRelated"}, "bundle backup")
+        keys(payload, {"resourceIds", "includeRelated", "excludedRelated", "label", "origin"}, "bundle backup")
         resources = payload.get("resourceIds")
-        if not isinstance(resources, list) or not all(isinstance(value, str) for value in resources):
+        if not isinstance(resources, list) or not resources or not all(isinstance(value, str) for value in resources):
             raise BackupError("Bundle resource IDs are required")
+        label = payload.get("label", "")
+        if not isinstance(label, str) or len(label) > 120:
+            raise BackupError("Backup label must be at most 120 characters")
+        origin = payload.get("origin", "")
+        if not isinstance(origin, str) or origin not in {"", "status", "restore"}:
+            raise BackupError("Invalid bundle backup origin")
+        if origin:
+            job["origin"] = origin
         for resource_id in resources:
             self.config.read_resource(resource_id)
         related = payload.get("includeRelated", True)
         if not isinstance(related, bool):
             raise BackupError("includeRelated must be boolean")
         excluded = self._excluded_related(payload)
-        inventory = {str(raw["id"]).lower(): raw for raw in self.console.inventory()}
-        graph = self._inventory_graph()
-        definition = bundle_definition(graph, resources, include_related=related, exclude_related=excluded)
+        graph, valid_roots, inventory, skipped_related_ids, pre_capture_failures = self._targeted_backup_state(
+            resources, include_related=related, exclude_related=excluded,
+        )
+        definition = bundle_definition(
+            graph, valid_roots, include_related=related, exclude_related=excluded, require_restorable=False,
+        )
         selected = [self.config.read_resource(identifier) for identifier in definition["resourceIds"]]
         job["backupResourceIds"] = [resource.id for resource in selected]
         run_id = new_run_id()
         events = self.console.events(run_id, job["id"])
         job.update({"phase": "capturing", "runId": run_id})
         capture = self.config.capture
-        capture = replace(capture, resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
-                          api_versions={**PROFILE_APIS, **capture.api_versions, **active_learned_api_versions()})
+        merged_apis = {
+            **PROFILE_APIS,
+            **capture.api_versions,
+            **active_learned_api_versions(),
+            **self.console._runtime_api_overrides,
+        }
+        capture = replace(
+            capture,
+            resource_groups=tuple(sorted({resource.group.lower() for resource in selected})),
+            api_versions=merged_apis,
+        )
         selection = {"scope": self.config.read_scope, "scopeIds": definition["resourceIds"],
                      "types": sorted({resource.type for resource in selected}), "tags": []}
-        result = Backup(
-            capture, self.console.arm, self.console.archive, events,
-            catalog=self.console.catalog,
-            inventory_scope=self.config.inventory_scope,
-            lab_id=self.config.lab_id,
-        ).run(
-            run_id, inventory=selected, inventory_source="verified allowed-scope bundle inventory",
-            selection=selection, bundle=definition,
-            resource_metadata={resource.id.lower(): {"tags": inventory[resource.id.lower()].get("tags", {}),
-                                                     "ownershipParent": inventory[resource.id.lower()].get("ownershipParent", "")}
-                               for resource in selected},
-            allow_partial=True,
-            required_any_ids={r.lower() for r in resources},
-        )
+        with learned_evolution_scope(api_versions=self.console._runtime_api_overrides):
+            result = Backup(
+                capture, self.console.arm, self.console.archive, events,
+                catalog=self.console.catalog,
+                inventory_scope=self.config.inventory_scope,
+                lab_id=self.config.lab_id,
+            ).run(
+                run_id, inventory=selected, inventory_source="verified allowed-scope bundle inventory",
+                selection=selection, bundle=definition,
+                resource_metadata={
+                    resource.id.lower(): {
+                        "tags": inventory[resource.id.lower()].get("tags", {}),
+                        "ownershipParent": inventory[resource.id.lower()].get("ownershipParent", ""),
+                    }
+                    for resource in selected
+                },
+                verify_capture=(
+                    (lambda env, cids: verify_official_capture(env, cids, skipped_related_ids=skipped_related_ids))
+                    if self._official() else None
+                ),
+                label=label,
+                allow_partial=True,
+                required_any_ids={r.lower() for r in valid_roots},
+                extra_failures=pre_capture_failures,
+            )
         cap_failures = list(result.get("captureFailures") or [])
         disc_failures = list(result.get("discoveryFailures") or [])
         if cap_failures:
@@ -190,6 +407,7 @@ class BundleConsole:
             "capturedCount": result["capturedCount"],
             "failedCount": len(cap_failures),
             "captureFailures": cap_failures[:25],
+            "label": label,
             "bundle": definition,
         }
 

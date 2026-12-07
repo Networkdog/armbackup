@@ -1035,14 +1035,25 @@ def test_http_cached_state_returns_while_one_shared_refresh_is_blocked(live_url)
 def test_scheduled_reads_and_fresh_query_never_collect_or_enumerate_archives(console):
     console.initial_state(fresh=True)
     console.snapshot_only = True
+    original_request = console.views.request
+    original_names = console.archive.names
+    original_arm = console.arm.request
     console.views.request = Mock(side_effect=AssertionError("Reader must not collect"))
     console.archive.names = Mock(side_effect=AssertionError("Reader must not enumerate"))
     console.arm.request = Mock(side_effect=AssertionError("Reader must not query ARM"))
     state = console.initial_state(fresh=True)
     assert state["workspace"]["collectionMode"] == "scheduled-collector"
     assert state["materializedView"]["requiresLiveRefresh"] is False
-    with pytest.raises(BackupError, match="background collector"):
-        console.refresh_state(force=True)
+
+    # Explicit user refresh (force=True) immediately collects live resources & backups
+    console.views.request = original_request
+    console.archive.names = original_names
+    console.arm.request = original_arm
+    console.verify_connection = Mock()
+    started = console.refresh_state(force=True)
+    refreshed = console.views.wait(started["id"])
+    assert refreshed["collection"]["status"] == "Succeeded"
+    assert refreshed["materializedView"]["requiresLiveRefresh"] is False
 
 
 def test_scheduled_no_view_returns_pending_without_starting_first_collection(console):
@@ -1138,19 +1149,76 @@ def test_snapshot_connection_initializes_storage_but_does_not_preflight_arm(cons
             reader.close()
 
 
-def test_scheduled_http_state_is_storage_only_even_for_fresh_and_refresh_post_is_rejected(live_url):
+def test_scheduled_http_passive_state_is_storage_only_while_explicit_refresh_and_save_backup_update_immediately(live_url):
     url, server = live_url
     console = server.console
     console.initial_state(fresh=True)
     console.snapshot_only = True
+    console.verify_connection = Mock()
+    original_request = console.views.request
     console.views.request = Mock(side_effect=AssertionError("HTTP read must not collect"))
     headers = {"X-Console-Token": server.session_token}
     response = requests.get(url + "/api/state?fresh=1", headers=headers, timeout=2)
     assert response.status_code == 200
     assert response.json()["workspace"]["collectionMode"] == "scheduled-collector"
-    refresh = requests.post(url + "/api/state/refresh", json={}, headers=headers, timeout=2)
-    assert refresh.status_code == 400
-    assert "background collector" in refresh.json()["error"]
+
+    # 1. Explicit POST /api/state/refresh immediately reads live Azure & backup list even in scheduled-collector mode
+    console.views.request = original_request
+    extra_id = RID + "-added-live"
+    console.arm.resources[extra_id.lower()] = {
+        **copy.deepcopy(console.arm.resources[RID.lower()]),
+        "id": extra_id,
+        "name": "nsg-unit-added-live",
+    }
+    refresh = requests.post(url + "/api/state/refresh", json={"force": True}, headers=headers, timeout=5)
+    assert refresh.status_code in {200, 202}
+    ref_body = refresh.json()
+    if ref_body["status"] == "Running":
+        wait_for(
+            lambda: requests.get(f"{url}/api/state/refresh?id={ref_body['id']}", headers=headers, timeout=2).json()["status"] == "Succeeded",
+            "Explicit refresh did not complete",
+        )
+        ref_body = requests.get(f"{url}/api/state/refresh?id={ref_body['id']}", headers=headers, timeout=2).json()
+    assert ref_body["status"] == "Succeeded"
+    assert any(item["id"].lower() == extra_id.lower() for item in ref_body["state"]["resources"])
+
+    # 2. Save-and-backup (POST /api/backup with policy) wakes SnapshotScheduler after future completion
+    #    and supports immediate POST /api/state/refresh so /api/state reflects the new backup right away.
+    scheduler = SnapshotScheduler(console, interval=300)
+    console.on_state_change = scheduler.wake
+    scheduler.start()
+    try:
+        wait_for(lambda: scheduler.snapshot().get("state") == "Succeeded", "initial scheduler run")
+        before_runs = {run["id"] for run in requests.get(url + "/api/state", headers=headers, timeout=2).json()["runs"]}
+        submitted = requests.post(
+            url + "/api/backup",
+            json={"policy": {"scopeIds": ["resource-group"], "types": [NSG], "tags": []}, "label": "save-and-backup-live"},
+            headers=headers,
+            timeout=5,
+        )
+        assert submitted.status_code == 202
+        job_id = submitted.json()["id"]
+        wait_for(
+            lambda: requests.get(f"{url}/api/jobs/{job_id}", headers=headers, timeout=2).json()["status"] in {"Succeeded", "Failed"},
+            "save-backup job did not finish",
+        )
+        finished_job = requests.get(f"{url}/api/jobs/{job_id}", headers=headers, timeout=2).json()
+        assert finished_job["status"] == "Succeeded"
+        new_run_id = finished_job["result"]["runId"]
+        assert new_run_id not in before_runs
+
+        # Explicit post-backup refresh (called by save-backup in live-app.mjs) shares StateRefresher with SnapshotScheduler
+        post_ref = requests.post(url + "/api/state/refresh", json={"force": True}, headers=headers, timeout=5).json()
+        if post_ref["status"] == "Running":
+            wait_for(
+                lambda: requests.get(f"{url}/api/state/refresh?id={post_ref['id']}", headers=headers, timeout=2).json()["status"] == "Succeeded",
+                "post-backup refresh did not finish",
+            )
+        immediate_state = requests.get(url + "/api/state", headers=headers, timeout=2).json()
+        assert any(run["id"] == new_run_id for run in immediate_state["runs"])
+        assert any(snap["sourceRunId"] == new_run_id for snap in immediate_state["latestView"]["snapshots"])
+    finally:
+        scheduler.close()
 
 
 def wait_for(predicate, message, timeout=30):

@@ -242,3 +242,46 @@ test("changed views restore page and table scroll and the matching focused contr
   assert.equal(windowTop, 350);
   assert.equal(focused, true);
 });
+
+test("status refresh button is named 새로고침 and forces an immediate live refresh even in scheduled-collector mode", async () => {
+  const statusHeadingSrc = functionSource("function statusHeadingHtml()", "function summaryCardsHtml()");
+  assert.doesNotMatch(statusHeadingSrc, /저장본 새로고침|현재 조회/);
+  assert.match(statusHeadingSrc, /button\("refresh",\s*"새로고침"/);
+
+  const h = harness(), c = h.context;
+  const workspace = { scope: "/subscription", collectionMode: "scheduled-collector" };
+  c.session = { workspace };
+  let liveRefreshCalls = 0;
+  c.api.state = async () => ({
+    ...state(false),
+    workspace,
+    observedAt: "2026-12-03T10:00:00Z",
+    collection: { status: "Succeeded" },
+    materializedView: { cached: true, requiresLiveRefresh: false, maxAgeSeconds: 900 },
+  });
+  c.api.refreshState = async (force) => {
+    assert.equal(force, true);
+    liveRefreshCalls++;
+    return {
+      ...state(false),
+      workspace,
+      observedAt: "2026-12-03T10:05:00Z",
+      collection: { status: "Succeeded" },
+      materializedView: { cached: false, requiresLiveRefresh: false, maxAgeSeconds: 900 },
+    };
+  };
+
+  // Initial load uses cached state without starting collector
+  await c.refresh("", false);
+  assert.equal(liveRefreshCalls, 0);
+  assert.equal(c.renders, 1);
+
+  // Explicit click on 새로고침 (force=true, background=false) forces live refresh, clears historyCache, and re-renders immediately
+  c.historyCache = { records: [{ id: "old" }] };
+  await c.refresh(c.ui.runId, true, true, false);
+  assert.equal(liveRefreshCalls, 1);
+  assert.equal(c.historyCache, null);
+  assert.equal(c.renders, 2);
+  assert.equal(c.state.observedAt, "2026-12-03T10:05:00Z");
+});
+

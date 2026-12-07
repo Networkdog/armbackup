@@ -3,19 +3,10 @@ from __future__ import annotations
 import argparse
 import logging
 import threading
-import uuid
 from pathlib import Path
 
-from azure.core.exceptions import AzureError
-
 from armbackup.console import ConsoleConfig, LiveConsole
-from armbackup.contracts import (
-    BackupError,
-    JsonObject,
-    encode_json,
-    safe_error_diagnostics,
-    utc_now,
-)
+from armbackup.contracts import JsonObject, encode_json, utc_now
 from armbackup.state_view import FRESH_SECONDS
 
 LOGGER = logging.getLogger(__name__)
@@ -23,32 +14,7 @@ BUSY_RETRY_SECONDS = 15.0
 
 
 def collect_once(console: LiveConsole) -> JsonObject:
-    console.bootstrap_storage()
-    view = console.state_view()
-    record = {"id": str(uuid.uuid4()), "status": "Running", "startedAt": utc_now()}
-    view.record_collection(record)
-    try:
-        console.verify_connection()
-        state = console.views.wait(console.views.request(force=True))
-    except Exception as exc:
-        LOGGER.exception("Snapshot collection failed; preserving the last published view")
-        if isinstance(exc, BackupError):
-            message = str(exc)
-        elif isinstance(exc, (AzureError, OSError, ValueError)):
-            message = type(exc).__name__
-        else:
-            message = "Unexpected collector error; inspect the App Service log"
-        view.record_collection({
-            **record, "status": "Failed", "finishedAt": utc_now(),
-            "error": message, "errorCode": type(exc).__name__,
-            "diagnostics": safe_error_diagnostics(exc, operation="scheduled-collection"),
-        })
-        raise
-    view.record_collection({
-        **record, "status": "Succeeded", "finishedAt": utc_now(),
-        "observedAt": state["observedAt"], "sha256": state["materializedView"]["sha256"],
-    })
-    return state
+    return console.views.wait(console.views.request(force=True))
 
 
 class SnapshotScheduler:

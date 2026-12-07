@@ -10,6 +10,8 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
+from azure.core.exceptions import AzureError
+
 from armbackup.contracts import (
     BackupError,
     BrowseArchive,
@@ -309,8 +311,17 @@ class StateView:
 
 
 class StateRefresher:
-    def __init__(self, view: Callable[[], StateView], loader: Callable[[], JsonObject]) -> None:
+    def __init__(
+        self,
+        view: Callable[[], StateView],
+        loader: Callable[[], JsonObject],
+        *,
+        bootstrap: Callable[[], object] | None = None,
+        verify: Callable[[], None] | None = None,
+        track_collection: Callable[[], bool] | None = None,
+    ) -> None:
         self.view, self.loader = view, loader
+        self.bootstrap, self.verify, self.track_collection = bootstrap, verify, track_collection
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="armbackup-state")
         self.lock = threading.Lock()
         self.future: Future[JsonObject] | None = None
@@ -322,6 +333,14 @@ class StateRefresher:
         self.failed_at = 0.0
         self.stop = threading.Event()
         self.thread: threading.Thread | None = None
+
+    def is_fresh(self, max_age: float = float(FRESH_SECONDS)) -> bool:
+        with self.lock:
+            return (
+                self.result is not None
+                and self.completed_revision == self.revision
+                and (time.monotonic() - self.completed_at) < max_age
+            )
 
     def request(self, *, force: bool = False) -> str:
         view = self.view()
@@ -346,7 +365,20 @@ class StateRefresher:
             return identifier
 
     def _collect(self, view: StateView) -> JsonObject:
+        tracked = bool(self.track_collection and self.track_collection())
+        col_record: JsonObject | None = None
         try:
+            if tracked:
+                if self.bootstrap is not None:
+                    self.bootstrap()
+                col_record = {
+                    "id": str(self.record.get("id") or uuid.uuid4()),
+                    "status": "Running",
+                    "startedAt": utc_now(),
+                }
+                view.record_collection(col_record)
+                if self.verify is not None:
+                    self.verify()
             last_reason = "State inputs changed during collection"
             for _ in range(3):
                 with self.lock:
@@ -360,8 +392,37 @@ class StateRefresher:
                 if self.view().key != view.key:
                     raise BackupError("Configuration changed during state collection")
                 with self.lock:
-                    if revision != self.revision or not state["materializedView"]["persisted"]:
+                    stale_attempt = revision != self.revision or not state["materializedView"]["persisted"]
+                    if stale_attempt:
                         last_reason = state["materializedView"].get("reason", "State inputs changed during collection")
+                        continue
+                if tracked and col_record is not None:
+                    finished_col: JsonObject = {
+                        **col_record,
+                        "status": "Succeeded",
+                        "finishedAt": utc_now(),
+                        "observedAt": state["observedAt"],
+                        "sha256": state["materializedView"]["sha256"],
+                    }
+                    view.record_collection(finished_col)
+                    state = {
+                        **state,
+                        "collection": {
+                            **finished_col,
+                            "schemaVersion": 1,
+                            "scope": view.scope,
+                            "identity": view.identity,
+                        },
+                        "materializedView": {
+                            **state["materializedView"],
+                            "expired": False,
+                            "requiresLiveRefresh": False,
+                            "maxAgeSeconds": SNAPSHOT_MAX_AGE_SECONDS,
+                        },
+                    }
+                with self.lock:
+                    if revision != self.revision:
+                        last_reason = "State inputs changed during collection"
                         continue
                     self.result = state
                     self.completed_at = time.monotonic()
@@ -371,7 +432,24 @@ class StateRefresher:
             raise BackupError(f"State view rebuild exhausted retries: {last_reason}")
         except Exception as exc:
             LOGGER.exception("State view background refresh failed")
-            safe_msg = str(exc) if isinstance(exc, BackupError) else type(exc).__name__
+            if isinstance(exc, BackupError):
+                safe_msg = str(exc)
+            elif isinstance(exc, (AzureError, OSError, ValueError)):
+                safe_msg = type(exc).__name__
+            else:
+                safe_msg = "Unexpected collector error; inspect the App Service log"
+            if tracked and col_record is not None:
+                try:
+                    view.record_collection({
+                        **col_record,
+                        "status": "Failed",
+                        "finishedAt": utc_now(),
+                        "error": safe_msg,
+                        "errorCode": type(exc).__name__,
+                        "diagnostics": safe_error_diagnostics(exc, operation="scheduled-collection"),
+                    })
+                except Exception:
+                    LOGGER.exception("Could not record failed collection status")
             with self.lock:
                 self.failed_at = time.monotonic()
                 self.record.update({

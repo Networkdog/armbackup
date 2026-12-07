@@ -490,7 +490,13 @@ class LiveConsole:
             api_resolver=self.api_resolver,
             reasoner=agent_reasoner,
         )
-        self.views = StateRefresher(self.state_view, self.collect_state)
+        self.views = StateRefresher(
+            self.state_view,
+            self.collect_state,
+            bootstrap=lambda: self.bootstrap_storage(),
+            verify=lambda: self.verify_connection(),
+            track_collection=lambda: self.snapshot_only,
+        )
 
     def _effective_api(self, resource_type: str) -> str:
         kind = resource_type.lower()
@@ -712,6 +718,12 @@ class LiveConsole:
             if resource.type != str(raw.get("type", "")).lower():
                 raise BackupError("Resource ID and reported type differ")
             result.append(raw)
+        return self.expand_contained_children(result, limit=limit)
+
+    def expand_contained_children(self, items: list[JsonObject], *, limit: int | None = None) -> list[JsonObject]:
+        if limit is None:
+            limit = 5000 if self.config.inventory_scope == "subscription" else 500
+        result = list(items)
         roots = [raw for raw in result if str(raw["type"]).lower() == AFD]
         seen = {str(raw["id"]).lower() for raw in result}
 
@@ -1170,6 +1182,9 @@ class LiveConsole:
 
         loaded_v1_runs: dict[str, JsonObject] = {}
         effective_candidates: list[tuple[str, str, JsonObject | None]] = []
+        overflow_latest_v2: dict[str, tuple[JsonObject, JsonObject]] = {}
+        overflow_valid_v2_runs: list[JsonObject] = []
+        has_overflow_v1 = False
         for run_id, source_kind, cat_item in combined_candidates[:30]:
             if source_kind == "v2" and cat_item is not None:
                 if cat_item.get("status") == "IntegrityError":
@@ -1227,6 +1242,42 @@ class LiveConsole:
                         envelope_created = resource_created_at(raw)
                         if envelope_created:
                             existing["createdTime"] = envelope_created
+
+        # Preserve per-resource latestView snapshots and backup health even when >30 single-item
+        # backups push earlier full/partial v2 runs outside the 30-run DTO window.
+        for run_id, source_kind, cat_item in combined_candidates[30:]:
+            if source_kind != "v2" or cat_item is None:
+                has_overflow_v1 = True
+                continue
+            if cat_item.get("status") == "IntegrityError":
+                continue
+            invalid_overflow = False
+            for res_item in cat_item.get("resources", []):
+                try:
+                    self.config.read_resource(str(res_item["resourceId"]))
+                except BackupError:
+                    invalid_overflow = True
+                    break
+            if invalid_overflow:
+                continue
+            if cat_item.get("kind") != "safety":
+                overflow_valid_v2_runs.append(cat_item)
+            if not cat_item.get("verified") or cat_item.get("kind") == "safety":
+                continue
+            for res_item in cat_item.get("resources", []):
+                rid_key = str(res_item["resourceId"]).lower()
+                overflow_latest_v2.setdefault(rid_key, (cat_item, res_item))
+                synthetic_raw_overflow: JsonObject = {
+                    "id": res_item["resourceId"],
+                    "name": res_item["name"],
+                    "type": res_item["resourceType"],
+                    "location": res_item.get("location", ""),
+                    "tags": dict(res_item.get("tags") or {}),
+                    **({"createdTime": res_item["createdAt"]} if res_item.get("createdAt") else {}),
+                }
+                existing_overflow = resources.setdefault(rid_key, synthetic_raw_overflow)
+                if not resource_created_at(existing_overflow) and res_item.get("createdAt"):
+                    existing_overflow["createdTime"] = res_item["createdAt"]
 
         observations: dict[str, JsonObject] = {}
 
@@ -1538,6 +1589,125 @@ class LiveConsole:
                 if key not in latest_sources:
                     latest_sources[key] = {**snapshot, "sourceRunId": run["id"],
                                            "sourceLabel": run["label"], "sourceKind": run["kind"]}
+        for rid_key, (cat_item, res_item) in overflow_latest_v2.items():
+            if rid_key in latest_sources or rid_key not in observations:
+                continue
+            run_id = str(cat_item["runId"])
+            label = str(cat_item.get("label") or "")
+            label_name = f"console/labels/{run_id}.json"
+            if not label and label_name in label_names:
+                label = json_document(self.archive.get(label_name), "backup label").get("label", "")
+                if not isinstance(label, str) or len(label) > 120:
+                    raise BackupError("Stored backup label is invalid")
+            kind = str(res_item["resourceType"]).lower()
+            live_cfg_body, live_cfg_sha, _, live_settled = live_configs.get(
+                rid_key, (None, "", [], False),
+            )
+            obs = observations[rid_key]
+            blocked_reason = str(res_item.get("blockedReason") or "")
+            if not blocked_reason:
+                try:
+                    self.config.resource(str(res_item["resourceId"]))
+                except BackupError as exc:
+                    blocked_reason = str(exc)
+            cap_api = str(res_item.get("captureApiVersion") or "")
+            obs_api = str(obs.get("apiVersion") or "")
+            if (
+                bool(res_item.get("validConfig"))
+                and not is_in_progress_provisioning(res_item.get("provisioningState"))
+                and live_cfg_body is not None
+                and live_settled
+                and res_item.get("configSha256")
+                and res_item.get("configSha256") == live_cfg_sha
+            ):
+                body = deepcopy(live_cfg_body)
+                api_changed = bool(cap_api and obs_api and cap_api != obs_api)
+                overflow_cmp: JsonObject = {
+                    "diffs": [],
+                    "truncated": False,
+                    "profile": "network-v1",
+                    "status": "same",
+                    "reason": (
+                        f"비교 범위 내 동일 · API {cap_api} → {obs_api} 정규화 비교"
+                        if api_changed else "비교 범위 내 동일"
+                    ),
+                    **({"apiVersionChanged": True} if api_changed else {}),
+                }
+            else:
+                try:
+                    env_sha = str(res_item.get("envelopeSha256") or "")
+                    envelope = chunk_env_cache.get(env_sha) if env_sha else None
+                    if envelope is None:
+                        envelope = read_pack_chunk(
+                            self.archive,
+                            str(cat_item["packBlob"]),
+                            offset=int(res_item["offset"]),
+                            length=int(res_item["length"]),
+                            compressed_sha256=str(res_item["compressedSha256"]),
+                            envelope_sha256=env_sha,
+                            expected_resource_id=str(res_item["resourceId"]),
+                            expected_resource_type=kind,
+                        )
+                        if env_sha:
+                            chunk_env_cache[env_sha] = envelope
+                except BackupError as exc:
+                    warnings.append(f"Backup {run_id}: {exc}")
+                    continue
+                overflow_cmp = compare(envelope, obs, kind, complete=True)
+                try:
+                    body = configuration(envelope["raw"], kind)
+                except BackupError:
+                    body = {}
+            latest_sources[rid_key] = {
+                "resourceId": res_item["resourceId"],
+                "apiVersion": res_item["captureApiVersion"],
+                "complete": True,
+                "capturedAt": res_item["capturedAt"],
+                "raw": body,
+                "comparison": overflow_cmp,
+                "restoreSupported": not blocked_reason,
+                "blockedReason": blocked_reason,
+                "omittedCount": int(res_item.get("omittedCount") or 0),
+                "sourceRunId": run_id,
+                "sourceLabel": label,
+                "sourceKind": cat_item.get("kind", "manual"),
+            }
+
+        resource_backup_summary: dict[str, JsonObject] = {}
+        for overflow_cat in overflow_valid_v2_runs:
+            ov_run_id = str(overflow_cat["runId"])
+            ov_run_at = str(overflow_cat.get("capturedAt") or "")
+            ov_verified = bool(overflow_cat.get("verified"))
+            ov_status = "Captured" if ov_verified else (
+                str(overflow_cat.get("status") or "Incomplete")
+                if str(overflow_cat.get("status") or "") != "Captured" else "Unverified"
+            )
+            ov_snaps = {
+                str(item["resourceId"]).lower(): item
+                for item in overflow_cat.get("resources", [])
+                if isinstance(item, dict) and isinstance(item.get("resourceId"), str)
+            }
+            ov_attempts = {
+                str(item["resourceId"]).lower(): str(item.get("status") or "")
+                for item in overflow_cat.get("resourceAttempts", [])
+                if isinstance(item, dict) and isinstance(item.get("resourceId"), str)
+            }
+            for rid_key in set(ov_snaps) | set(ov_attempts):
+                entry = resource_backup_summary.setdefault(rid_key, {
+                    "lastSuccessAt": "",
+                    "lastAttemptAt": "",
+                    "lastAttemptStatus": "",
+                    "lastRunStatus": "",
+                    "runId": "",
+                })
+                if not entry["lastAttemptAt"]:
+                    entry["lastAttemptAt"] = ov_run_at
+                    entry["lastAttemptStatus"] = ov_attempts.get(rid_key, "Captured" if rid_key in ov_snaps else "")
+                    entry["lastRunStatus"] = ov_status
+                    entry["runId"] = ov_run_id
+                if not entry["lastSuccessAt"] and ov_status == "Captured" and rid_key in ov_snaps:
+                    entry["lastSuccessAt"] = str(ov_snaps[rid_key].get("capturedAt") or ov_run_at)
+
         latest_view: JsonObject = {
             "id": "latest", "kind": "latest", "label": "리소스별 최신 검증된 일반 백업",
             "capturedAt": "", "status": "VerifiedSources", "absences": [],
@@ -1573,6 +1743,8 @@ class LiveConsole:
             ],
             "runs": dto_runs, "current": dto_current, "warnings": warnings, "journal": journal,
             "latestView": latest_view,
+            "resourceBackupSummary": resource_backup_summary,
+            "catalogComplete": not has_overflow_v1,
             "activeOperations": [self.job(identifier) for identifier in active_ids],
             "activityStatus": activity_status, "totalRuns": total_run_count,
             "historyLimited": total_run_count > 30, "logSource": "Log Analytics",
@@ -1664,8 +1836,6 @@ class LiveConsole:
         return {**cached, "activeOperations": active_ops, "workspace": self.public_context(), "collection": collection}
 
     def refresh_state(self, *, force: bool = False) -> JsonObject:
-        if self.snapshot_only:
-            raise BackupError("The background collector owns collection; reload /api/state for the saved snapshot")
         return self.views.status(self.views.request(force=force))
 
     def public_context(self) -> JsonObject:
@@ -2528,8 +2698,10 @@ class LiveConsole:
                 job["savePolicy"] = True
             self.archive.put(f"console/jobs/{identifier}/requested.json", encode_json(job))
             self.jobs[identifier] = job
-            self.futures[identifier] = self.executor.submit(self._run_job, job, action, payload)
+            future = self.executor.submit(self._run_job, job, action, payload)
+            self.futures[identifier] = future
             self.views.mark_dirty()
+            future.add_done_callback(lambda _f: self.on_state_change())
             return deepcopy(job)
 
     def _run_job(self, job: JsonObject, action: str, payload: JsonObject) -> None:
@@ -2589,7 +2761,6 @@ class LiveConsole:
                 persisted = encode_json(dict(job))
             self.archive.put(f"console/jobs/{job['id']}/finished.json", persisted)
             self.views.invalidate()
-            self.on_state_change()
 
     def operation_running(self) -> bool:
         with self.jobs_lock:

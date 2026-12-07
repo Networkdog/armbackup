@@ -33,7 +33,7 @@ import {
 } from "./restore-target.mjs";
 import { openPolicyScopePicker, openResourcePicker, pickerTriggerHtml } from "./resource-picker.mjs";
 import {
-  LiveClient, ConsoleError, rowsFor, initialRun, restoreAvailability,
+  LiveClient, ConsoleError, rowsFor, initialRun, restoreAvailability, immediateBackupAvailability,
   currentOnly, readableJob, jobFailureError,
   stateContentChanged, snapshotHealth,
 } from "./live-client.mjs";
@@ -54,7 +54,7 @@ const narrowScreen = window.matchMedia("(max-width: 59.375em)");
 initSidebarCollapse();
 initActionTooltips(document);
 const pages = { settings: "백업 대상", status: "백업 현황", restore: "복원·복제", logs: "로그", storage: "저장소", admin: "관리" };
-const kinds = { manual: "수동 백업", safety: "복원 전 안전 백업", scheduled: "일일 백업", bundle: "묶음 백업" };
+const kinds = { manual: "수동 백업", safety: "복원 전 안전 백업", scheduled: "일일 백업", bundle: "개별·묶음 백업" };
 const JOB_STATES = { Queued: "대기", Running: "진행 중", Succeeded: "완료", Failed: "실패" };
 let state;
 let session;
@@ -301,37 +301,69 @@ function syncViewStatus() {
   });
   $$("[data-action='refresh']").forEach((control) => { control.disabled = ui.busy || ui.loading || ui.viewRefreshing; });
   const restore = $("[data-action='start-restore']");
-  if (restore && state) {
+  const backupBtn = $("[data-action='backup-selected']");
+  if ((restore || backupBtn) && state) {
     const row = selectedRow();
     const availability = row ? restoreAvailability(state, row) : { allowed: false, cloneAllowed: false };
     const canStart = Boolean(availability.allowed || availability.cloneAllowed) && !ui.busy;
+    const backupAvail = typeof immediateBackupAvailability === "function"
+      ? immediateBackupAvailability(state, row, { busy: ui.busy, stale: ui.stale })
+      : { allowed: Boolean(row && row.observation?.status === "present" && !ui.busy && !ui.stale), reason: !row ? "즉시 백업할 항목을 먼저 선택해 주세요." : "" };
     const hintText = !row ? ""
-      : ui.busy ? "진행 중인 작업이 끝난 뒤 복원·복제를 시작할 수 있습니다."
-        : !availability.allowed && availability.cloneAllowed ? `${availability.reason} 복원·복제 화면에서 백업 확인 및 복제를 진행할 수 있습니다.`
-          : ui.stale && availability.allowed ? "최신 ARM 상태 확인 전입니다. 복원·복제 화면에서 최신 상태를 재확인한 뒤 적용합니다."
-            : availability.reason;
-    restore.disabled = false;
-    const tooltipText = !canStart ? (hintText || "복원할 백업 항목을 먼저 선택해 주세요.")
-      : (!availability.allowed || ui.stale) ? hintText : "";
-    if (canStart) {
-      restore.removeAttribute?.("aria-disabled");
-      delete restore.ariaDisabled;
-    } else {
-      restore.setAttribute?.("aria-disabled", "true");
-      restore.ariaDisabled = "true";
+      : ui.busy ? "진행 중인 작업이 끝난 뒤 즉시 백업 또는 복원·복제를 시작할 수 있습니다."
+        : row.snapshot?.viewOnly && backupAvail.allowed ? "보관된 검증 백업이 없습니다. ‘선택 리소스 백업’으로 지금 백업할 수 있습니다."
+          : !availability.allowed && availability.cloneAllowed ? `${availability.reason} 복원·복제 화면에서 백업 확인 및 복제를 진행할 수 있습니다.`
+            : ui.stale && availability.allowed ? "최신 ARM 상태 확인 전입니다. 복원·복제 화면에서 최신 상태를 재확인한 뒤 적용합니다."
+              : availability.reason;
+    if (backupBtn) {
+      backupBtn.disabled = false;
+      if (backupAvail.allowed) {
+        backupBtn.removeAttribute?.("aria-disabled");
+        delete backupBtn.ariaDisabled;
+      } else {
+        backupBtn.setAttribute?.("aria-disabled", "true");
+        backupBtn.ariaDisabled = "true";
+      }
+      if (backupAvail.reason) {
+        backupBtn.setAttribute?.("data-tooltip", backupAvail.reason);
+        if (backupBtn.dataset) backupBtn.dataset.tooltip = backupAvail.reason;
+      } else {
+        backupBtn.removeAttribute?.("data-tooltip");
+        if (backupBtn.dataset) delete backupBtn.dataset.tooltip;
+      }
+      if (backupBtn.removeAttribute) backupBtn.removeAttribute("title");
+      else backupBtn.title = "";
+      if (typeof syncTooltipTarget === "function") syncTooltipTarget(backupBtn);
     }
-    if (tooltipText) {
-      restore.setAttribute?.("data-tooltip", tooltipText);
-      if (restore.dataset) restore.dataset.tooltip = tooltipText;
-    } else {
-      restore.removeAttribute?.("data-tooltip");
-      if (restore.dataset) delete restore.dataset.tooltip;
+    if (restore) {
+      restore.disabled = false;
+      const restoreReason = !row ? "복원할 백업 항목을 먼저 선택해 주세요."
+        : ui.busy ? "진행 중인 작업이 끝난 뒤 복원·복제를 시작할 수 있습니다."
+          : !availability.allowed && availability.cloneAllowed ? `${availability.reason} 복원·복제 화면에서 백업 확인 및 복제를 진행할 수 있습니다.`
+            : ui.stale && availability.allowed ? "최신 ARM 상태 확인 전입니다. 복원·복제 화면에서 최신 상태를 재확인한 뒤 적용합니다."
+              : availability.reason;
+      const tooltipText = !canStart ? restoreReason
+        : (!availability.allowed || ui.stale) ? restoreReason : "";
+      if (canStart) {
+        restore.removeAttribute?.("aria-disabled");
+        delete restore.ariaDisabled;
+      } else {
+        restore.setAttribute?.("aria-disabled", "true");
+        restore.ariaDisabled = "true";
+      }
+      if (tooltipText) {
+        restore.setAttribute?.("data-tooltip", tooltipText);
+        if (restore.dataset) restore.dataset.tooltip = tooltipText;
+      } else {
+        restore.removeAttribute?.("data-tooltip");
+        if (restore.dataset) delete restore.dataset.tooltip;
+      }
+      if (restore.removeAttribute) restore.removeAttribute("title");
+      else restore.title = "";
+      if (typeof syncTooltipTarget === "function") syncTooltipTarget(restore);
     }
-    if (restore.removeAttribute) restore.removeAttribute("title");
-    else restore.title = "";
-    if (typeof syncTooltipTarget === "function") syncTooltipTarget(restore);
     const hintEl = $("#selection-hint");
-    if (hintEl) hintEl.innerHTML = row ? `<strong>${esc(row.resource.name)}</strong> 선택 · ${esc(hintText)}` : "복원할 리소스를 선택해 주세요.";
+    if (hintEl) hintEl.innerHTML = row ? `<strong>${esc(row.resource.name)}</strong> 선택 · ${esc(hintText)}` : "리소스를 선택해 즉시 백업하거나 복원·복제를 시작하세요.";
   }
   if (ui.restore) updateRestoreGate();
   if (bundlePanel && state) {
@@ -377,7 +409,7 @@ function renderBundleWorkbench(intent = ui.restore?.intent || "restore") {
   if (!slot) return;
   if (bundlePanel) { bundlePreferences = bundlePanel.snapshot(); bundlePanel.destroy(); bundlePanel = null; }
   const currentBundleJob = ["Queued", "Running"].includes(ui.job?.status)
-    && ["bundle-restore", "bundle-backup"].includes(ui.job?.action)
+    && (ui.job?.action === "bundle-restore" || (ui.job?.action === "bundle-backup" && ui.job?.origin !== "status"))
     ? ui.job
     : null;
   bundlePanel = new BundlePanel(slot, {
@@ -407,16 +439,27 @@ function notifyBundleJobCompleted(job) {
   if (!result) return;
   if (job.action === "bundle-backup") {
     const failedCount = Number(result.failedCount || 0);
+    const fromStatus = job.origin === "status";
+    const rootId = result.bundle?.rootResourceIds?.[0] || job.backupResourceIds?.[0] || "";
+    const rootName = job.targetResourceName
+      || state?.resources?.find((item) => item.id.toLowerCase() === rootId.toLowerCase())?.name
+      || rootId.split("/").at(-1)
+      || "선택 리소스";
+    const totalCaptured = Number(result.capturedCount || 0);
+    const companionCount = Math.max(0, totalCaptured - 1);
+    const statusSuccessMsg = companionCount > 0
+      ? `${rootName} 외 ${companionCount}개 포함·연관 형상을 ${archiveLabel()}에 즉시 백업했습니다 · ${result.runId}`
+      : `${rootName} 형상을 ${archiveLabel()}에 즉시 백업했습니다 · ${result.runId}`;
     notifier.notify({
       key: "bundle-done",
       level: failedCount > 0 ? "warning" : "success",
       message: failedCount > 0
-        ? `묶음 백업 부분 완료 (${result.capturedCount || 0}개 보관 · ${failedCount}개 제외) · ${result.runId}`
-        : `묶음 백업 완료 (${result.capturedCount || 0}개 리소스) · ${result.runId}`,
+        ? `${fromStatus ? `${rootName} 즉시 백업` : "묶음 백업"} 부분 완료 (${totalCaptured}개 보관 · ${failedCount}개 제외) · ${result.runId}`
+        : (fromStatus ? statusSuccessMsg : `묶음 백업 완료 (${totalCaptured}개 리소스) · ${result.runId}`),
       details: failedCount > 0 ? {
         kind: "backup-partial",
         job,
-        capturedCount: result.capturedCount || 0,
+        capturedCount: totalCaptured,
         failedCount,
         captureFailures: result.captureFailures || [],
         workspace: state?.workspace || null,
@@ -468,6 +511,7 @@ function notifyBundleJobCompleted(job) {
 }
 
 function applyBundleJobOutcomeToState(job) {
+  if (job.action === "bundle-backup" && job.origin === "status") return;
   const intent = job.operationMode === "clone" || job.result?.mode === "clone" ? "clone" : "restore";
   const primaryId = job.result?.primaryResourceIds?.[0] || job.plannedResources?.[0] || ui.restoreTarget || "";
   if (primaryId && !ui.restoreTarget) ui.restoreTarget = primaryId;
@@ -495,7 +539,12 @@ function applyBundleJobOutcomeToState(job) {
 async function startBackgroundOperation(actionName, payload, meta = {}) {
   if (ui.busy || ui.stale) throw new ConsoleError("상태를 다시 조회하고 진행 중인 작업이 끝난 뒤 실행하세요.");
   const submitted = await api.submitOperation(actionName, payload);
-  const enriched = { ...submitted, ...(meta.mode ? { operationMode: meta.mode } : {}) };
+  const enriched = {
+    ...submitted,
+    ...(meta.mode ? { operationMode: meta.mode } : {}),
+    ...(meta.origin ? { origin: meta.origin } : {}),
+    ...(meta.targetName ? { targetResourceName: meta.targetName } : {}),
+  };
   ui.job = enriched;
   ui.busy = true;
   writeTrackedJobId(enriched.id);
@@ -589,7 +638,7 @@ async function resumeServerJobs() {
   }
   const savedId = readTrackedJobId();
   if (activeOp) {
-    if (["bundle-restore", "bundle-backup"].includes(activeOp.action) && !ui.restore) {
+    if ((activeOp.action === "bundle-restore" || (activeOp.action === "bundle-backup" && activeOp.origin !== "status")) && !ui.restore) {
       const intent = activeOp.operationMode === "clone" ? "clone" : "restore";
       const targetRes = activeOp.plannedResources?.[0] || "";
       if (targetRes && !ui.restoreTarget) ui.restoreTarget = targetRes;
@@ -854,7 +903,8 @@ function renderOperation() {
   const safetyHint = running ? " · 서버 백그라운드 수행 중 (메뉴 이동·브라우저 종료 안전)" : "";
   const errorHint = failed && ui.job.error ? ` · ${ui.job.error}` : "";
   const detail = `작업 ${ui.job.id}${ui.job.safetyRunId ? ` · 안전 백업 ${ui.job.safetyRunId}` : ""}${ui.job.appliedResources ? ` · 적용 ${ui.job.appliedResources.length}/${ui.job.totalCount || ui.job.plannedResources?.length || ui.job.appliedResources.length}개${failed ? " · 전체 검증 미완료 · 롤백 아님" : ""}` : ""}${safetyHint}${errorHint}`;
-  const isRestoreJob = ["bundle-restore", "restore", "bundle-backup"].includes(ui.job.action);
+  const isRestoreJob = ["bundle-restore", "restore"].includes(ui.job.action)
+    || (ui.job.action === "bundle-backup" && ui.job.origin !== "status");
   const actions = running && isRestoreJob && ui.page !== "restore"
     ? [{ label: "복원·복제 진행 보기", run: () => { location.hash = "restore"; } }]
     : (failed && ui.job.sourceRunId ? [{ label: "부분 적용 다시 검토", run: () => action("recover-bundle").catch(showError) }] : []);
@@ -872,14 +922,15 @@ async function refresh(preferred = ui.runId, fresh = true, force = fresh, backgr
   ui.recentHistoryError = "";
   if (initial) ui.loading = true;
   const scheduled = (state?.workspace || session?.workspace)?.collectionMode === "scheduled-collector";
-  if (state && fresh && !background && !scheduled) ui.stale = true;
+  const useLiveRefresh = fresh && (!scheduled || force);
+  if (state && useLiveRefresh && !background) ui.stale = true;
   syncViewStatus();
-  if (!background) notifier.notify({ key: "read", level: "progress", message: scheduled ? "저장된 수집 결과를 확인하고 있습니다…" : "현재 Azure 정보를 갱신하고 있습니다…" });
+  if (!background) notifier.notify({ key: "read", level: "progress", message: useLiveRefresh ? "현재 Azure 및 백업 목록을 새로고침하고 있습니다…" : "저장된 수집 결과를 확인하고 있습니다…" });
   $$("[data-action='refresh']").forEach((control) => { control.disabled = true; });
   if (!state) $("#main").innerHTML = LOADING_HTML;
   const oldPolicy = state?.policy;
   try {
-    let next = fresh && !scheduled ? await api.refreshState(force) : await api.state();
+    let next = useLiveRefresh ? await api.refreshState(force) : await api.state();
     if (next.statePending === true) {
       if (scheduled || next.workspace?.collectionMode === "scheduled-collector") {
         const detail = next.cacheRecovery ? `저장본 무결성 오류: ${next.cacheRecovery.reason}`
@@ -902,7 +953,7 @@ async function refresh(preferred = ui.runId, fresh = true, force = fresh, backgr
             workspace: next.workspace || null,
           } : null,
         });
-        $("#main").innerHTML = `<section class="panel"><div class="panel-body">${button("refresh", "저장 결과 다시 확인", "refresh")}</div></section>`;
+        $("#main").innerHTML = `<section class="panel"><div class="panel-body">${button("refresh", "새로고침", "refresh")}</div></section>`;
         return;
       }
       notifier.notify({ key: "read", level: "progress", message: next.cacheRecovery ? "불완전한 중간 캐시를 정리하고 다시 수집하고 있습니다…" : "저장된 화면이 없어 최초 수집 중입니다. 이 작업은 다른 접속자와 공유합니다…" });
@@ -921,8 +972,9 @@ async function refresh(preferred = ui.runId, fresh = true, force = fresh, backgr
     ui.stale = next.materializedView?.requiresLiveRefresh === true;
     if (initial) ui.loading = false;
     ui.viewRefreshing = false;
-    if (initial || changed || viewNeedsRender) {
-      if (changed) historyCache = null;
+    const explicitReload = !background && force;
+    if (initial || changed || explicitReload || viewNeedsRender) {
+      if (changed || explicitReload) historyCache = null;
       if (background && ($("#app-dialog").open || document.activeElement?.closest("input, textarea, select"))) {
         viewNeedsRender = true;
         syncViewStatus();
@@ -1097,7 +1149,7 @@ function renderStorage() {
   }
 }
 function statusHeadingHtml() {
-  return button("refresh", state.workspace.collectionMode === "scheduled-collector" ? "저장본 새로고침" : "현재 조회", "refresh", false, ui.busy || ui.loading || ui.viewRefreshing);
+  return button("refresh", "새로고침", "refresh", false, ui.busy || ui.loading || ui.viewRefreshing);
 }
 function summaryCardsHtml() {
   const all = rowsFor(state, ui.runId);
@@ -1132,7 +1184,7 @@ function renderStatus() {
       </div>
       <div class="tree-area" id="tree-area"><aside class="tree-pane" id="tree-pane" aria-label="리소스 계층"></aside>
         <div class="tree-area-main"><div id="tree-scope"></div><div class="table-scroll tree-grid-scroll" id="tree-container"></div></div></div>
-      <div class="selection-toolbar"><span id="selection-hint">복원할 리소스를 선택해 주세요.</span><button class="button primary" type="button" data-action="start-restore" aria-disabled="true" data-tooltip="복원할 백업 항목을 먼저 선택해 주세요.">${icon("restore")}선택 리소스 복원</button></div>
+      <div class="selection-toolbar"><span id="selection-hint">리소스를 선택해 즉시 백업하거나 복원·복제를 시작하세요.</span><div class="selection-toolbar-actions"><button class="button" type="button" data-action="backup-selected" aria-disabled="true" data-tooltip="즉시 백업할 항목을 먼저 선택해 주세요.">${icon("plus")}선택 리소스 백업</button><button class="button primary" type="button" data-action="start-restore" aria-disabled="true" data-tooltip="복원할 백업 항목을 먼저 선택해 주세요.">${icon("restore")}선택 리소스 복원</button></div></div>
     </section>`}`;
   if (ui.runId) {
     $("#backup-status-filter").value = ui.filters.backupStatus;
@@ -1268,14 +1320,42 @@ function updateTree(reveal = false) {
   const row = selectedRow();
   const availability = row ? restoreAvailability(state, row) : { allowed: false, cloneAllowed: false };
   const canStart = Boolean(availability.allowed || availability.cloneAllowed) && !ui.busy;
-  const hintText = !row ? ""
+  const backupAvail = typeof immediateBackupAvailability === "function"
+    ? immediateBackupAvailability(state, row, { busy: ui.busy, stale: ui.stale })
+    : { allowed: Boolean(row && row.observation?.status === "present" && !ui.busy && !ui.stale), reason: !row ? "즉시 백업할 항목을 먼저 선택해 주세요." : "" };
+  const restoreReason = !row ? "복원할 백업 항목을 먼저 선택해 주세요."
     : ui.busy ? "진행 중인 작업이 끝난 뒤 복원·복제를 시작할 수 있습니다."
       : !availability.allowed && availability.cloneAllowed ? `${availability.reason} 복원·복제 화면에서 백업 확인 및 복제를 진행할 수 있습니다.`
         : ui.stale && availability.allowed ? "최신 ARM 상태 확인 전입니다. 복원·복제 화면에서 최신 상태를 재확인한 뒤 적용합니다."
           : availability.reason;
+  const hintText = !row ? ""
+    : ui.busy ? "진행 중인 작업이 끝난 뒤 즉시 백업 또는 복원·복제를 시작할 수 있습니다."
+      : row.snapshot?.viewOnly && backupAvail.allowed ? "보관된 검증 백업이 없습니다. ‘선택 리소스 백업’으로 지금 백업할 수 있습니다."
+        : restoreReason;
+  const backupBtn = $('[data-action="backup-selected"]');
+  if (backupBtn) {
+    backupBtn.disabled = false;
+    if (backupAvail.allowed) {
+      backupBtn.removeAttribute?.("aria-disabled");
+      delete backupBtn.ariaDisabled;
+    } else {
+      backupBtn.setAttribute?.("aria-disabled", "true");
+      backupBtn.ariaDisabled = "true";
+    }
+    if (backupAvail.reason) {
+      backupBtn.setAttribute?.("data-tooltip", backupAvail.reason);
+      if (backupBtn.dataset) backupBtn.dataset.tooltip = backupAvail.reason;
+    } else {
+      backupBtn.removeAttribute?.("data-tooltip");
+      if (backupBtn.dataset) delete backupBtn.dataset.tooltip;
+    }
+    if (backupBtn.removeAttribute) backupBtn.removeAttribute("title");
+    else backupBtn.title = "";
+    if (typeof syncTooltipTarget === "function") syncTooltipTarget(backupBtn);
+  }
   const restore = $('[data-action="start-restore"]');
-  const tooltipText = !canStart ? (hintText || "복원할 백업 항목을 먼저 선택해 주세요.")
-    : (!availability.allowed || ui.stale) ? hintText : "";
+  const tooltipText = !canStart ? restoreReason
+    : (!availability.allowed || ui.stale) ? restoreReason : "";
   restore.disabled = false;
   if (canStart) {
     restore.removeAttribute?.("aria-disabled");
@@ -1294,7 +1374,7 @@ function updateTree(reveal = false) {
   if (restore.removeAttribute) restore.removeAttribute("title");
   else restore.title = "";
   if (typeof syncTooltipTarget === "function") syncTooltipTarget(restore);
-  $("#selection-hint").innerHTML = row ? `<strong>${esc(row.resource.name)}</strong> 선택 · ${esc(hintText)}` : "복원할 리소스를 선택해 주세요.";
+  $("#selection-hint").innerHTML = row ? `<strong>${esc(row.resource.name)}</strong> 선택 · ${esc(hintText)}` : "리소스를 선택해 즉시 백업하거나 복원·복제를 시작하세요.";
 }
 function healthSignature() {
   const all = rowsFor(state, ui.runId);
@@ -1446,7 +1526,7 @@ function renderRestore() {
     if (preferred) ui.restoreTarget = preferred.resource.id;
   }
   if (!ui.restore?.bundle && ["Queued", "Running"].includes(ui.job?.status)
-      && ["bundle-restore", "bundle-backup"].includes(ui.job?.action)) {
+      && (ui.job?.action === "bundle-restore" || (ui.job?.action === "bundle-backup" && ui.job?.origin !== "status"))) {
     ui.restore = {
       bundle: true,
       intent: ui.job.operationMode === "clone" ? "clone" : "restore",
@@ -1591,7 +1671,7 @@ async function action(name, target) {
   if (ui.loading || (ui.busy && !readOnlyActions.has(name))) {
     throw new ConsoleError("조회 또는 백그라운드 작업이 진행 중입니다. 완료 상태를 확인한 뒤 새 작업을 실행해 주세요.");
   }
-  if (name === "refresh") { await refresh(); return; }
+  if (name === "refresh") { historyCache = null; await refresh(ui.runId, true, true); return; }
   if (name === "storage-refresh") { ui.storage.error = ""; await loadStorage(ui.storage.requestPrefix, true); return; }
   if (name === "storage-query-prefix") {
     const nextPrefix = target.dataset.prefix || "";
@@ -1757,7 +1837,8 @@ async function action(name, target) {
     if (ui.policy && JSON.stringify(ui.policy) !== JSON.stringify(state.policy)) throw new ConsoleError("대상 설정에 미저장 변경이 있습니다. 먼저 저장하거나 취소해 주세요.");
     const job = await operation("backup", { label: `MSP manual · ${date(new Date().toISOString())}` });
     historyCache = null;
-    await refresh("latest");
+    ui.runId = "latest";
+    await refresh("latest", true, true);
     if (job.result.failedCount > 0) {
       toast(
         `${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 백업했습니다 · ${job.result.failedCount}개 항목은 오류로 제외되었습니다.`,
@@ -1778,7 +1859,8 @@ async function action(name, target) {
   if (name === "save-backup") {
     const job = await operation("backup", { policy: clone(ui.policy), label: `MSP manual · ${date(new Date().toISOString())}` });
     historyCache = null;
-    await refresh("latest");
+    ui.runId = "latest";
+    await refresh("latest", true, true);
     if (job.result.failedCount > 0) {
       toast(
         `대상을 저장하고 ${job.result.capturedCount}개 관리 형상을 ${archiveLabel()}에 백업했습니다 · ${job.result.failedCount}개 항목은 오류로 제외되었습니다.`,
@@ -1806,8 +1888,28 @@ async function action(name, target) {
   if (name === "save-policy") {
     const job = await operation("policy", { policy: ui.policy });
     ui.policy = clone(job.result.policy);
-    await refresh();
+    historyCache = null;
+    await refresh(ui.runId, true, true);
     toast(`다음 백업(수동·일일 예약)에 적용할 대상 정책을 ${archiveLabel()}에 저장했습니다.`);
+  }
+  if (name === "backup-selected") {
+    const row = selectedRow();
+    if (!row) return;
+    const availability = immediateBackupAvailability(state, row, { busy: ui.busy, stale: ui.stale });
+    if (!availability.allowed) return;
+    const targetId = availability.targetResourceId || row.resource.id;
+    const targetLabel = availability.targetName || row.resource.name;
+    await startBackgroundOperation(
+      "bundle-backup",
+      {
+        resourceIds: [targetId],
+        includeRelated: true,
+        origin: "status",
+        label: `개별 백업 · ${targetLabel} · ${date(new Date().toISOString())}`,
+      },
+      { origin: "status", targetName: targetLabel },
+    );
+    return;
   }
   if (name === "start-restore") {
     const row = selectedRow();

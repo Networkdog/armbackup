@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { hideTooltip, initActionTooltips, syncTooltipTarget } from "../src/armbackup/ui_static/action-tooltip.mjs";
-import { restoreAvailability } from "../src/armbackup/ui_static/live-client.mjs";
+import { immediateBackupAvailability, readableJob, restoreAvailability } from "../src/armbackup/ui_static/live-client.mjs";
+import { DemoStore, executeDemoResourceBackup } from "../src/armbackup/ui_static/model.mjs";
+import { createDemoHistory } from "../src/armbackup/ui_static/demo-history.mjs";
 
 const source = readFileSync(new URL("../src/armbackup/ui_static/live-app.mjs", import.meta.url), "utf8");
 const demoSource = readFileSync(new URL("../src/armbackup/ui_static/app.mjs", import.meta.url), "utf8");
@@ -279,5 +281,139 @@ test("background restore or clone never blocks menu navigation or browser close 
   notices[0].actions[0].run();
   assert.equal(context.location.hash, "restore");
 });
+
+test("status immediate backup enables unbacked/child rows, explains disabled reasons, and does not hijack restore state", async () => {
+  const makeBtn = () => {
+    const attrs = new Map();
+    return {
+      disabled: true,
+      title: "",
+      dataset: {},
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      removeAttribute: (k) => attrs.delete(k),
+    };
+  };
+  const backupBtn = makeBtn();
+  const restoreBtn = makeBtn();
+  const hintEl = { innerHTML: "", textContent: "" };
+  let activeRow = null;
+  const submitted = [];
+  const state = {
+    workspace: { restoreEnabled: true },
+    resources: [
+      { id: "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb-1", name: "lb-1", type: "microsoft.network/loadbalancers" },
+    ],
+    current: {
+      "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg/providers/microsoft.network/loadbalancers/lb-1": {
+        status: "present",
+        provisioningState: "Succeeded",
+      },
+    },
+  };
+  const context = vm.createContext({
+    ui: { page: "status", runId: "latest", selected: null, busy: false, stale: false, restore: null, restoreTarget: "", job: null },
+    state,
+    location: { hash: "#status" },
+    bundlePreferences: null, historyPreferences: null, bundlePanel: null,
+    viewNeedsRender: false, viewError: null, session: null,
+    JOB_STATES: { Queued: "대기", Running: "진행 중", Succeeded: "완료", Failed: "실패" },
+    $: (sel) => sel === ".environment-pill" ? { classList: { toggle() {} } }
+      : sel.includes("backup-selected") ? backupBtn
+        : sel.includes("start-restore") ? restoreBtn
+          : sel === "#selection-hint" ? hintEl : null,
+    $$: () => [],
+    notifier: { notify() {}, dismiss() {} },
+    esc: (v) => String(v), date: () => "2026.11.17 10:00", timezone: () => "KST", relativeTime: () => "1분 전",
+    legacyPolicyTypes: () => [], snapshotHealth: () => ({ stale: false, message: "" }),
+    selectedRow: () => activeRow,
+    restoreAvailability,
+    immediateBackupAvailability,
+    readableJob,
+    startBackgroundOperation: async (actionName, payload, meta) => {
+      submitted.push({ actionName, payload, meta });
+      return { id: "job-imm-1", action: actionName, origin: "status", status: "Running", phase: "capturing" };
+    },
+    render: () => {},
+  });
+  vm.runInContext(functionSource("function syncViewStatus()", "function renderRefreshedView()"), context);
+
+  // 1) Nothing selected -> aria-disabled with prompt tooltip
+  context.syncViewStatus();
+  assert.equal(backupBtn.getAttribute("aria-disabled"), "true");
+  assert.equal(backupBtn.getAttribute("data-tooltip"), "즉시 백업할 항목을 먼저 선택해 주세요.");
+
+  // 2) Unbacked live resource -> restore is aria-disabled, immediate backup is ENABLED!
+  activeRow = {
+    resource: { id: "/agw-unbacked", name: "agw-unbacked", type: "microsoft.network/applicationgateways" },
+    snapshot: { complete: false, viewOnly: true, restoreSupported: false },
+    observation: { status: "present", provisioningState: "Succeeded" },
+  };
+  context.ui.selected = "/agw-unbacked";
+  context.syncViewStatus();
+  assert.equal(backupBtn.getAttribute("aria-disabled"), null);
+  assert.equal(backupBtn.getAttribute("data-tooltip"), null);
+  assert.equal(restoreBtn.getAttribute("aria-disabled"), "true");
+  assert.match(hintEl.innerHTML, /선택 리소스 백업/);
+
+  // 3) Contained child row -> enabled, promotes to parent LB, shows promotion tooltip, and submits parent ID
+  const childId = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb-1/backendAddressPools/http";
+  activeRow = {
+    resource: { id: childId, name: "http", type: "microsoft.network/loadbalancers/backendaddresspools" },
+    snapshot: { complete: true, restoreSupported: true },
+    observation: { status: "present", provisioningState: "Succeeded" },
+  };
+  context.ui.selected = childId;
+  context.syncViewStatus();
+  assert.equal(backupBtn.getAttribute("aria-disabled"), null);
+  assert.match(backupBtn.getAttribute("data-tooltip"), /상위 주 리소스\(lb-1\)/);
+
+  const backupBranch = source.slice(source.indexOf('if (name === "backup-selected")'), source.indexOf('if (name === "start-restore")'));
+  await vm.runInContext(`(async () => { const name = "backup-selected"; ${backupBranch} })()`, context);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].actionName, "bundle-backup");
+  assert.deepEqual([...submitted[0].payload.resourceIds], [state.resources[0].id]);
+  assert.equal(submitted[0].payload.includeRelated, true);
+  assert.equal(submitted[0].payload.origin, "status");
+  assert.equal(context.ui.restore, null);
+  assert.equal(context.location.hash, "#status");
+
+  // 4) Missing & mutating states explain why immediate backup is blocked
+  activeRow = {
+    resource: { id: "/gone", name: "gone", type: "microsoft.network/networksecuritygroups" },
+    snapshot: { complete: true, restoreSupported: true },
+    observation: { status: "missing", confirmed: true },
+  };
+  context.syncViewStatus();
+  assert.equal(backupBtn.getAttribute("aria-disabled"), "true");
+  assert.match(backupBtn.getAttribute("data-tooltip"), /현재 Azure에 존재하지 않는 리소스/);
+
+  activeRow.observation = { status: "present", provisioningState: "Updating" };
+  context.syncViewStatus();
+  assert.equal(backupBtn.getAttribute("aria-disabled"), "true");
+  assert.match(backupBtn.getAttribute("data-tooltip"), /프로비저닝 변경 진행 중\(Updating\)/);
+
+  // 5) Status-origin bundle-backup job uses "개별 항목 백업" label and omits #restore jump button
+  assert.match(readableJob({ action: "bundle-backup", origin: "status", phase: "capturing" }), /^개별 항목 백업/);
+  const opNotices = [];
+  context.notifier = { notify: (n) => opNotices.push(n), dismiss: () => {} };
+  context.ui.job = { id: "job-imm-1", action: "bundle-backup", origin: "status", status: "Running", phase: "capturing" };
+  vm.runInContext(functionSource("function renderOperation()", "async function refresh("), context);
+  context.renderOperation();
+  assert.equal(opNotices.length, 1);
+  assert.equal(opNotices[0].actions.length, 0);
+
+  // 6) Preview DemoStore immediate resource backup creates a verified bundle run and history record
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  const demoStore = new DemoStore(storage, new Date("2026-11-17T03:00:00Z"));
+  const presentRes = demoStore.state.resources.find((r) => demoStore.state.current[r.id.toLowerCase()]?.status === "present");
+  const demoSaved = executeDemoResourceBackup(demoStore, presentRes.id, new Date("2026-11-17T04:00:00Z"));
+  assert.match(demoSaved.runId, /^demo-bundle-/);
+  assert.equal(demoStore.state.runs[0].kind, "bundle");
+  const demoHist = createDemoHistory(demoStore.state, new Date("2026-11-17T04:00:00Z"));
+  assert.ok(demoHist.records.some((r) => r.afterRunId === demoSaved.runId && r.runKind === "bundle"));
+});
+
 
 

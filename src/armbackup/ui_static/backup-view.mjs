@@ -36,6 +36,31 @@ export function backupHealth(state, resourceId, now = Date.now()) {
     if (!latestAttempt && (snapshot || attempt)) latestAttempt = { run, snapshot, attempt };
     if (!latestSuccess && run.status === "Captured" && snapshot?.complete) latestSuccess = snapshot;
   }
+  const overflow = state.resourceBackupSummary?.[id];
+  if (overflow) {
+    if (!latestAttempt && overflow.lastAttemptAt) {
+      latestAttempt = {
+        run: {
+          id: overflow.runId || "",
+          capturedAt: overflow.lastAttemptAt,
+          status: overflow.lastRunStatus || "Captured",
+        },
+        snapshot: overflow.lastSuccessAt && overflow.lastSuccessAt === overflow.lastAttemptAt
+          ? { resourceId, capturedAt: overflow.lastSuccessAt, complete: true }
+          : null,
+        attempt: overflow.lastAttemptStatus ? { resourceId, status: overflow.lastAttemptStatus } : null,
+      };
+    }
+    if (!latestSuccess && overflow.lastSuccessAt) {
+      latestSuccess = { resourceId, capturedAt: overflow.lastSuccessAt, complete: true };
+    }
+  }
+  if (!latestSuccess && Array.isArray(state.latestView?.snapshots)) {
+    const latestSnap = state.latestView.snapshots.find(
+      (snap) => snap.resourceId?.toLowerCase() === id && snap.complete && snap.capturedAt,
+    );
+    if (latestSnap) latestSuccess = latestSnap;
+  }
   let status;
   const failedJob = (state.journal || []).filter((job) => job.status === "Failed"
     && ["backup", "bundle-backup"].includes(job.action)
@@ -45,7 +70,7 @@ export function backupHealth(state, resourceId, now = Date.now()) {
   else if (latestAttempt?.attempt?.status === "Excluded") status = "excluded";
   else if (latestAttempt && latestAttempt.run.status !== "Captured") status = "failed";
   else if (latestAttempt?.attempt?.status === "Failed") status = "failed";
-  else if (!latestSuccess) status = state.historyLimited ? "unknown" : "never";
+  else if (!latestSuccess) status = (state.historyLimited && !state.catalogComplete) ? "unknown" : "never";
   else if (!Number.isFinite(Date.parse(latestSuccess.capturedAt)) || Date.parse(latestSuccess.capturedAt) > now) status = "unknown";
   else if (now - Date.parse(latestSuccess.capturedAt) >= DAY_MS) status = "overdue";
   else status = "healthy";

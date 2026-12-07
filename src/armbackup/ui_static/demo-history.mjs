@@ -31,6 +31,34 @@ export function createDemoHistory(state, now = new Date()) {
       });
     }
   }
+  for (const run of (state.runs || []).filter((item) => item.kind === "bundle" && item.status === "Captured")) {
+    observations.push({ runId: run.id, at: run.capturedAt, runKind: "bundle", verified: true, scopeChanged: false });
+    for (const snap of run.snapshots || []) {
+      const resource = state.resources.find((item) => item.id.toLowerCase() === snap.resourceId.toLowerCase());
+      if (!resource) continue;
+      records.push({
+        id: `${run.id}-${resource.name}`,
+        resourceId: resource.id,
+        name: resource.name,
+        resourceType: resource.type,
+        typeLabel: resource.typeLabel,
+        customers: [resource.groupId === "rg-dev" ? "customer-beta" : "customer-alpha"],
+        at: snap.capturedAt || run.capturedAt,
+        beforeAt: "",
+        beforeRunId: "",
+        afterRunId: run.id,
+        runKind: "bundle",
+        kind: "unchanged",
+        inventoryAdded: false,
+        status: "same",
+        propertyCount: 0,
+        truncated: false,
+        paths: [],
+        reason: "명시적 예시 개별 즉시 백업",
+        observationGap: false,
+      });
+    }
+  }
   return { records, observations, generatedAt: now.toISOString(), mode: "design-preview",
     source: "명시적 예시 데이터", warnings: [], verifiedRuns: observations.length,
     scopeChanges: 0, totalRuns: observations.length, historyLimited: false, runLimit: 500,

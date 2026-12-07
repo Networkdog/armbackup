@@ -350,13 +350,9 @@ def select_bundle(graph: JsonObject, resource_ids: list[str], *, include_related
         for key, node in nodes.items():
             parent = str(node["parentId"] or "").lower()
             root_selected = any(
-                key.startswith(root + "/") and key.startswith(tuple(r + "/" for r in selected if nodes[r]["resourceType"] in {
-                    AFD, LB, "microsoft.network/firewallpolicies", "microsoft.network/privatednszones",
-                    "microsoft.compute/virtualmachines", "microsoft.compute/virtualmachinescalesets",
-                }))
+                key.startswith(root + "/") and (nodes[root]["resourceType"] + "/") in CONTAINED_PARENT_PREFIXES
                 for root in selected
             )
-            _ = CONTAINED_PARENT_PREFIXES
             if root_selected and key not in selected:
                 selected.add(key)
                 changed = True
@@ -396,14 +392,21 @@ def restore_order(graph: JsonObject, selected_ids: list[str]) -> list[str]:
 
 
 def bundle_definition(graph: JsonObject, roots: list[str], *, include_related: bool,
-                      exclude_related: tuple[str, ...] | list[str] = ()) -> JsonObject:
+                      exclude_related: tuple[str, ...] | list[str] = (),
+                      require_restorable: bool = True) -> JsonObject:
     selected = select_bundle(graph, roots, include_related=include_related, exclude_related=exclude_related)
     nodes = {node["id"].lower(): node for node in graph["nodes"]}
     for resource_id in selected:
         node = nodes[resource_id.lower()]
-        if node["resourceType"] not in SUPPORTED_TYPES or not node["restoreSupported"]:
+        if node["resourceType"] not in SUPPORTED_TYPES or (require_restorable and not node["restoreSupported"]):
             raise BackupError(f"{node['name']}: {node['blockedReason'] or 'unreviewed restore profile'}")
-    order = restore_order(graph, selected)
+    if require_restorable:
+        order = restore_order(graph, selected)
+    else:
+        try:
+            order = restore_order(graph, selected)
+        except BackupError:
+            order = sorted(selected, key=str.lower)
     external = [edge for edge in graph["edges"] if edge["from"].lower() in {identifier.lower() for identifier in selected}
                 and edge["to"].lower() not in {identifier.lower() for identifier in selected}]
     excluded = [{"resourceId": nodes[identifier.lower()]["id"], **item}

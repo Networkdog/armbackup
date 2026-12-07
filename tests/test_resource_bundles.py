@@ -1193,3 +1193,121 @@ def test_subscription_backup_captures_failed_provisioning_resources_and_isolates
         console.arm.denied.discard(denied_vm_id.lower())
 
 
+def test_immediate_bundle_backup_skips_subscription_scan_promotes_child_and_supports_non_restorable(console):
+    from armbackup.resource_profiles import NSG, VNET
+
+    lb, pool, pip = official_lb_policy(console)
+    unrelated_ids = set()
+    for idx in range(5):
+        extra = resource(NSG, f"unrelated-nsg-{idx}", {"securityRules": []})
+        console.arm.resources[extra["id"].lower()] = extra
+        unrelated_ids.add(extra["id"].lower())
+
+    # 1. Selecting a contained child row (Backend Pool) promotes to parent LB without scanning subscription /resources
+    original_pages = console.arm.pages
+    console.arm.calls.clear()
+
+    def forbid_subscription_scan(path, api):
+        if "/resources" in path.lower():
+            raise AssertionError(f"Immediate per-item backup must not scan subscription inventory: {path}")
+        yield from original_pages(path, api)
+
+    job = {"id": "status-immediate-backup"}
+    with patch.object(console.arm, "pages", side_effect=forbid_subscription_scan):
+        saved = console.bundle_backup(job, {
+            "resourceIds": [pool["id"]],
+            "includeRelated": True,
+            "origin": "status",
+            "label": "개별 백업 · load-balancer",
+        })
+    assert job["origin"] == "status"
+    assert saved["status"] == "Captured"
+    assert saved["capturedCount"] == 3
+    assert saved["label"] == "개별 백업 · load-balancer"
+    get_paths = {call[1].lower() for call in console.arm.calls if call[0] == "GET"}
+    assert unrelated_ids.isdisjoint(get_paths)
+    stored = console.read_run(saved["runId"])
+    assert stored["verified"] is True
+    assert stored["manifest"]["label"] == "개별 백업 · load-balancer"
+    assert {env["resourceId"].lower() for env in stored["envelopes"]} == {
+        lb["id"].lower(), pool["id"].lower(), pip["id"].lower(),
+    }
+
+    # 2. Resource with non-restorable shape (restoreSupported=False) can still be immediately backed up,
+    #    while an actively mutating (Updating) resource is safely blocked.
+    broken_vnet = resource(VNET, "vnet-nonrestorable", "malformed-props")
+    console.arm.resources[broken_vnet["id"].lower()] = broken_vnet
+    non_restorable_saved = console.bundle_backup({"id": "nonrestorable-item"}, {
+        "resourceIds": [broken_vnet["id"]],
+        "includeRelated": False,
+        "origin": "status",
+    })
+    assert non_restorable_saved["status"] == "Captured"
+
+    mutating_agw = resource(AGW, "agw-mutating", {
+        "provisioningState": "Updating",
+        "sku": {"name": "Standard_v2", "tier": "Standard_v2"},
+    })
+    console.arm.resources[mutating_agw["id"].lower()] = mutating_agw
+    with pytest.raises(BackupError, match="non-mutating"):
+        console.bundle_backup({"id": "mutating-item"}, {
+            "resourceIds": [mutating_agw["id"]],
+            "includeRelated": True,
+            "origin": "status",
+        })
+
+
+def test_more_than_thirty_single_item_backups_preserve_other_resources_latest_view_and_health(console):
+    from armbackup.resource_profiles import NSG
+
+    expand_subscription(console)
+    waf = resource(WAF, "overflow-waf", {"managedRules": {"managedRuleSets": []}, "customRules": []})
+    pip = resource(PIP, "overflow-pip", {"publicIPAllocationMethod": "Static", "publicIPAddressVersion": "IPv4"})
+    agw = resource(AGW, "overflow-agw", {
+        "sku": {"name": "WAF_v2", "tier": "WAF_v2"},
+        "firewallPolicy": {"id": waf["id"]},
+        "frontendIPConfigurations": [{"name": "pub", "properties": {"publicIPAddress": {"id": pip["id"]}}}],
+    })
+    deleted_nsg = resource(NSG, "deleted-after-initial-backup", {"securityRules": []})
+    hot_nsg = resource(NSG, "frequently-backed-nsg", {"securityRules": []})
+    for raw in (waf, pip, agw, deleted_nsg, hot_nsg):
+        console.arm.resources[raw["id"].lower()] = copy.deepcopy(raw)
+
+    initial = console.bundle_backup({"id": "initial-multi"}, {
+        "resourceIds": [agw["id"], deleted_nsg["id"]],
+        "includeRelated": True,
+        "label": "초기 백업",
+    })
+    # Remove deleted_nsg from live Azure and drift agw tags, then push initial run past the 30-run window
+    del console.arm.resources[deleted_nsg["id"].lower()]
+    console.arm.resources[agw["id"].lower()]["tags"]["drifted"] = "yes"
+
+    for idx in range(31):
+        console.bundle_backup({"id": f"single-{idx}"}, {
+            "resourceIds": [hot_nsg["id"]],
+            "includeRelated": False,
+            "origin": "status",
+        })
+
+    with patch("armbackup.console.management_groups", return_value=[]):
+        state = console.state()
+
+    assert state["historyLimited"] is True
+    assert state["catalogComplete"] is True
+    assert len(state["runs"]) == 30
+    assert all(run["id"] != initial["runId"] for run in state["runs"])
+
+    latest_by_id = {snap["resourceId"].lower(): snap for snap in state["latestView"]["snapshots"]}
+    assert agw["id"].lower() in latest_by_id
+    assert latest_by_id[agw["id"].lower()]["sourceRunId"] == initial["runId"]
+    assert latest_by_id[agw["id"].lower()]["comparison"]["status"] != "unknown"
+    assert deleted_nsg["id"].lower() in latest_by_id
+    assert latest_by_id[deleted_nsg["id"].lower()]["sourceRunId"] == initial["runId"]
+    assert state["current"][deleted_nsg["id"].lower()]["status"] == "missing"
+
+    summary = state["resourceBackupSummary"]
+    assert summary[agw["id"].lower()]["runId"] == initial["runId"]
+    assert summary[agw["id"].lower()]["lastSuccessAt"] != ""
+
+
+

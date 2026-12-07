@@ -23,7 +23,7 @@ const ACTION_LABELS = {
   backup: "백업 실행",
   policy: "백업 대상 설정 저장",
   restore: "단일 리소스 복원",
-  "bundle-backup": "관계 묶음 백업",
+  "bundle-backup": "개별·묶음 백업",
   "bundle-restore": "단일·묶음 복원/복제",
   purge: "보관된 백업 전체 삭제",
 };
@@ -447,7 +447,7 @@ function classifyRootCause(combinedText, { level, details, job, diag, httpStatus
       ],
       steps: [
         "아래 항목별 안내에서 각 경고가 어떤 화면 정보에만 영향을 주는지 확인하세요.",
-        "권한 또는 환경 변수 조치가 필요한 항목(Log Analytics DCR/GUID, Management Group Reader 등)을 점검한 뒤 '현재 조회' 또는 '저장본 새로고침'을 실행하세요.",
+        "권한 또는 환경 변수 조치가 필요한 항목(Log Analytics DCR/GUID, Management Group Reader 등)을 점검한 뒤 '새로고침'을 실행하세요.",
       ],
     };
   }
@@ -731,7 +731,7 @@ function classifyRootCause(combinedText, { level, details, job, diag, httpStatus
       ],
       steps: [
         "아래 '리소스별 실행 단계'에서 이미 적용된 리소스와 실패한 리소스·속성 경로를 먼저 확인하세요.",
-        "Azure 포털과 [백업 현황]의 '현재 조회'로 대상 리소스의 현재 실제 상태를 확인하세요.",
+        "Azure 포털과 [백업 현황]의 '새로고침'으로 대상 리소스의 현재 실제 상태를 확인하세요.",
         job?.sourceRunId
           ? "미적용 리소스만 이어서 처리하려면 알림의 '부분 적용 다시 검토'를 사용하고, 이전 상태로 되돌려야 한다면 보관된 안전 백업 시점을 선택해 복원을 검토하세요."
           : "안전 백업 시점과 현재 형상을 비교한 뒤 재적용 여부를 결정하세요.",
@@ -752,7 +752,7 @@ function classifyRootCause(combinedText, { level, details, job, diag, httpStatus
         "계획을 검토한 뒤 실제 Azure 리소스가 외부에서 변경되었거나, 지정한 정적 사설 IP·DNS 도메인 레이블·서브넷/참조 리소스가 대상 환경과 충돌합니다.",
       ],
       steps: [
-        "계획 만료 또는 외부 변경(Drift)인 경우 '현재 조회'로 최신 상태를 불러온 뒤 복원·복제 계획을 다시 생성하세요.",
+        "계획 만료 또는 외부 변경(Drift)인 경우 '새로고침'으로 최신 상태를 불러온 뒤 복원·복제 계획을 다시 생성하세요.",
         "사설 IP·DNS 레이블 충돌인 경우 복원·복제 설정에서 사용 가능한 다른 값으로 변경하거나 체크박스를 해제해 '완료 후 포털에서 설정'으로 전환하세요.",
         "참조 리소스(VNet/서브넷/공용 IP/Key Vault 비밀) 오류인 경우 대상 구독·리전의 유효한 리소스로 바인딩을 다시 선택하세요.",
       ],
@@ -792,7 +792,7 @@ function classifyRootCause(combinedText, { level, details, job, diag, httpStatus
         "호스팅 환경의 백그라운드 수집기가 Azure API 응답 지연, 관리 ID 권한 미전파, 또는 Storage 연결 오류로 최근 주기의 스냅샷을 갱신하지 못했습니다.",
       ],
       steps: [
-        "'저장본 새로고침'을 눌러 최신 수집 완료 여부를 다시 확인하세요.",
+        "'새로고침'을 눌러 최신 목록 및 수집 완료 여부를 즉시 다시 확인하세요.",
         "계속 실패 상태라면 관리 ID의 구독 'Reader' 및 Storage 'Storage Blob Data Contributor' 권한을 점검하세요.",
         "App Service 로그 스트림에서 'snapshot_collection_failed' 이벤트의 ErrorCode를 확인하세요.",
       ],
