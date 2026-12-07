@@ -4,6 +4,7 @@ import re
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -66,6 +67,7 @@ from armbackup.support import CATALOG, related_kind, restore_profile_reason, ver
 
 if TYPE_CHECKING:
     from armbackup.console import LiveConsole
+    from armbackup.discovery import Resource
 
 
 class BundleConsole:
@@ -90,11 +92,40 @@ class BundleConsole:
                 node.update({"restoreSupported": False, "blockedReason": reason, "body": None})
 
     def _inventory_graph(self) -> JsonObject:
+        shared = getattr(getattr(self.console, "_collect_ctx", None), "snapshot_inputs", None)
+        if shared is not None:
+            inv_items, obs_by_id = shared
+            items_with_obs: list[tuple[JsonObject, Resource, JsonObject]] = []
+            for raw in inv_items:
+                resource = self.config.read_resource(raw["id"])
+                observed = obs_by_id.get(resource.id.lower())
+                if observed is None:
+                    observed = self.console.observe(
+                        resource,
+                        self.console._effective_api(resource.type),
+                        require_ownership=self.config.inventory_scope == "lab",
+                    )
+                items_with_obs.append((raw, resource, observed))
+        else:
+            inv_items = self.console.inventory()
+
+            def _observe_item(raw: JsonObject) -> tuple[JsonObject, Resource, JsonObject]:
+                resource = self.config.read_resource(raw["id"])
+                observed = self.console.observe(
+                    resource,
+                    self.console._effective_api(resource.type),
+                    require_ownership=self.config.inventory_scope == "lab",
+                )
+                return raw, resource, observed
+
+            if len(inv_items) > 1 and self.config.capture.workers > 1:
+                with ThreadPoolExecutor(max_workers=min(len(inv_items), self.config.capture.workers)) as pool:
+                    items_with_obs = list(pool.map(_observe_item, inv_items))
+            else:
+                items_with_obs = [_observe_item(raw) for raw in inv_items]
+
         envelopes = []
-        for raw in self.console.inventory():
-            resource = self.config.read_resource(raw["id"])
-            observed = self.console.observe(resource, self.config.api_version(resource.type),
-                                            require_ownership=self.config.inventory_scope == "lab")
+        for raw, resource, observed in items_with_obs:
             if observed["status"] != "present":
                 if self._official():
                     continue

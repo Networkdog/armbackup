@@ -242,3 +242,49 @@ test("diff workbench classifies modified, added, and removed properties with gro
   assert.doesNotMatch(removedOnly, /sourceAddressPrefix/);
 });
 
+test("compact snapshots without full properties preserve baseline, unchanged, and changed calendar kinds via prevDiff", () => {
+  const resource = { id: "/resource", name: "gateway", type: "agw", typeLabel: "Application Gateway", tags: { customer: "alpha" } };
+  const compactState = {
+    workspace: { archiveLabel: "Azure Blob" },
+    resources: [resource],
+    current: { "/resource": { status: "present" } },
+    runs: [
+      {
+        id: "r3", capturedAt: "2026-11-04T03:00:00Z", status: "Captured", kind: "scheduled",
+        snapshots: [{
+          resourceId: "/resource", complete: true, restoreSupported: true,
+          raw: { tags: { customer: "alpha" } }, configSha256: "b".repeat(64),
+          prevDiff: { beforeRunId: "r2", kind: "changed", propertyCount: 3, truncated: false },
+          comparison: { status: "same", diffs: [] },
+        }],
+      },
+      {
+        id: "r2", capturedAt: "2026-11-03T03:00:00Z", status: "Captured", kind: "scheduled",
+        snapshots: [{
+          resourceId: "/resource", complete: true, restoreSupported: true,
+          raw: { tags: { customer: "alpha" } }, configSha256: "a".repeat(64),
+          prevDiff: { beforeRunId: "r1", kind: "unchanged", propertyCount: 0, truncated: false },
+          comparison: { status: "warning", diffs: [{ path: "properties.sku.capacity", before: 2, after: 4, beforePresent: true, afterPresent: true }] },
+        }],
+      },
+      {
+        id: "r1", capturedAt: "2026-11-02T03:00:00Z", status: "Captured", kind: "scheduled",
+        snapshots: [{
+          resourceId: "/resource", complete: true, restoreSupported: true,
+          raw: { tags: { customer: "alpha" } }, configSha256: "a".repeat(64),
+          prevDiff: { beforeRunId: "", kind: "baseline", propertyCount: 0, truncated: false },
+          comparison: { status: "warning", diffs: [] },
+        }],
+      },
+    ],
+  };
+  const cal = backupCalendarData(compactState, allowed, "2026-11-04T04:00:00Z");
+  const byRun = Object.fromEntries(cal.records.map((rec) => [rec.afterRunId, rec]));
+  assert.equal(byRun.r1.kind, "baseline");
+  assert.equal(byRun.r2.kind, "unchanged");
+  assert.equal(byRun.r2.propertyCount, 0);
+  assert.equal(byRun.r3.kind, "changed");
+  assert.equal(byRun.r3.propertyCount, 3);
+});
+
+

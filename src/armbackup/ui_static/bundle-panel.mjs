@@ -870,7 +870,7 @@ export class BundlePanel {
     this.timezone = timezone; this.embedded = embedded; this.intent = intent;
     this.prefilledKeys = new Set();
     const defaults = {
-      runId: "current", selected: [], includeRelated: intent === "clone", excludedRelated: [], overridesText: "",
+      runId: "current", primaryResourceIds: [], selected: [], includeRelated: intent === "clone", excludedRelated: [], overridesText: "",
       targetLocation: "", backendPoolMode: "placeholder", smartNames: {}, directNames: {}, smartDnsLabels: {}, smartPrivateIps: {},
       smartPoolIps: {}, smartAgwPools: {}, smartKeyVaultCerts: {}, smartAksNodeRgs: {}, smartDynamicOptions: {}, agentDynamicOptions: [],
       deferredPortal: {}, configuredCerts: {},
@@ -882,6 +882,9 @@ export class BundlePanel {
     };
     this.model = model || {};
     for (const [name, value] of Object.entries(defaults)) if (!Object.hasOwn(this.model, name)) this.model[name] = value;
+    if (this.embedded && (!Array.isArray(this.model.primaryResourceIds) || !this.model.primaryResourceIds.length) && Array.isArray(this.model.selected) && this.model.selected.length) {
+      this.model.primaryResourceIds = [this.model.selected[0]];
+    }
     if (this.intent === "clone") this.model.mode = "clone";
     else if (this.intent === "restore" && this.model.mode === "clone") this.model.mode = "update";
     this.generation = 0; this.alive = true; this.graph = null; this.diagnostics = null;
@@ -963,14 +966,23 @@ export class BundlePanel {
     if (!this.alive || this.model.busy) return;
     const nextMode = intent === "clone" ? "clone" : defaultRestoreMode;
     const runChanged = Boolean(runId) && runId !== this.model.runId;
+    const prevPrimary = Array.isArray(this.model.primaryResourceIds) && this.model.primaryResourceIds.length
+      ? this.model.primaryResourceIds
+      : this.model.selected;
     const selectionChanged = Array.isArray(resourceIds)
-      && JSON.stringify(resourceIds.map(key)) !== JSON.stringify(this.model.selected.map(key));
+      && (
+        JSON.stringify(resourceIds.map(key)) !== JSON.stringify((prevPrimary || []).map(key))
+        || JSON.stringify(resourceIds.map(key)) !== JSON.stringify((this.model.selected || []).map(key))
+      );
     const modeChanged = nextMode !== this.model.mode || intent !== this.intent;
     this.intent = intent;
     this.model.mode = nextMode;
     this.model.includeRelated = nextMode === "clone";
     if (nextMode !== "clone") this.model.excludedRelated = [];
-    if (Array.isArray(resourceIds)) this.model.selected = [...resourceIds];
+    if (Array.isArray(resourceIds)) {
+      this.model.primaryResourceIds = [...resourceIds];
+      this.model.selected = [...resourceIds];
+    }
     if (runId) this.model.runId = runId;
     if (selectionChanged || modeChanged) {
       this.resetContextInputs();
@@ -1865,27 +1877,75 @@ export class BundlePanel {
     };
   }
 
-  extraBundleBranchHtml(locked) {
-    if (!this.embedded || !this.graph?.nodes) return "";
-    const topNodes = [...this.graph.nodes]
+  extraBundleContext() {
+    const graph = this.graph;
+    if (!graph || !Array.isArray(graph.nodes)) {
+      return {
+        primaryIds: [],
+        primaryKeys: new Set(),
+        candidateNodes: [],
+        selectableCandidates: [],
+        extraSelectedNodes: [],
+      };
+    }
+    const m = this.model || {};
+    const rawPrimary = Array.isArray(m.primaryResourceIds) && m.primaryResourceIds.length
+      ? m.primaryResourceIds
+      : (Array.isArray(m.selected) && m.selected.length ? [m.selected[0]] : []);
+    const nodesByKey = new Map(graph.nodes.map((node) => [key(node.id), node]));
+    const primaryIds = rawPrimary
+      .map((id) => nodesByKey.get(key(id))?.id || id)
+      .filter((id) => nodesByKey.has(key(id)));
+    const primaryKeys = new Set(primaryIds.map(key));
+    const primaryBase = primaryIds.length ? bundleSelection(graph, primaryIds, true, []) : [];
+    const primaryBaseKeys = new Set(primaryBase.map((node) => key(node.id)));
+    const primaryCompanionKeys = new Set(
+      (graph.edges || [])
+        .filter((edge) => edge.kind === "reference" && primaryBaseKeys.has(key(edge.from)) && nodesByKey.has(key(edge.to)) && !primaryKeys.has(key(edge.to)))
+        .map((edge) => key(edge.to)),
+    );
+    const topNodes = [...graph.nodes]
       .filter((node) => !node.parentId)
       .sort((a, b) => String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""), "en"));
-    if (topNodes.length <= 1) return "";
-    const { topChosen } = this.relatedContext();
-    const segments = topChosen.slice(0, 3).map((node) => ({
+    const candidateNodes = topNodes.filter(
+      (node) => !primaryKeys.has(key(node.id)) && !primaryCompanionKeys.has(key(node.id)),
+    );
+    const selectableCandidates = candidateNodes.filter((node) => node.restoreSupported);
+    const directSet = new Set((m.selected || []).map(key));
+    const extraSelectedNodes = candidateNodes.filter((node) => directSet.has(key(node.id)));
+    return { primaryIds, primaryKeys, candidateNodes, selectableCandidates, extraSelectedNodes };
+  }
+
+  extraBundleBarHtml(locked) {
+    const { selectableCandidates, extraSelectedNodes } = this.extraBundleContext();
+    if (!selectableCandidates.length && !extraSelectedNodes.length) return "";
+    const segments = extraSelectedNodes.slice(0, 3).map((node) => ({
       icon: node.icon || "box",
       value: node.name,
       sub: node.label || "",
     }));
-    const moreCount = Math.max(0, topChosen.length - 3);
-    const bar = pickerTriggerHtml({
+    const moreCount = Math.max(0, extraSelectedNodes.length - 3);
+    const metaParts = [];
+    if (extraSelectedNodes.length) {
+      metaParts.push(`<span class="count-pill">추가 ${extraSelectedNodes.length}개${moreCount ? ` · 외 ${moreCount}개` : ""}</span>`);
+      metaParts.push(`<button type="button" class="text-button" data-bundle="clear-extra-resources" ${locked}>초기화</button>`);
+    }
+    return pickerTriggerHtml({
       ariaLabel: "같은 백업 시점의 다른 리소스 함께 묶기",
       segments,
-      metaHtml: moreCount ? `<span class="count-pill">외 ${moreCount}개</span>` : "",
+      emptyTitle: "추가로 선택된 다른 리소스 없음",
+      emptyHint: `같은 백업 시점의 다른 리소스 ${selectableCandidates.length}개 중 선택 가능`,
+      metaHtml: metaParts.join(""),
       buttonLabel: "묶을 리소스 선택",
       actionAttr: 'data-bundle="pick-extra-resources"',
       disabled: Boolean(locked),
     }, { esc, icon });
+  }
+
+  extraBundleBranchHtml(locked) {
+    if (!this.embedded || !this.graph?.nodes) return "";
+    const bar = this.extraBundleBarHtml(locked);
+    if (!bar) return "";
     return `<div class="field field-span-2"><span class="field-label">함께 실행할 백업 리소스 범위 (선택)</span>${bar}</div>`;
   }
 
@@ -3291,22 +3351,8 @@ export class BundlePanel {
 
     const extraBundleSection = !omitExtraBundle && this.embedded && this.graph?.nodes
       ? (() => {
-          const topNodes = [...this.graph.nodes].filter((node) => !node.parentId).sort((a, b) => String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""), "en"));
-          if (topNodes.length <= 1) return "";
-          const segments = topChosen.slice(0, 3).map((node) => ({
-            icon: node.icon || "box",
-            value: node.name,
-            sub: node.label || "",
-          }));
-          const moreCount = Math.max(0, topChosen.length - 3);
-          const bar = pickerTriggerHtml({
-            ariaLabel: "같은 백업 시점의 다른 리소스 함께 묶기",
-            segments,
-            metaHtml: moreCount ? `<span class="count-pill">외 ${moreCount}개</span>` : "",
-            buttonLabel: "묶을 리소스 선택",
-            actionAttr: 'data-bundle="pick-extra-resources"',
-            disabled: Boolean(locked),
-          }, { esc, icon });
+          const bar = this.extraBundleBarHtml(locked);
+          if (!bar) return "";
           return `<div class="advanced-subsection"><span class="field-label">같은 백업 시점의 다른 리소스 함께 묶기</span>${bar}</div>`;
         })()
       : "";
@@ -3316,7 +3362,7 @@ export class BundlePanel {
       || m.ticket
       || m.reason
       || (!this.embedded && m.immutableConflict === "block")
-      || (!omitExtraBundle && m.selected && m.selected.length > 1)
+      || (!omitExtraBundle && this.extraBundleContext().extraSelectedNodes.length > 0)
       || Object.values(smartNames).some((v) => String(v || "").trim()),
     );
 
@@ -4023,8 +4069,8 @@ export class BundlePanel {
     const modal = this.modalControls();
     if (!modal || !this.graph?.nodes) return;
     const m = this.model;
-    const topNodes = [...this.graph.nodes].filter((node) => !node.parentId).sort((a, b) => String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""), "en"));
-    const items = topNodes.map((node) => {
+    const { primaryIds, primaryKeys, candidateNodes, extraSelectedNodes } = this.extraBundleContext();
+    const items = candidateNodes.map((node) => {
       const stateRes = (this.state?.resources || []).find((r) => key(r.id) === key(node.id));
       return {
         node,
@@ -4046,19 +4092,22 @@ export class BundlePanel {
       state: this.state || { scopes: [] },
       items,
       multiple: true,
-      selectedIds: m.selected || [],
-      title: "함께 복원·복제할 리소스 선택",
+      allowEmpty: true,
+      selectedIds: extraSelectedNodes.map((node) => node.id),
+      title: "함께 실행할 다른 백업 리소스 선택",
+      emptyMessage: "현재 백업 시점에 함께 묶을 수 있는 다른 리소스가 없습니다.",
       disabledInfo: (entry) => {
         const node = entry.node;
         const implied = chosenSet.has(key(node.id)) && !directSet.has(key(node.id));
         if (!node.restoreSupported) return { disabled: true, checked: false, badge: "지원 제외", reason: node.blockedReason || "복원을 지원하지 않는 리소스입니다" };
-        if (implied) return { disabled: true, checked: true, badge: "연관 자동 포함", reason: "주 리소스의 연관 리소스로 자동 포함됩니다" };
+        if (implied) return { disabled: true, checked: true, badge: "연관 자동 포함", reason: "선택한 리소스의 연관 리소스로 자동 포함됩니다" };
         return null;
       },
       returnFocusSelector: '[data-bundle="pick-extra-resources"]',
       helpers: { esc, icon },
-      onSelect: (nextIds) => {
-        m.selected = nextIds;
+      onSelect: (nextExtraIds) => {
+        const cleanExtras = (nextExtraIds || []).filter((id) => !primaryKeys.has(key(id)));
+        m.selected = [...primaryIds, ...cleanExtras];
         this.syncCloneConstraints();
         this.invalidate();
         this.render();
@@ -4225,6 +4274,15 @@ export class BundlePanel {
     const action = target.dataset.bundle;
     if (action === "pick-target") { this.openTargetModal(); return; }
     if (action === "pick-extra-resources") { this.openExtraResourcesModal(); return; }
+    if (action === "clear-extra-resources") {
+      const { primaryIds } = this.extraBundleContext();
+      this.model.selected = [...primaryIds];
+      this.syncCloneConstraints();
+      this.invalidate();
+      this.render();
+      this.root?.querySelector?.('[data-bundle="pick-extra-resources"]')?.focus?.({ preventScroll: true });
+      return;
+    }
     if (action === "agent-memory") { await this.openAgentMemoryModal(); return; }
     if (action === "reload") { this.model.error = ""; this.invalidate(); await this.load(); return; }
     if (action === "retarget") { if (this.targets) this.targets.error = ""; this.render(); return; }

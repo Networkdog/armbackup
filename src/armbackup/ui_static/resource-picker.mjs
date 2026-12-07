@@ -408,6 +408,7 @@ export function openResourcePicker({
   selectedId = "",
   selectedIds = null,
   multiple = false,
+  allowEmpty = false,
   disabledInfo = null,
   title = "리소스 선택",
   emptyMessage = "선택할 수 있는 리소스가 없습니다.",
@@ -425,9 +426,16 @@ export function openResourcePicker({
   const bodyHtml = resourcePickerModalHtml({
     state, items, selectedId, selectedIds: [...draftSelected], multiple, disabledInfo, ...model, emptyMessage, renderMeta,
   }, helpers);
-  const renderActionsHtml = () => multiple
-    ? `<span class="picker-footer-summary" role="status">선택된 리소스 <strong>${draftSelected.size}</strong>개</span><button class="button" type="button" data-picker-action="cancel">취소</button><button class="button primary" type="button" data-picker-action="apply" ${draftSelected.size ? "" : "disabled"}>선택 적용</button>`
-    : '<span class="picker-footer-summary muted">계층을 탐색하거나 검색해 리소스를 선택하세요</span><button class="button" type="button" data-picker-action="cancel">취소</button>';
+  const renderActionsHtml = () => {
+    if (!multiple) {
+      return '<span class="picker-footer-summary muted">계층을 탐색하거나 검색해 리소스를 선택하세요</span><button class="button" type="button" data-picker-action="cancel">취소</button>';
+    }
+    const canApply = allowEmpty || draftSelected.size > 0;
+    const clearBtn = allowEmpty && draftSelected.size > 0
+      ? '<button class="text-button" type="button" data-picker-action="clear-selected">선택 해제</button>'
+      : "";
+    return `<span class="picker-footer-summary" role="status">선택된 리소스 <strong>${draftSelected.size}</strong>개</span>${clearBtn}<button class="button" type="button" data-picker-action="cancel">취소</button><button class="button primary" type="button" data-picker-action="apply" ${canApply ? "" : "disabled"}>선택 적용</button>`;
+  };
 
   openDialog(title, bodyHtml, renderActionsHtml());
   if (dialogElement?.dataset) dialogElement.dataset.modalKind = "resource-picker";
@@ -501,7 +509,10 @@ export function openResourcePicker({
       const action = actionBtn.dataset.pickerAction;
       if (action === "cancel") {
         finishModal();
-      } else if (action === "apply" && multiple && draftSelected.size) {
+      } else if (action === "clear-selected" && multiple) {
+        draftSelected.clear();
+        updateResults();
+      } else if (action === "apply" && multiple && (allowEmpty || draftSelected.size)) {
         const result = [...draftSelected];
         finishModal(() => onSelect(result));
       } else if (action === "clear-scope") {

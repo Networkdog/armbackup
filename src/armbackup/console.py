@@ -100,6 +100,7 @@ from armbackup.resource_profiles import (
 from armbackup.restore import apply_plan, build_plan, load_snapshot, target_type
 from armbackup.schedule import schedule_status, validate_schedule, write_schedule
 from armbackup.state_view import (
+    FRESH_SECONDS,
     SNAPSHOT_MAX_AGE_SECONDS,
     InvalidStateView,
     StateRefresher,
@@ -208,6 +209,9 @@ class ConsoleConfig:
         days_raw = _clean_env(env.get("ARMBACKUP_ACTIVITY_DAYS", "2"))
         if not days_raw.isdecimal() or not 1 <= int(days_raw) <= 7:
             raise BackupError("ARMBACKUP_ACTIVITY_DAYS must be an integer in 1..7")
+        workers_raw = _clean_env(env.get("ARMBACKUP_WORKERS", "8")) or "8"
+        if not workers_raw.isdecimal() or not 1 <= int(workers_raw) <= 32:
+            raise BackupError("ARMBACKUP_WORKERS must be an integer in 1..32")
         env_log = {name: _clean_env(env.get(name, "")) for name in LOG_ENV_KEYS}
         raw_log: object = None
         if any(env_log.values()):
@@ -235,7 +239,7 @@ class ConsoleConfig:
                 "microsoft.network/virtualnetworks": "2024-05-01",
             },
             collections={},
-            workers=3,
+            workers=int(workers_raw),
             retries=4,
             timeout=60,
             allow_preview=False,
@@ -450,6 +454,30 @@ def resource_created_at(raw: JsonObject | None) -> str:
     return ""
 
 
+def _snapshot_ui_raw(body: JsonObject | None, fallback_tags: JsonObject | None = None) -> JsonObject:
+    """Builds a compact UI snapshot stub preserving tags and ARM ID references without duplicating full properties."""
+    tags = (
+        dict(body["tags"])
+        if isinstance(body, dict) and isinstance(body.get("tags"), dict)
+        else dict(fallback_tags or {})
+    )
+    refs: list[JsonObject] = []
+    if isinstance(body, dict):
+        seen_refs: set[str] = set()
+        for item in references(body):
+            rid = str(item["id"])
+            rkey = rid.lower()
+            if rkey not in seen_refs:
+                seen_refs.add(rkey)
+                refs.append({"id": rid})
+    compact: JsonObject = {}
+    if tags:
+        compact["tags"] = tags
+    if refs:
+        compact["references"] = refs
+    return compact
+
+
 class LiveConsole:
     def __init__(
         self, config: ConsoleConfig, arm: Arm, archive: BrowseArchive,
@@ -470,6 +498,9 @@ class LiveConsole:
         self.tenant_id = ""
         self.seed_dir: Path | None = None
         self.on_state_change: Callable[[], None] = lambda: None
+        self._view_cache_lock = threading.Lock()
+        self._view_cache: tuple[str, str, JsonObject] | None = None
+        self._collect_ctx = threading.local()
         self.catalog = CatalogManager(
             archive,
             inventory_scope=config.inventory_scope,
@@ -724,176 +755,215 @@ class LiveConsole:
         if limit is None:
             limit = 5000 if self.config.inventory_scope == "subscription" else 500
         result = list(items)
-        roots = [raw for raw in result if str(raw["type"]).lower() == AFD]
         seen = {str(raw["id"]).lower() for raw in result}
+        expandable_types = {LB, FW_POLICY, PRIVATE_DNS, VM, VMSS, WEB_SITE, STORAGE_ACCOUNT, AFD}
+        collection_by_type = {
+            LB: ("backendAddressPools", True),
+            FW_POLICY: ("ruleCollectionGroups", False),
+            PRIVATE_DNS: ("virtualNetworkLinks", False),
+            VM: ("extensions", False),
+            VMSS: ("extensions", False),
+        }
 
-        def children(parent: JsonObject, collection: str, api: str, *, strict_404: bool = True) -> list[JsonObject]:
-            try:
-                return list(self.arm.pages(parent["id"] + "/" + collection, api))
-            except ArmHttpError as exc:
-                parent_res = self.config.read_resource(parent["id"])
-                alt_api = self._fallback_ga_api(parent_res, api, exc)
-                if alt_api:
-                    return list(self.arm.pages(parent["id"] + "/" + collection, alt_api))
-                if exc.status == 403 and self.config.inventory_scope == "subscription":
-                    return []
-                if exc.status != 404:
+        def expand_parent(parent: JsonObject) -> tuple[set[str], list[JsonObject]]:
+            ptype = str(parent["type"]).lower()
+            removed_prefixes: set[str] = set()
+            discovered: list[JsonObject] = []
+
+            def children(target: JsonObject, collection: str, api: str, *, strict_404: bool = True) -> list[JsonObject]:
+                try:
+                    return list(self.arm.pages(target["id"] + "/" + collection, api))
+                except ArmHttpError as exc:
+                    target_res = self.config.read_resource(target["id"])
+                    alt_api = self._fallback_ga_api(target_res, api, exc)
+                    if alt_api:
+                        return list(self.arm.pages(target["id"] + "/" + collection, alt_api))
+                    if exc.status == 403 and self.config.inventory_scope == "subscription":
+                        return []
+                    if exc.status != 404:
+                        raise
+                    observed = self.observe(
+                        target_res, api, require_ownership=self.config.inventory_scope == "lab",
+                    )
+                    if observed["status"] == "missing":
+                        removed_prefixes.add(str(target["id"]).lower())
+                        return []
+                    if not strict_404 and self.config.inventory_scope == "subscription":
+                        return []
                     raise
-                observed = self.observe(parent_res, api,
-                                        require_ownership=self.config.inventory_scope == "lab")
-                if observed["status"] == "missing":
-                    prefix = parent["id"].lower()
-                    result[:] = [raw for raw in result if not (
-                        raw["id"].lower() == prefix or raw["id"].lower().startswith(prefix + "/"))]
-                    seen.difference_update({identifier for identifier in seen
-                                            if identifier == prefix or identifier.startswith(prefix + "/")})
-                    return []
-                if not strict_404 and self.config.inventory_scope == "subscription":
-                    return []
-                raise
 
-        for parent in [raw for raw in result if str(raw["type"]).lower() == LB]:
             parent_created = resource_created_at(parent)
-            for child in children(parent, "backendAddressPools", self._effective_api(LB)):
-                self.config.read_resource(child.get("id", ""))
-                child_created = resource_created_at(child) or parent_created
-                child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
-                         **({"createdTime": child_created} if child_created else {})}
-                if child["id"].lower() not in seen:
-                    result.append(child)
-                    seen.add(child["id"].lower())
-        for parent_type, collection_name in (
-            (FW_POLICY, "ruleCollectionGroups"),
-            (PRIVATE_DNS, "virtualNetworkLinks"),
-            (VM, "extensions"),
-            (VMSS, "extensions"),
-        ):
-            for parent in [raw for raw in result if str(raw["type"]).lower() == parent_type]:
-                if (
-                    parent_type == VMSS
-                    and str((parent.get("properties") or {}).get("orchestrationMode", "")).lower() == "flexible"
-                ):
-                    continue
-                parent_created = resource_created_at(parent)
-                for child in children(parent, collection_name, self._effective_api(parent_type), strict_404=False):
+            if ptype in collection_by_type:
+                collection_name, strict_404 = collection_by_type[ptype]
+                for child in children(parent, collection_name, self._effective_api(ptype), strict_404=strict_404):
                     self.config.read_resource(child.get("id", ""))
                     child_created = resource_created_at(child) or parent_created
-                    child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
-                             **({"createdTime": child_created} if child_created else {})}
-                    if child["id"].lower() not in seen:
-                        result.append(child)
-                        seen.add(child["id"].lower())
-        for parent in [raw for raw in result if str(raw["type"]).lower() == WEB_SITE]:
-            parent_created = resource_created_at(parent)
-            cfg_id = parent["id"] + "/config/web"
-            cfg_api = self._effective_api(WEB_SITE_CONFIG)
-            try:
-                cfg_raw = self.arm.request("GET", cfg_id, cfg_api)
-            except ArmHttpError as exc:
-                alt_api = self._fallback_ga_api(self.config.read_resource(cfg_id), cfg_api, exc)
-                if alt_api:
-                    try:
-                        cfg_raw = self.arm.request("GET", cfg_id, alt_api)
-                    except ArmHttpError as retry_exc:
-                        if retry_exc.status in {400, 403, 404, 405} and self.config.inventory_scope == "subscription":
-                            cfg_raw = None
-                        else:
-                            raise
-                elif exc.status in {400, 403, 404, 405} and self.config.inventory_scope == "subscription":
-                    cfg_raw = None
-                else:
-                    raise
-            if isinstance(cfg_raw, dict) and isinstance(cfg_raw.get("id"), str):
-                self.config.read_resource(cfg_raw["id"])
-                child_created = resource_created_at(cfg_raw) or parent_created
-                cfg_child = {
-                    **cfg_raw,
-                    "tags": parent.get("tags", {}),
-                    "ownershipParent": parent["id"],
-                    **({"createdTime": child_created} if child_created else {}),
-                }
-                if cfg_child["id"].lower() not in seen:
-                    result.append(cfg_child)
-                    seen.add(cfg_child["id"].lower())
-        for parent in [raw for raw in result if str(raw["type"]).lower() == STORAGE_ACCOUNT]:
-            acct_kind = str(parent.get("kind") or "").lower()
-            parent_created = resource_created_at(parent)
-            storage_subservices: list[tuple[str, str]] = []
-            if acct_kind != "filestorage":
-                storage_subservices.append(("blobServices", self._effective_api(STORAGE_BLOB_SERVICE)))
-            if acct_kind not in {"blobstorage", "blockblobstorage"}:
-                storage_subservices.append(("fileServices", self._effective_api(STORAGE_FILE_SERVICE)))
-            if acct_kind not in {"blobstorage", "blockblobstorage", "filestorage"}:
-                storage_subservices.append(("queueServices", self._effective_api(STORAGE_QUEUE_SERVICE)))
-                storage_subservices.append(("tableServices", self._effective_api(STORAGE_TABLE_SERVICE)))
-            for collection_name, svc_api in storage_subservices:
-                try:
-                    svc_children = children(parent, collection_name, svc_api, strict_404=False)
-                except ArmHttpError as exc:
-                    if exc.status in {400, 404, 405} and self.config.inventory_scope == "subscription":
-                        svc_children = []
-                    else:
-                        raise
-                for child in svc_children:
-                    self.config.read_resource(child.get("id", ""))
-                    child_created = resource_created_at(child) or parent_created
-                    child = {**child, "tags": parent.get("tags", {}), "ownershipParent": parent["id"],
-                             **({"createdTime": child_created} if child_created else {})}
-                    if child["id"].lower() not in seen:
-                        result.append(child)
-                        seen.add(child["id"].lower())
-            if acct_kind != "filestorage":
-                mgmt_id = parent["id"] + "/managementPolicies/default"
-                mgmt_api = self._effective_api(STORAGE_MANAGEMENT_POLICY)
-                try:
-                    mgmt_raw = self.arm.request("GET", mgmt_id, mgmt_api)
-                except ArmHttpError as exc:
-                    if exc.status in {400, 403, 404, 405}:
-                        mgmt_raw = None
-                    else:
-                        raise
-                if isinstance(mgmt_raw, dict) and isinstance(mgmt_raw.get("id"), str):
-                    self.config.read_resource(mgmt_raw["id"])
-                    child_created = resource_created_at(mgmt_raw) or parent_created
-                    mgmt_child = {
-                        **mgmt_raw,
+                    discovered.append({
+                        **child,
                         "tags": parent.get("tags", {}),
                         "ownershipParent": parent["id"],
                         **({"createdTime": child_created} if child_created else {}),
-                    }
-                    if mgmt_child["id"].lower() not in seen:
-                        result.append(mgmt_child)
-                        seen.add(mgmt_child["id"].lower())
-        for profile in roots:
-            profile_created = resource_created_at(profile)
-            for collection in ("afdEndpoints", "originGroups", "ruleSets", "securityPolicies"):
-                if profile["id"].lower() not in seen:
-                    break
-                for child in children(profile, collection, self._effective_api(AFD)):
-                    self.config.read_resource(child.get("id", ""))
-                    child_created = resource_created_at(child) or profile_created
-                    child = {**child, "tags": profile.get("tags", {}), "ownershipParent": profile["id"],
-                             **({"createdTime": child_created} if child_created else {})}
-                    if child["id"].lower() not in seen:
-                        result.append(child)
-                        seen.add(child["id"].lower())
-                    kind = str(child["type"]).lower()
-                    subcollection = {AFD_ENDPOINT: "routes", AFD_ORIGIN_GROUP: "origins", AFD_RULESET: "rules"}.get(kind)
-                    if subcollection:
-                        for nested in children(child, subcollection, self._effective_api(AFD)):
-                            self.config.read_resource(nested.get("id", ""))
-                            nested_created = resource_created_at(nested) or child_created
-                            nested = {**nested, "tags": profile.get("tags", {}), "ownershipParent": profile["id"],
-                                      **({"createdTime": nested_created} if nested_created else {})}
-                            if nested["id"].lower() not in seen:
-                                result.append(nested)
-                                seen.add(nested["id"].lower())
+                    })
+                return removed_prefixes, discovered
+
+            if ptype == WEB_SITE:
+                cfg_id = parent["id"] + "/config/web"
+                cfg_api = self._effective_api(WEB_SITE_CONFIG)
+                try:
+                    cfg_raw: JsonObject | None = self.arm.request("GET", cfg_id, cfg_api)
+                except ArmHttpError as exc:
+                    alt_api = self._fallback_ga_api(self.config.read_resource(cfg_id), cfg_api, exc)
+                    if alt_api:
+                        try:
+                            cfg_raw = self.arm.request("GET", cfg_id, alt_api)
+                        except ArmHttpError as retry_exc:
+                            if retry_exc.status in {400, 403, 404, 405} and self.config.inventory_scope == "subscription":
+                                cfg_raw = None
+                            else:
+                                raise
+                    elif exc.status in {400, 403, 404, 405} and self.config.inventory_scope == "subscription":
+                        cfg_raw = None
+                    else:
+                        raise
+                if isinstance(cfg_raw, dict) and isinstance(cfg_raw.get("id"), str):
+                    self.config.read_resource(cfg_raw["id"])
+                    child_created = resource_created_at(cfg_raw) or parent_created
+                    discovered.append({
+                        **cfg_raw,
+                        "tags": parent.get("tags", {}),
+                        "ownershipParent": parent["id"],
+                        **({"createdTime": child_created} if child_created else {}),
+                    })
+                return removed_prefixes, discovered
+
+            if ptype == STORAGE_ACCOUNT:
+                acct_kind = str(parent.get("kind") or "").lower()
+                storage_subservices: list[tuple[str, str]] = []
+                if acct_kind != "filestorage":
+                    storage_subservices.append(("blobServices", self._effective_api(STORAGE_BLOB_SERVICE)))
+                if acct_kind not in {"blobstorage", "blockblobstorage"}:
+                    storage_subservices.append(("fileServices", self._effective_api(STORAGE_FILE_SERVICE)))
+                if acct_kind not in {"blobstorage", "blockblobstorage", "filestorage"}:
+                    storage_subservices.append(("queueServices", self._effective_api(STORAGE_QUEUE_SERVICE)))
+                    storage_subservices.append(("tableServices", self._effective_api(STORAGE_TABLE_SERVICE)))
+                for collection_name, svc_api in storage_subservices:
+                    try:
+                        svc_children = children(parent, collection_name, svc_api, strict_404=False)
+                    except ArmHttpError as exc:
+                        if exc.status in {400, 404, 405} and self.config.inventory_scope == "subscription":
+                            svc_children = []
+                        else:
+                            raise
+                    for child in svc_children:
+                        self.config.read_resource(child.get("id", ""))
+                        child_created = resource_created_at(child) or parent_created
+                        discovered.append({
+                            **child,
+                            "tags": parent.get("tags", {}),
+                            "ownershipParent": parent["id"],
+                            **({"createdTime": child_created} if child_created else {}),
+                        })
+                if acct_kind != "filestorage":
+                    mgmt_id = parent["id"] + "/managementPolicies/default"
+                    mgmt_api = self._effective_api(STORAGE_MANAGEMENT_POLICY)
+                    try:
+                        mgmt_raw: JsonObject | None = self.arm.request("GET", mgmt_id, mgmt_api)
+                    except ArmHttpError as exc:
+                        if exc.status in {400, 403, 404, 405}:
+                            mgmt_raw = None
+                        else:
+                            raise
+                    if isinstance(mgmt_raw, dict) and isinstance(mgmt_raw.get("id"), str):
+                        self.config.read_resource(mgmt_raw["id"])
+                        child_created = resource_created_at(mgmt_raw) or parent_created
+                        discovered.append({
+                            **mgmt_raw,
+                            "tags": parent.get("tags", {}),
+                            "ownershipParent": parent["id"],
+                            **({"createdTime": child_created} if child_created else {}),
+                        })
+                return removed_prefixes, discovered
+
+            if ptype == AFD:
+                profile_key = str(parent["id"]).lower()
+                for collection in ("afdEndpoints", "originGroups", "ruleSets", "securityPolicies"):
+                    if profile_key in removed_prefixes:
+                        break
+                    for child in children(parent, collection, self._effective_api(AFD)):
+                        self.config.read_resource(child.get("id", ""))
+                        child_created = resource_created_at(child) or parent_created
+                        enriched_child = {
+                            **child,
+                            "tags": parent.get("tags", {}),
+                            "ownershipParent": parent["id"],
+                            **({"createdTime": child_created} if child_created else {}),
+                        }
+                        discovered.append(enriched_child)
+                        kind = str(child["type"]).lower()
+                        subcollection = {
+                            AFD_ENDPOINT: "routes",
+                            AFD_ORIGIN_GROUP: "origins",
+                            AFD_RULESET: "rules",
+                        }.get(kind)
+                        if subcollection:
+                            for nested in children(child, subcollection, self._effective_api(AFD)):
+                                self.config.read_resource(nested.get("id", ""))
+                                nested_created = resource_created_at(nested) or child_created
+                                discovered.append({
+                                    **nested,
+                                    "tags": parent.get("tags", {}),
+                                    "ownershipParent": parent["id"],
+                                    **({"createdTime": nested_created} if nested_created else {}),
+                                })
+            return removed_prefixes, discovered
+
+        parents = [
+            raw for raw in result
+            if str(raw["type"]).lower() in expandable_types
+            and not (
+                str(raw["type"]).lower() == VMSS
+                and str((raw.get("properties") or {}).get("orchestrationMode", "")).lower() == "flexible"
+            )
+        ]
+        if len(parents) > 1 and self.config.capture.workers > 1:
+            with ThreadPoolExecutor(max_workers=min(len(parents), self.config.capture.workers)) as pool:
+                batches = list(pool.map(expand_parent, parents))
+        else:
+            batches = [expand_parent(parent) for parent in parents]
+
+        all_removed: set[str] = set()
+        for removed_prefixes, _ in batches:
+            all_removed.update(removed_prefixes)
+        if all_removed:
+            result[:] = [
+                raw for raw in result
+                if not any(
+                    str(raw["id"]).lower() == prefix or str(raw["id"]).lower().startswith(prefix + "/")
+                    for prefix in all_removed
+                )
+            ]
+            seen = {str(raw["id"]).lower() for raw in result}
+
+        for _, discovered in batches:
+            for child in discovered:
+                cid = str(child["id"]).lower()
+                if cid in seen or any(cid == prefix or cid.startswith(prefix + "/") for prefix in all_removed):
+                    continue
+                result.append(child)
+                seen.add(cid)
         if len(result) > limit:
             raise BackupError(f"Expanded inventory exceeds {limit} resources")
         return sorted(result, key=lambda raw: str(raw["id"]).lower())
 
-    def observe(self, resource: Resource, api: str, *, require_ownership: bool | None = None,
-                target_scope: str | None = None) -> JsonObject:
+    def observe(
+        self,
+        resource: Resource,
+        api: str,
+        *,
+        require_ownership: bool | None = None,
+        target_scope: str | None = None,
+        parent_lookup: Callable[[str], JsonObject | None] | None = None,
+    ) -> JsonObject:
         self.config.resource(resource.id, target_scope)
         if require_ownership is None:
             require_ownership = self.config.inventory_scope == "lab"
@@ -926,12 +996,16 @@ class LiveConsole:
             owner_id = ownership_parent(resource.id)
             if not owner_id:
                 raise BackupError("Owned resource parent could not be identified")
-            parent_kind = arm_identity(owner_id)[0]
-            try:
-                parent = self.arm.request("GET", owner_id, self._effective_api(parent_kind))
-            except (ArmHttpError, BackupError) as exc:
-                return {"status": "error", "code": "OwnershipParentUnconfirmed: " + str(exc),
-                        "observedAt": utc_now(), "apiVersion": api}
+            cached_parent = parent_lookup(owner_id.lower()) if parent_lookup is not None else None
+            if cached_parent is not None:
+                parent = cached_parent
+            else:
+                parent_kind = arm_identity(owner_id)[0]
+                try:
+                    parent = self.arm.request("GET", owner_id, self._effective_api(parent_kind))
+                except (ArmHttpError, BackupError) as exc:
+                    return {"status": "error", "code": "OwnershipParentUnconfirmed: " + str(exc),
+                            "observedAt": utc_now(), "apiVersion": api}
             ownership_tags = parent.get("tags", {})
         if require_ownership and ownership_tags.get("armbackupLab") != self.config.lab_id:
             return {"status": "error", "code": "LabOwnershipChanged", "observedAt": utc_now(),
@@ -1117,15 +1191,23 @@ class LiveConsole:
         return self.read_run(run_id)
 
     def collect_state(self) -> JsonObject:
-        state = self.state()
-        if self.snapshot_only:
-            state["changeHistory"] = self.archive_history()
-            try:
-                state["relations"] = self.live_bundle_inventory()
-            except BackupError as exc:
-                state["relations"] = {"status": "Unavailable", "error": str(exc)}
-                state["warnings"].append(f"Relations: {exc}")
-        return state
+        self._collect_ctx.active = True
+        self._collect_ctx.snapshot_inputs = None
+        self._collect_ctx.archive_inputs = None
+        try:
+            state = self.state()
+            if self.snapshot_only:
+                state["changeHistory"] = self.archive_history()
+                try:
+                    state["relations"] = self.live_bundle_inventory()
+                except BackupError as exc:
+                    state["relations"] = {"status": "Unavailable", "error": str(exc)}
+                    state["warnings"].append(f"Relations: {exc}")
+            return state
+        finally:
+            self._collect_ctx.active = False
+            self._collect_ctx.snapshot_inputs = None
+            self._collect_ctx.archive_inputs = None
 
     def policy_targets(self, resources: dict[str, JsonObject], observations: dict[str, JsonObject],
                        policy: JsonObject) -> set[str]:
@@ -1280,15 +1362,50 @@ class LiveConsole:
                     existing_overflow["createdTime"] = res_item["createdAt"]
 
         observations: dict[str, JsonObject] = {}
+        require_own = self.config.inventory_scope == "lab"
+        root_items: list[tuple[str, JsonObject]] = []
+        child_items: list[tuple[str, JsonObject]] = []
+        for rid, raw in resources.items():
+            rtype = str(raw["type"]).lower()
+            if rtype.startswith((AFD + "/", LB + "/")) or (
+                require_own and rtype.startswith(CONTAINED_PARENT_PREFIXES)
+            ):
+                child_items.append((rid, raw))
+            else:
+                root_items.append((rid, raw))
 
-        def observe_resource(item: tuple[str, JsonObject]) -> tuple[str, JsonObject]:
+        def observe_root(item: tuple[str, JsonObject]) -> tuple[str, JsonObject]:
             rid, raw = item
             resource = self.config.read_resource(raw["id"])
             api = self._effective_api(resource.type)
-            return rid, self.observe(resource, api, require_ownership=self.config.inventory_scope == "lab")
+            return rid, self.observe(resource, api, require_ownership=require_own)
 
         with ThreadPoolExecutor(max_workers=self.config.capture.workers) as pool:
-            observations.update(pool.map(observe_resource, resources.items()))
+            if root_items:
+                observations.update(pool.map(observe_root, root_items))
+            if child_items:
+                present_parents = {
+                    rid: obs["raw"]
+                    for rid, obs in observations.items()
+                    if obs.get("status") == "present" and isinstance(obs.get("raw"), dict)
+                }
+
+                def observe_child(item: tuple[str, JsonObject]) -> tuple[str, JsonObject]:
+                    rid, raw = item
+                    resource = self.config.read_resource(raw["id"])
+                    api = self._effective_api(resource.type)
+                    return rid, self.observe(
+                        resource,
+                        api,
+                        require_ownership=require_own,
+                        parent_lookup=present_parents.get,
+                    )
+
+                observations.update(pool.map(observe_child, child_items))
+
+        if getattr(self._collect_ctx, "active", False):
+            self._collect_ctx.archive_inputs = (all_run_names, v2_catalog_runs)
+            self._collect_ctx.snapshot_inputs = (inventory, observations)
         activity_status = "Available"
         group_resources: dict[str, list[str]] = (
             {} if self.config.inventory_scope == "subscription" else {self.config.group: []}
@@ -1321,7 +1438,7 @@ class LiveConsole:
 
         # Precompute canonical live configuration bodies & SHA-256 once so unchanged historical
         # snapshots in the 30-run window require zero Blob Range GETs.
-        live_configs: dict[str, tuple[JsonObject | None, str, list[str], bool]] = {}
+        live_configs: dict[str, tuple[JsonObject | None, str, list[str], bool, JsonObject]] = {}
         for rid, observed in observations.items():
             kind = self.config.read_resource(resources[rid]["id"]).type
             observed_raw = observed.get("raw")
@@ -1339,11 +1456,88 @@ class LiveConsole:
                     cfg_sha = digest(encode_json(cfg_body))
                 except BackupError as exc:
                     res_warnings.append(str(exc))
-            live_configs[rid] = (cfg_body, cfg_sha, res_warnings, settled)
+            live_configs[rid] = (cfg_body, cfg_sha, res_warnings, settled, _snapshot_ui_raw(cfg_body))
 
         dto_runs: list[JsonObject] = []
         label_names = set(self.archive.names("console/labels"))
         chunk_env_cache: dict[str, JsonObject] = {}
+
+        v1_prev_diffs: dict[tuple[str, str], JsonObject] = {}
+        if loaded_v1_runs:
+            prior_valid: dict[str, tuple[str, JsonObject | None, str]] = {}
+            for cand_run_id, cand_kind, cand_cat in reversed(effective_candidates):
+                if cand_kind == "v2" and cand_cat is not None:
+                    if cand_cat.get("kind") == "safety" or not cand_cat.get("verified"):
+                        continue
+                    for c_res in cand_cat.get("resources", []):
+                        c_rid = str(c_res["resourceId"]).lower()
+                        if bool(c_res.get("validConfig")) and not is_in_progress_provisioning(
+                            c_res.get("provisioningState"),
+                        ):
+                            prior_valid[c_rid] = (cand_run_id, None, str(c_res.get("configSha256") or ""))
+                    continue
+                cand_v1 = loaded_v1_runs.get(cand_run_id)
+                if not cand_v1 or not cand_v1.get("verified") or cand_v1["manifest"].get("kind") == "safety":
+                    continue
+                for env in cand_v1["envelopes"]:
+                    e_rid = str(env["resourceId"]).lower()
+                    e_type = str(env["resourceType"]).lower()
+                    e_valid = True
+                    e_sha = ""
+                    try:
+                        e_cfg = configuration(env["raw"], e_type)
+                        e_sha = digest(encode_json(e_cfg))
+                        if is_in_progress_provisioning(
+                            (env["raw"].get("properties") or {}).get("provisioningState")
+                            if isinstance(env["raw"].get("properties"), dict) else None,
+                        ):
+                            e_valid = False
+                    except BackupError:
+                        e_valid = False
+                    prev_info = prior_valid.get(e_rid)
+                    if not e_valid:
+                        v1_prev_diffs[(cand_run_id, e_rid)] = {
+                            "beforeRunId": prev_info[0] if prev_info else "",
+                            "kind": "unknown",
+                            "propertyCount": 0,
+                            "truncated": False,
+                        }
+                        continue
+                    if prev_info is None:
+                        v1_prev_diffs[(cand_run_id, e_rid)] = {
+                            "beforeRunId": "",
+                            "kind": "baseline",
+                            "propertyCount": 0,
+                            "truncated": False,
+                        }
+                    else:
+                        prev_run_id, prev_env, prev_sha = prev_info
+                        if e_sha and e_sha == prev_sha:
+                            v1_prev_diffs[(cand_run_id, e_rid)] = {
+                                "beforeRunId": prev_run_id,
+                                "kind": "unchanged",
+                                "propertyCount": 0,
+                                "truncated": False,
+                            }
+                        elif prev_env is not None:
+                            step_cmp = compare(
+                                prev_env,
+                                {"status": "present", "raw": env["raw"], "apiVersion": env["captureApiVersion"]},
+                                e_type,
+                                complete=True,
+                            )
+                            step_kind = (
+                                "unchanged" if step_cmp["status"] == "same"
+                                else "unknown" if step_cmp["status"] == "unknown"
+                                else "changed"
+                            )
+                            v1_prev_diffs[(cand_run_id, e_rid)] = {
+                                "beforeRunId": prev_run_id,
+                                "kind": step_kind,
+                                "propertyCount": len(step_cmp["diffs"]),
+                                "truncated": bool(step_cmp["truncated"]),
+                            }
+                    prior_valid[e_rid] = (cand_run_id, env, e_sha)
 
         for run_id, source_kind, cat_item in effective_candidates:
             if source_kind == "v2" and cat_item is not None:
@@ -1376,8 +1570,8 @@ class LiveConsole:
                 for res_item in cat_item.get("resources", []):
                     rid = str(res_item["resourceId"]).lower()
                     kind = str(res_item["resourceType"]).lower()
-                    live_cfg_body, live_cfg_sha, _, live_settled = live_configs.get(
-                        rid, (None, "", [], False),
+                    live_cfg_body, live_cfg_sha, _, live_settled, live_ui_raw = live_configs.get(
+                        rid, (None, "", [], False, {}),
                     )
                     obs = observations[rid]
                     blocked_reason = str(res_item.get("blockedReason") or "")
@@ -1398,7 +1592,7 @@ class LiveConsole:
                         and res_item.get("configSha256")
                         and res_item.get("configSha256") == live_cfg_sha
                     ):
-                        body = deepcopy(live_cfg_body)
+                        ui_raw = _snapshot_ui_raw(live_cfg_body, res_item.get("tags")) if res_item.get("tags") != (live_cfg_body.get("tags") or {}) else live_ui_raw
                         api_changed = bool(cap_api and obs_api and cap_api != obs_api)
                         result: JsonObject = {
                             "diffs": [],
@@ -1437,13 +1631,26 @@ class LiveConsole:
                             body = configuration(envelope["raw"], kind)
                         except BackupError:
                             body = {}
+                        ui_raw = _snapshot_ui_raw(body, res_item.get("tags"))
 
+                    raw_prev = res_item.get("prevDiff")
+                    prev_meta: JsonObject | None = (
+                        {
+                            "beforeRunId": str(raw_prev.get("beforeRunId") or ""),
+                            "kind": str(raw_prev.get("kind") or "unknown"),
+                            "propertyCount": int(raw_prev.get("propertyCount") or 0),
+                            "truncated": bool(raw_prev.get("truncated")),
+                        }
+                        if isinstance(raw_prev, dict) else None
+                    )
                     snapshots.append({
                         "resourceId": res_item["resourceId"],
                         "apiVersion": res_item["captureApiVersion"],
                         "complete": verified,
                         "capturedAt": res_item["capturedAt"],
-                        "raw": body,
+                        "raw": ui_raw,
+                        "configSha256": str(res_item.get("configSha256") or ""),
+                        **({"prevDiff": prev_meta} if prev_meta is not None else {}),
                         "comparison": result,
                         "restoreSupported": not blocked_reason,
                         "blockedReason": blocked_reason,
@@ -1501,8 +1708,10 @@ class LiveConsole:
             for envelope in run["envelopes"]:
                 rid, kind = str(envelope["resourceId"]).lower(), str(envelope["resourceType"])
                 result = compare(envelope, observations[rid], kind, complete=run["verified"])
+                v1_cfg_sha = ""
                 try:
                     body = configuration(envelope["raw"], kind)
+                    v1_cfg_sha = digest(encode_json(body))
                 except BackupError:
                     body = {}
                 blocked_reason = ""
@@ -1520,10 +1729,14 @@ class LiveConsole:
                         raise BackupError("Restore requires an explicitly marked LAB workload")
                 except BackupError as exc:
                     blocked_reason = str(exc)
+                v1_prev = v1_prev_diffs.get((str(manifest["runId"]), rid))
                 snapshots.append({
                     "resourceId": envelope["resourceId"], "apiVersion": envelope["captureApiVersion"],
                     "complete": run["verified"], "capturedAt": envelope["capturedAt"],
-                    "raw": body, "comparison": result, "restoreSupported": not blocked_reason,
+                    "raw": _snapshot_ui_raw(body, snapshot_tags(envelope)),
+                    "configSha256": v1_cfg_sha,
+                    **({"prevDiff": v1_prev} if v1_prev is not None else {}),
+                    "comparison": result, "restoreSupported": not blocked_reason,
                     "blockedReason": blocked_reason, "omittedCount": len(omitted),
                 })
             dto_runs.append({
@@ -1549,7 +1762,7 @@ class LiveConsole:
         dto_current: JsonObject = {}
         for rid, observed in observations.items():
             observed_raw = observed.get("raw")
-            live_cfg_body, _, resource_warnings, _ = live_configs[rid]
+            live_cfg_body, _, resource_warnings, _, _ = live_configs[rid]
             current_body: JsonObject | None = None
             if observed_raw is not None and live_cfg_body is not None:
                 current_body = {
@@ -1600,8 +1813,8 @@ class LiveConsole:
                 if not isinstance(label, str) or len(label) > 120:
                     raise BackupError("Stored backup label is invalid")
             kind = str(res_item["resourceType"]).lower()
-            live_cfg_body, live_cfg_sha, _, live_settled = live_configs.get(
-                rid_key, (None, "", [], False),
+            live_cfg_body, live_cfg_sha, _, live_settled, live_ui_raw = live_configs.get(
+                rid_key, (None, "", [], False, {}),
             )
             obs = observations[rid_key]
             blocked_reason = str(res_item.get("blockedReason") or "")
@@ -1620,7 +1833,7 @@ class LiveConsole:
                 and res_item.get("configSha256")
                 and res_item.get("configSha256") == live_cfg_sha
             ):
-                body = deepcopy(live_cfg_body)
+                ov_ui_raw = _snapshot_ui_raw(live_cfg_body, res_item.get("tags")) if res_item.get("tags") != (live_cfg_body.get("tags") or {}) else live_ui_raw
                 api_changed = bool(cap_api and obs_api and cap_api != obs_api)
                 overflow_cmp: JsonObject = {
                     "diffs": [],
@@ -1658,12 +1871,14 @@ class LiveConsole:
                     body = configuration(envelope["raw"], kind)
                 except BackupError:
                     body = {}
+                ov_ui_raw = _snapshot_ui_raw(body, res_item.get("tags"))
             latest_sources[rid_key] = {
                 "resourceId": res_item["resourceId"],
                 "apiVersion": res_item["captureApiVersion"],
                 "complete": True,
                 "capturedAt": res_item["capturedAt"],
-                "raw": body,
+                "raw": ov_ui_raw,
+                "configSha256": str(res_item.get("configSha256") or ""),
                 "comparison": overflow_cmp,
                 "restoreSupported": not blocked_reason,
                 "blockedReason": blocked_reason,
@@ -1786,6 +2001,41 @@ class LiveConsole:
         }))
         return StateView(self.archive, self.config.scope, identity)
 
+    def _read_cached_view(self, view: StateView, *, direct_only: bool = False) -> JsonObject | None:
+        pointer = self.archive.read_pointer(view.pointer)
+        if pointer is not None:
+            with self._view_cache_lock:
+                cached_entry = self._view_cache
+            if (
+                cached_entry is not None
+                and cached_entry[0] == view.key
+                and cached_entry[1] == pointer[1]
+            ):
+                base_state = cached_entry[2]
+                base_mv = base_state["materializedView"]
+                created_at = str(base_mv["createdAt"])
+                moment = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+                age = (datetime.now(UTC) - moment).total_seconds()
+                if age < 0:
+                    raise InvalidStateView("State view timestamp is in the future", {view.pointer: pointer[1]})
+                return {
+                    **base_state,
+                    "materializedView": {
+                        **base_mv,
+                        "expired": age > FRESH_SECONDS,
+                        "requiresLiveRefresh": True,
+                    },
+                }
+        loaded = view.read(
+            direct_only=direct_only,
+            prefetched_pointer=pointer,
+            object_lookup=self.views.cached_by_sha,
+        )
+        if loaded is not None and pointer is not None:
+            with self._view_cache_lock:
+                self._view_cache = (view.key, pointer[1], loaded)
+        return loaded
+
     def initial_state(self, *, fresh: bool = False) -> JsonObject:
         if self.snapshot_only:
             return self.stored_state()
@@ -1794,8 +2044,10 @@ class LiveConsole:
         view = self.state_view()
         recovery: JsonObject | None = None
         try:
-            cached = view.read()
+            cached = self._read_cached_view(view)
         except InvalidStateView as exc:
+            with self._view_cache_lock:
+                self._view_cache = None
             removed = view.repair(exc)
             recovery = {"status": "Rebuilding", "deletedArtifacts": len(removed), "reason": str(exc)}
             self.views.invalidate()
@@ -1815,8 +2067,10 @@ class LiveConsole:
         collection = view.collection_status()
         active_ops = self.active_operations()
         try:
-            cached = view.read(direct_only=True)
+            cached = self._read_cached_view(view, direct_only=True)
         except InvalidStateView as exc:
+            with self._view_cache_lock:
+                self._view_cache = None
             return {"mode": "live-lab", "statePending": True,
                     "workspace": self.public_context(), "collection": collection,
                     "activeOperations": active_ops,
@@ -1892,9 +2146,13 @@ class LiveConsole:
             return self._archive_history_impl()
 
     def _archive_history_impl(self) -> JsonObject:
-        self.guard_scope()
-        all_names = set(self.archive.names("runs", limit=10000))
-        v2_runs = self.catalog.reconcile(locked=False)
+        shared_archive = getattr(self._collect_ctx, "archive_inputs", None)
+        if shared_archive is not None:
+            all_names, v2_runs = shared_archive
+        else:
+            self.guard_scope()
+            all_names = set(self.archive.names("runs", limit=10000))
+            v2_runs = self.catalog.reconcile(locked=False)
         v2_ids = {str(item["runId"]) for item in v2_runs}
         legacy_ids = sorted(
             {

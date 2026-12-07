@@ -51,12 +51,39 @@ export function dayCellInnerHtml(count, { deleted = false } = {}) {
   return "";
 }
 
+const DATE_FORMATTERS = new Map();
+const DATE_KEY_CACHE = new Map();
+
+function getDateKeyFormatter(timezone) {
+  let fmt = DATE_FORMATTERS.get(timezone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
+    });
+    DATE_FORMATTERS.set(timezone, fmt);
+  }
+  return fmt;
+}
+
 export function dateKey(value, timezone = "Asia/Seoul") {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit",
-  }).formatToParts(new Date(value));
-  const map = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${map.year}-${map.month}-${map.day}`;
+  const cacheKey = typeof value === "string" ? `${timezone}\0${value}` : "";
+  if (cacheKey) {
+    const hit = DATE_KEY_CACHE.get(cacheKey);
+    if (hit !== undefined) return hit;
+  }
+  const parts = getDateKeyFormatter(timezone).formatToParts(new Date(value));
+  let year = "", month = "", day = "";
+  for (const part of parts) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+  }
+  const formatted = `${year}-${month}-${day}`;
+  if (cacheKey) {
+    if (DATE_KEY_CACHE.size >= 4096) DATE_KEY_CACHE.clear();
+    DATE_KEY_CACHE.set(cacheKey, formatted);
+  }
+  return formatted;
 }
 
 export function dateNumber(key) {

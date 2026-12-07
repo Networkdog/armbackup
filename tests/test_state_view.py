@@ -303,3 +303,19 @@ def test_cache_delete_rejects_non_cache_paths(tmp_path, name):
     with archive.guard("state-view"), pytest.raises(BackupError, match="Only intermediate"):
         archive.delete_view_artifact(name, digest(b"preserved"))
     assert archive.get(name) == b"preserved"
+
+
+def test_marker_persists_content_sha256_and_read_skips_state_rehash(tmp_path, monkeypatch):
+    import armbackup.state_view as module
+
+    archive, view, state = setup(tmp_path)
+    built = view.build(lambda: state)
+    expected_csha = built["materializedView"]["contentSha256"]
+    marker_name = archive.names("console/views/complete")[0]
+    marker_doc = json.loads(archive.get(marker_name))
+    assert marker_doc["contentSha256"] == expected_csha
+
+    monkeypatch.setattr(module, "display_content_hash", Mock(side_effect=AssertionError("Must not re-serialize state")))
+    cached = view.read(direct_only=True)
+    assert cached["materializedView"]["contentSha256"] == expected_csha
+

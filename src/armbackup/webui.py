@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hmac
 import html
 import json
@@ -182,9 +183,30 @@ class ConsoleHandler(PreviewHandler):
         if body:
             self.wfile.write(content)
 
+    def _accepts_gzip(self) -> bool:
+        raw = self.headers.get("Accept-Encoding", "")
+        if not raw:
+            return False
+        for part in raw.split(","):
+            token, _, params = part.strip().partition(";")
+            if token.strip().lower() != "gzip":
+                continue
+            if re.search(r"\bq\s*=\s*0(?:\.0+)?\b", params, re.IGNORECASE):
+                return False
+            return True
+        return False
+
     def _json(self, data: JsonObject, status: int = 200, *, body: bool = True,
               headers: tuple[tuple[str, str], ...] = ()) -> None:
-        self._send(status, encode_json(data), "application/json; charset=utf-8", body=body, headers=headers)
+        raw = encode_json(data)
+        if (
+            len(raw) >= 4096
+            and self._accepts_gzip()
+            and not any(name.lower() == "content-encoding" for name, _ in headers)
+        ):
+            raw = gzip.compress(raw, compresslevel=1)
+            headers = (*headers, ("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding"))
+        self._send(status, raw, "application/json; charset=utf-8", body=body, headers=headers)
 
     def _session_cookie(self) -> str:
         for part in self.headers.get("Cookie", "").split(";"):

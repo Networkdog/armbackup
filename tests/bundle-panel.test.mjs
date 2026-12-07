@@ -1029,6 +1029,160 @@ test("AI agent pre-analysis gate shows waiting message and hides step 03 until t
   panel.destroy();
 });
 
+test("co-executed backup resource scope excludes the primary target resource and its direct companions", async () => {
+  const kvId = "/subscriptions/s1/resourceGroups/AOAI-STUDY-RG/providers/Microsoft.KeyVault/vaults/kv-azureaia676025102465";
+  const stId = "/subscriptions/s1/resourceGroups/AOAI-STUDY-RG/providers/Microsoft.Storage/storageAccounts/ststudyvault01";
+  const nsgId = "/subscriptions/s1/resourceGroups/AOAI-STUDY-RG/providers/Microsoft.Network/networkSecurityGroups/nsg-study-01";
+  const pipCompanionId = "/subscriptions/s1/resourceGroups/AOAI-STUDY-RG/providers/Microsoft.Network/publicIPAddresses/pip-kv-companion";
+
+  // 1. Run with ONLY primary + direct companion -> extra bundle scope control is hidden completely
+  const companionOnlyGraph = {
+    nodes: [
+      { id: kvId, name: "kv-azureaia676025102465", label: "Key Vault", icon: "shield", resourceType: "microsoft.keyvault/vaults", restoreSupported: true, parentId: null, excluded: [], tags: {}, cloneHints: {} },
+      { id: pipCompanionId, name: "pip-kv-companion", label: "Public IP Address", icon: "globe", resourceType: "microsoft.network/publicipaddresses", restoreSupported: true, parentId: null, excluded: [], tags: {}, cloneHints: {} },
+    ],
+    edges: [{ from: kvId, to: pipCompanionId, kind: "reference", relation: "required", relationClass: "exclusive", path: "properties.pip.id" }],
+    addresses: [],
+  };
+  const singlePanel = Object.create(BundlePanel.prototype);
+  Object.assign(singlePanel, {
+    alive: true,
+    embedded: true,
+    intent: "clone",
+    graph: companionOnlyGraph,
+    state: { workspace: { subscription: "s1" }, current: {}, scopes: [], resources: [] },
+    model: {
+      runId: "run-1",
+      primaryResourceIds: [kvId],
+      selected: [kvId],
+      includeRelated: true,
+      excludedRelated: [],
+      mode: "clone",
+      cloneNameMode: "prefix",
+      clonePrefix: "copy",
+      targetGroup: "RG-AIFOUNDRY-POC",
+    },
+  });
+  assert.equal(singlePanel.extraBundleBranchHtml(""), "");
+
+  // 2. Run with primary target + 2 other independent resources -> primary target NEVER appears in extra scope bar or modal!
+  const multiGraph = {
+    nodes: [
+      ...companionOnlyGraph.nodes,
+      { id: stId, name: "ststudyvault01", label: "Storage Account", icon: "storage", resourceType: "microsoft.storage/storageaccounts", restoreSupported: true, parentId: null, excluded: [], tags: {}, cloneHints: {} },
+      { id: nsgId, name: "nsg-study-01", label: "Network Security Group", icon: "shield", resourceType: "microsoft.network/networksecuritygroups", restoreSupported: true, parentId: null, excluded: [], tags: {}, cloneHints: {} },
+    ],
+    edges: companionOnlyGraph.edges,
+    addresses: [],
+  };
+
+  let capturedDialog = null;
+  const dialogListeners = new Map();
+  const fakeDialog = {
+    open: false,
+    dataset: {},
+    ownerDocument: { querySelector: () => null },
+    addEventListener(type, fn) {
+      const list = dialogListeners.get(type) || [];
+      list.push(fn);
+      dialogListeners.set(type, list);
+    },
+    querySelector(sel) {
+      if (sel === "#dialog-actions") {
+        return {
+          set innerHTML(val) { capturedDialog.actionsHtml = val; },
+          get innerHTML() { return capturedDialog?.actionsHtml || ""; },
+        };
+      }
+      return null;
+    },
+    querySelectorAll: () => [],
+  };
+  const root = { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+  const panel = Object.create(BundlePanel.prototype);
+  Object.assign(panel, {
+    alive: true,
+    embedded: true,
+    intent: "clone",
+    root,
+    graph: multiGraph,
+    dialogElement: fakeDialog,
+    openDialog: (title, bodyHtml, actionsHtml) => {
+      fakeDialog.open = true;
+      capturedDialog = { title, bodyHtml, actionsHtml };
+    },
+    closeDialog: () => { fakeDialog.open = false; },
+    state: {
+      workspace: { subscription: "s1", subscriptionName: "Lab-Internal" },
+      current: { [kvId.toLowerCase()]: { status: "present" } },
+      scopes: [],
+      resources: [],
+    },
+    targets: { enabled: true, loaded: true, currentSubscription: "s1", subscriptions: [{ subscriptionId: "s1", name: "Lab-Internal" }], groups: { s1: [{ name: "RG-AIFOUNDRY-POC", location: "koreacentral" }] }, networks: {} },
+    model: {
+      runId: "run-1",
+      primaryResourceIds: [kvId],
+      selected: [kvId],
+      includeRelated: true,
+      excludedRelated: [],
+      mode: "clone",
+      cloneNameMode: "prefix",
+      clonePrefix: "copy",
+      targetGroup: "RG-AIFOUNDRY-POC",
+    },
+  });
+
+  // Initial bar: must NOT list kv-azureaia676025102465 or pip-kv-companion; shows empty prompt for the 2 other candidates
+  const initialBar = panel.extraBundleBranchHtml("");
+  assert.doesNotMatch(initialBar, /kv-azureaia676025102465/);
+  assert.doesNotMatch(initialBar, /pip-kv-companion/);
+  assert.match(initialBar, /추가로 선택된 다른 리소스 없음/);
+  assert.match(initialBar, /다른 리소스 2개 중 선택 가능/);
+
+  // Open picker modal: kv-azureaia676025102465 & pip-kv-companion are completely absent from modal list; 0 items checked
+  panel.openExtraResourcesModal();
+  assert.ok(capturedDialog);
+  assert.doesNotMatch(capturedDialog.bodyHtml, /kv-azureaia676025102465/);
+  assert.doesNotMatch(capturedDialog.bodyHtml, /pip-kv-companion/);
+  assert.match(capturedDialog.bodyHtml, /ststudyvault01/);
+  assert.match(capturedDialog.bodyHtml, /nsg-study-01/);
+  assert.match(capturedDialog.actionsHtml, /선택된 리소스 <strong>0<\/strong>개/);
+  // Apply button stays enabled even at 0 (allowEmpty: true)
+  assert.doesNotMatch(capturedDialog.actionsHtml, /data-picker-action="apply"\s+disabled/);
+
+  // Simulate user checking ststudyvault01 and clicking apply
+  for (const fn of dialogListeners.get("change") || []) {
+    fn({
+      target: {
+        closest: (sel) => (sel === "[data-picker-check]"
+          ? { dataset: { pickerCheck: stId }, checked: true, disabled: false, closest: () => ({ classList: { toggle: () => {} } }) }
+          : null),
+      },
+    });
+  }
+  for (const fn of dialogListeners.get("click") || []) {
+    fn({ target: { closest: (sel) => (sel === "[data-picker-action]" ? { dataset: { pickerAction: "apply" } } : null) } });
+  }
+  assert.deepEqual(panel.model.selected, [kvId, stId]);
+
+  // After selecting ststudyvault01: extra bar shows ONLY ststudyvault01 (never kv-azureaia676025102465!) + reset button
+  const withExtraBar = panel.extraBundleBranchHtml("");
+  assert.doesNotMatch(withExtraBar, /kv-azureaia676025102465/);
+  assert.match(withExtraBar, /ststudyvault01/);
+  assert.match(withExtraBar, /추가 1개/);
+  assert.match(withExtraBar, /data-bundle="clear-extra-resources"/);
+
+  // Clicking inline clear-extra-resources resets selection back to [kvId] only
+  await panel.click({
+    target: {
+      closest: (sel) => (sel === "[data-bundle]" ? { dataset: { bundle: "clear-extra-resources" }, disabled: false } : null),
+    },
+  });
+  assert.deepEqual(panel.model.selected, [kvId]);
+  assert.match(panel.extraBundleBranchHtml(""), /추가로 선택된 다른 리소스 없음/);
+});
+
+
 
 
 

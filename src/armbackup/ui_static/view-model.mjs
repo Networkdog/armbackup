@@ -16,6 +16,30 @@ export function ancestors(state, scopeId) {
   return result;
 }
 
+const CHOICE_INDEX_CACHE = new WeakMap();
+const STATE_SCOPE_CACHE = new WeakMap();
+
+function getChoiceIndex(choices) {
+  let cached = CHOICE_INDEX_CACHE.get(choices);
+  if (cached && cached.len === choices.length) return cached;
+  const byId = new Map();
+  const childrenByParent = new Map();
+  for (const item of choices) {
+    const id = item.id.toLowerCase();
+    byId.set(id, item);
+    const pKey = item.parentId?.toLowerCase() ?? null;
+    let list = childrenByParent.get(pKey);
+    if (!list) {
+      list = [];
+      childrenByParent.set(pKey, list);
+    }
+    list.push(item);
+  }
+  cached = { len: choices.length, byId, childrenByParent };
+  CHOICE_INDEX_CACHE.set(choices, cached);
+  return cached;
+}
+
 export function policyScopeChoices(state) {
   const resources = new Set(state.resources.map((resource) => resource.id.toLowerCase()));
   const nodes = [...state.scopes, ...state.resources.map((resource) => {
@@ -23,9 +47,19 @@ export function policyScopeChoices(state) {
     const owner = parent.slice(0, parent.lastIndexOf("/"));
     return { ...resource, kind: "resource", parentId: resources.has(owner.toLowerCase()) ? owner : resource.groupId };
   })];
+  const childrenByParent = new Map();
+  for (const node of nodes) {
+    const pKey = node.parentId?.toLowerCase() ?? null;
+    let list = childrenByParent.get(pKey);
+    if (!list) {
+      list = [];
+      childrenByParent.set(pKey, list);
+    }
+    list.push(node);
+  }
   const result = [];
   function visit(parentId, depth) {
-    for (const node of nodes.filter((item) => (item.parentId?.toLowerCase() ?? null) === parentId)) {
+    for (const node of childrenByParent.get(parentId) || []) {
       result.push({ ...node, depth });
       visit(node.id.toLowerCase(), depth + 1);
     }
@@ -42,17 +76,18 @@ function policyScopes(state, policy) {
 }
 
 export function policyScopeState(choices, selected, identifier) {
+  const { byId, childrenByParent } = getChoiceIndex(choices);
   const id = identifier.toLowerCase();
-  const node = choices.find((item) => item.id.toLowerCase() === id);
+  const node = byId.get(id);
   if (selected.has(id)) return { checked: true, indeterminate: false };
   if (node?.parentId) {
-    let parent = choices.find((item) => item.id.toLowerCase() === node.parentId.toLowerCase());
+    let parent = byId.get(node.parentId.toLowerCase());
     while (parent) {
       if (selected.has(parent.id.toLowerCase())) return { checked: true, indeterminate: false };
-      parent = choices.find((item) => item.id.toLowerCase() === parent.parentId?.toLowerCase());
+      parent = parent.parentId ? byId.get(parent.parentId.toLowerCase()) : null;
     }
   }
-  const children = choices.filter((item) => item.parentId?.toLowerCase() === id);
+  const children = childrenByParent.get(id) || [];
   const statuses = children.map((item) => policyScopeState(choices, selected, item.id));
   return { checked: statuses.length > 0 && statuses.every((item) => item.checked),
     indeterminate: statuses.some((item) => item.checked || item.indeterminate) && !statuses.every((item) => item.checked) };
@@ -66,7 +101,8 @@ export function policySelection(state, policy) {
 
 export function togglePolicyScope(state, policy, identifier, checked) {
   const choices = policyScopeChoices(state);
-  const target = choices.find((node) => node.id.toLowerCase() === identifier.toLowerCase());
+  const { byId, childrenByParent } = getChoiceIndex(choices);
+  const target = byId.get(identifier.toLowerCase());
   if (!target) throw new Error("선택할 리소스 체계를 찾지 못했습니다. 다시 조회해 주세요.");
   const branch = new Set([target.id.toLowerCase()]);
   for (const node of choices) if (branch.has(node.parentId?.toLowerCase())) branch.add(node.id.toLowerCase());
@@ -74,12 +110,12 @@ export function togglePolicyScope(state, policy, identifier, checked) {
   let node = target;
   while (node) {
     path.add(node.id.toLowerCase());
-    node = choices.find((item) => item.id.toLowerCase() === node.parentId?.toLowerCase());
+    node = node.parentId ? byId.get(node.parentId.toLowerCase()) : null;
   }
   function subtract(id) {
     if (branch.has(id)) return [];
     if (!path.has(id)) return [id];
-    return choices.filter((item) => item.parentId?.toLowerCase() === id).flatMap((item) => subtract(item.id.toLowerCase()));
+    return (childrenByParent.get(id) || []).flatMap((item) => subtract(item.id.toLowerCase()));
   }
   const selected = [...policyScopes(state, policy)];
   if (checked && selected.some((id) => path.has(id))) return selected;
@@ -88,13 +124,38 @@ export function togglePolicyScope(state, policy, identifier, checked) {
     : selected.flatMap(subtract))];
 }
 
+function getStateParentMap(state) {
+  const scopesLen = state.scopes?.length ?? 0;
+  const resLen = state.resources?.length ?? 0;
+  let cached = STATE_SCOPE_CACHE.get(state);
+  if (
+    cached
+    && cached.scopesRef === state.scopes && cached.scopesLen === scopesLen
+    && cached.resRef === state.resources && cached.resLen === resLen
+  ) {
+    return cached.parentById;
+  }
+  const choices = policyScopeChoices(state);
+  const parentById = new Map();
+  for (const item of choices) {
+    parentById.set(item.id.toLowerCase(), item.parentId ? item.parentId.toLowerCase() : null);
+  }
+  STATE_SCOPE_CACHE.set(state, {
+    scopesRef: state.scopes, scopesLen,
+    resRef: state.resources, resLen,
+    parentById,
+  });
+  return parentById;
+}
+
 export function policyMatchesScope(state, resource, policy) {
   const selected = policyScopes(state, policy);
-  const choices = policyScopeChoices(state);
-  let node = choices.find((item) => item.id.toLowerCase() === resource.id.toLowerCase());
-  while (node) {
-    if (selected.has(node.id.toLowerCase())) return true;
-    node = choices.find((item) => item.id.toLowerCase() === node.parentId?.toLowerCase());
+  const parentById = getStateParentMap(state);
+  let cur = resource.id.toLowerCase();
+  if (!parentById.has(cur)) return false;
+  while (cur) {
+    if (selected.has(cur)) return true;
+    cur = parentById.get(cur) || null;
   }
   return false;
 }

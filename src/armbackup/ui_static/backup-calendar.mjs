@@ -61,14 +61,18 @@ export function backupCalendarData(
     }
   }
   const records = [], observations = [], warnings = [];
+  const runById = new Map();
+  const snapByRunAndRes = new Map();
   for (const run of state.runs) {
     if (!run.capturedAt || !Number.isFinite(Date.parse(run.capturedAt))) {
       warnings.push(`${run.id} · 백업 시각 미확인 · 날짜 탐색 불가`);
       continue;
     }
+    runById.set(run.id, run);
     observations.push({ runId: run.id, at: run.capturedAt, runKind: run.kind, verified: run.status === "Captured", scopeChanged: false });
     if (run.status !== "Captured") warnings.push(`${run.id} · ${run.status}`);
     for (const snapshot of run.snapshots) {
+      snapByRunAndRes.set(`${run.id}\0${snapshot.resourceId.toLowerCase()}`, snapshot);
       const resource = resources.get(snapshot.resourceId.toLowerCase());
       if (!resource) throw new Error("백업의 리소스 정보를 찾지 못했습니다. 다시 조회해 주세요.");
       const observation = state.current?.[snapshot.resourceId.toLowerCase()] || null;
@@ -115,8 +119,8 @@ export function backupCalendarData(
   const previous = new Map();
   for (const record of [...records].sort((a, b) => a.at.localeCompare(b.at) || a.afterRunId.localeCompare(b.afterRunId))) {
     const rid = record.resourceId.toLowerCase();
-    const run = state.runs.find((item) => item.id === record.afterRunId);
-    const snapshot = run.snapshots.find((item) => item.resourceId.toLowerCase() === rid);
+    const run = runById.get(record.afterRunId);
+    const snapshot = snapByRunAndRes.get(`${record.afterRunId}\0${rid}`);
     record.inspectAllowed = run.status === "Captured" && Boolean(snapshot.complete) && !snapshot.redacted && run.kind !== "safety";
     if (!record.inspectAllowed) {
       if (run.kind !== "safety") record.kind = "unknown";
@@ -126,12 +130,28 @@ export function backupCalendarData(
     record.beforeRunId = prev?.record.afterRunId || "";
     record.beforeAt = prev?.record.capturedAt || "";
     const historyMatch = historyByKey.get(`${record.afterRunId}\0${rid}`);
+    const snapPrevDiff = typeof compareFn !== "function" && snapshot.prevDiff && typeof snapshot.prevDiff === "object"
+      && (snapshot.prevDiff.beforeRunId || "") === record.beforeRunId
+      ? snapshot.prevDiff
+      : null;
     if (historyMatch) {
       record.kind = historyMatch.kind;
       record.propertyCount = historyMatch.propertyCount || 0;
       record.truncated = Boolean(historyMatch.truncated);
+    } else if (snapPrevDiff) {
+      record.kind = snapPrevDiff.kind || "unknown";
+      record.propertyCount = snapPrevDiff.propertyCount || 0;
+      record.truncated = Boolean(snapPrevDiff.truncated);
     } else if (!prev) {
       record.kind = "baseline";
+      record.propertyCount = 0;
+      record.truncated = false;
+    } else if (
+      typeof compareFn !== "function"
+      && snapshot.configSha256 && prev.snapshot.configSha256
+      && snapshot.configSha256 === prev.snapshot.configSha256
+    ) {
+      record.kind = "unchanged";
       record.propertyCount = 0;
       record.truncated = false;
     } else if (

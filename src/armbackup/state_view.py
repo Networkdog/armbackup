@@ -26,6 +26,8 @@ from armbackup.contracts import (
 LOGGER = logging.getLogger(__name__)
 FRESH_SECONDS = 300
 SNAPSHOT_MAX_AGE_SECONDS = 900
+_MISSING = object()
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def display_content_hash(state: JsonObject) -> str:
@@ -65,9 +67,21 @@ class StateView:
                  for prefix in ("runs", "console/jobs", "console/policies", "console/labels")}
         return digest(encode_json(names))
 
-    def read(self, *, direct_only: bool = False) -> JsonObject | None:
-        pointer = self.archive.read_pointer(self.pointer)
+    def read(
+        self,
+        *,
+        direct_only: bool = False,
+        prefetched_pointer: object = _MISSING,
+        object_lookup: Callable[[str], JsonObject | None] | None = None,
+    ) -> JsonObject | None:
+        pointer = (
+            self.archive.read_pointer(self.pointer)
+            if prefetched_pointer is _MISSING
+            else prefetched_pointer
+        )
         if pointer is not None:
+            if not isinstance(pointer, tuple) or len(pointer) != 2:
+                raise BackupError("Prefetched state view pointer tuple is invalid")
             artifacts = {self.pointer: pointer[1]}
             head = self._document(pointer[0], "state view pointer", artifacts)
             if (head.get("schemaVersion") != 1
@@ -85,7 +99,7 @@ class StateView:
             document = self._document(marker[0], "state view marker", artifacts)
             if document.get("scope") != self.scope or document.get("identity") != self.identity:
                 raise InvalidStateView("State view marker scope/config mismatch", {self.pointer: pointer[1]})
-            return self._read_marker(document, artifacts)
+            return self._read_marker(document, artifacts, object_lookup=object_lookup)
         if direct_only:
             return None
         # One-time compatibility path; new publications use a scope-specific direct pointer.
@@ -96,7 +110,7 @@ class StateView:
                 raise InvalidStateView("State view completion marker is missing", {})
             legacy_marker = self._document(entry[0], "state view marker", {name: entry[1]})
             if legacy_marker.get("scope") == self.scope and legacy_marker.get("identity") == self.identity:
-                return self._read_marker(legacy_marker, {name: entry[1]})
+                return self._read_marker(legacy_marker, {name: entry[1]}, object_lookup=object_lookup)
         return None
 
     @property
@@ -137,7 +151,13 @@ class StateView:
         except (ValueError, UnicodeError, BackupError) as exc:
             raise InvalidStateView(f"{label}: invalid or incomplete JSON", artifacts) from exc
 
-    def _read_marker(self, marker: JsonObject, artifacts: dict[str, str]) -> JsonObject:
+    def _read_marker(
+        self,
+        marker: JsonObject,
+        artifacts: dict[str, str],
+        *,
+        object_lookup: Callable[[str], JsonObject | None] | None = None,
+    ) -> JsonObject:
         if (marker.get("schemaVersion") != 1
                 or marker.get("scope") != self.scope or marker.get("identity") != self.identity):
             raise InvalidStateView("State view marker scope/config mismatch", artifacts)
@@ -154,25 +174,37 @@ class StateView:
         if age < timedelta():
             raise InvalidStateView("State view timestamp is in the future", artifacts)
         sha = marker.get("sha256")
-        if not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
+        if not isinstance(sha, str) or not _HEX64_RE.fullmatch(sha):
             raise InvalidStateView("State view marker hash is invalid", artifacts)
         if not isinstance(marker.get("generation"), str):
             raise InvalidStateView("State view input generation is invalid", artifacts)
-        object_name = f"console/views/objects/{sha}.json"
-        payload = self.archive.read_pointer(object_name)
-        if payload is None:
-            raise InvalidStateView("State view object is missing", artifacts)
-        if digest(payload[0]) != sha:
-            raise InvalidStateView("State view integrity verification failed", {**artifacts, object_name: payload[1]})
-        state = self._document(payload[0], "state view", {**artifacts, object_name: payload[1]})
-        if (not isinstance(state.get("workspace"), dict)
-                or state["workspace"].get("scope") != self.scope or state.get("mode") != "live-lab"):
-            raise InvalidStateView("State view scope/mode mismatch", artifacts)
-        try:
-            self._validate_state(state)
-            content_sha = display_content_hash(state)
-        except BackupError as exc:
-            raise InvalidStateView(str(exc), {**artifacts, object_name: payload[1]}) from exc
+        marker_csha = marker.get("contentSha256")
+        cached_csha = marker_csha if isinstance(marker_csha, str) and _HEX64_RE.fullmatch(marker_csha) else ""
+        in_mem_state = object_lookup(sha) if object_lookup is not None else None
+        if in_mem_state is not None:
+            state = in_mem_state
+            if (not isinstance(state.get("workspace"), dict)
+                    or state["workspace"].get("scope") != self.scope or state.get("mode") != "live-lab"):
+                raise InvalidStateView("State view scope/mode mismatch", artifacts)
+            content_sha = cached_csha or display_content_hash(state)
+        else:
+            object_name = f"console/views/objects/{sha}.json"
+            payload = self.archive.read_pointer(object_name)
+            if payload is None:
+                raise InvalidStateView("State view object is missing", artifacts)
+            if digest(payload[0]) != sha:
+                raise InvalidStateView(
+                    "State view integrity verification failed", {**artifacts, object_name: payload[1]},
+                )
+            state = self._document(payload[0], "state view", {**artifacts, object_name: payload[1]})
+            if (not isinstance(state.get("workspace"), dict)
+                    or state["workspace"].get("scope") != self.scope or state.get("mode") != "live-lab"):
+                raise InvalidStateView("State view scope/mode mismatch", artifacts)
+            try:
+                self._validate_state(state)
+                content_sha = cached_csha or display_content_hash(state)
+            except BackupError as exc:
+                raise InvalidStateView(str(exc), {**artifacts, object_name: payload[1]}) from exc
         return {**state, "materializedView": {"cached": True, "createdAt": marker["createdAt"],
                                              "sha256": sha, "generation": marker["generation"],
                                              "contentSha256": content_sha,
@@ -233,6 +265,7 @@ class StateView:
                                                  "reason": "Inputs changed during observation"}}
         payload = encode_json(state)
         sha = digest(payload)
+        content_sha = display_content_hash(state)
         with self.archive.guard("state-view"):
             if self.generation() != after:
                 return {**state, "materializedView": {"cached": False, "persisted": False,
@@ -256,7 +289,7 @@ class StateView:
             marker_name = f"console/views/complete/{name}.json"
             marker = encode_json({
                 "schemaVersion": 1, "scope": self.scope, "identity": self.identity, "createdAt": now,
-                "generation": after, "sha256": sha,
+                "generation": after, "sha256": sha, "contentSha256": content_sha,
             })
             self.archive.put(marker_name, marker)
             written_marker = self.archive.read_pointer(marker_name)
@@ -274,7 +307,7 @@ class StateView:
             if previous is not None:
                 self._prune_superseded_artifacts(previous[0], keep_marker=marker_name, keep_sha=sha)
         return {**state, "materializedView": {"cached": False, "persisted": True, "sha256": sha,
-                                              "contentSha256": display_content_hash(state),
+                                              "contentSha256": content_sha,
                                               "createdAt": now, "requiresLiveRefresh": False}}
 
     def _prune_superseded_artifacts(self, previous_head_raw: bytes, *, keep_marker: str, keep_sha: str) -> None:
@@ -341,6 +374,16 @@ class StateRefresher:
                 and self.completed_revision == self.revision
                 and (time.monotonic() - self.completed_at) < max_age
             )
+
+    def cached_by_sha(self, sha: str) -> JsonObject | None:
+        with self.lock:
+            result = self.result
+        if not isinstance(result, dict):
+            return None
+        mv = result.get("materializedView")
+        if isinstance(mv, dict) and mv.get("sha256") == sha:
+            return {key: value for key, value in result.items() if key not in {"materializedView", "collection"}}
+        return None
 
     def request(self, *, force: bool = False) -> str:
         view = self.view()

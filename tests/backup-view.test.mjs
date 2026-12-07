@@ -301,3 +301,23 @@ test("backupHealth preserves healthy, overdue, failed, and never states via reso
   assert.equal(backupHealth(overflowState, "/truly-unbacked", now).status, "never");
 });
 
+test("recentResourceDays rolls up contained ARM subresource mutations onto parent 9-segment resource IDs", () => {
+  const parentId = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg-1/providers/Microsoft.Storage/storageAccounts/stprod01";
+  const childId = `${parentId}/blobServices/default`;
+  const data = {
+    records: [
+      { resourceId: parentId, afterRunId: "run-1", at: "2026-10-31T02:00:00Z", kind: "baseline", propertyCount: 0 },
+      { resourceId: childId, afterRunId: "run-1", at: "2026-10-31T02:00:00Z", kind: "baseline", propertyCount: 0 },
+      { resourceId: parentId, afterRunId: "run-2", at: "2026-11-01T02:00:00Z", kind: "unchanged", propertyCount: 0 },
+      { resourceId: childId, afterRunId: "run-2", at: "2026-11-01T02:00:00Z", kind: "changed", propertyCount: 2 },
+    ],
+  };
+  const parentDays = recentResourceDays(data, parentId, now);
+  const childDays = recentResourceDays(data, childId, now);
+  assert.equal(parentDays[9].status, "changed");
+  assert.equal(parentDays[9].changes, 1);
+  assert.equal(childDays[9].status, "changed");
+  assert.equal(parentDays[8].status, "baseline");
+});
+
+

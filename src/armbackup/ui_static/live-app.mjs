@@ -94,14 +94,29 @@ const ui = {
 };
 const failure = (error) => error instanceof Error ? error.message : "알 수 없는 오류입니다. 작업 성공을 가정하지 않습니다.";
 const LOADING_HTML = '<div class="initial-loading"><span class="spinner" aria-hidden="true"></span></div>';
+const UI_DATE_FORMATTERS = new Map();
+const MINI_CALENDAR_INDEX = new WeakMap();
 
 function date(value, short = false) {
   if (!value) return "미확인";
-  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
-    timeZone: ui.timezone, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-  }).formatToParts(new Date(value)).map((part) => [part.type, part.value]));
-  return `${short ? "" : `${parts.year}.`}${parts.month}.${parts.day} ${parts.hour}:${parts.minute}:${parts.second}`;
+  let fmt = UI_DATE_FORMATTERS.get(ui.timezone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-CA", {
+      timeZone: ui.timezone, year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+    });
+    UI_DATE_FORMATTERS.set(ui.timezone, fmt);
+  }
+  let year = "", month = "", day = "", hour = "", minute = "", second = "";
+  for (const part of fmt.formatToParts(new Date(value))) {
+    if (part.type === "year") year = part.value;
+    else if (part.type === "month") month = part.value;
+    else if (part.type === "day") day = part.value;
+    else if (part.type === "hour") hour = part.value;
+    else if (part.type === "minute") minute = part.value;
+    else if (part.type === "second") second = part.value;
+  }
+  return `${short ? "" : `${year}.`}${month}.${day} ${hour}:${minute}:${second}`;
 }
 const timezone = () => ui.timezone === "UTC" ? "UTC" : "KST";
 const archiveLabel = () => state?.workspace.archiveLabel || session?.workspace.archiveLabel || "서버 백업 저장소";
@@ -221,15 +236,17 @@ function empty(title, message, action = "", name = "info") {
   return `<div class="empty-state">${icon(name)}<strong>${title}</strong>${message}${action ? `<p>${action}</p>` : ""}</div>`;
 }
 function selectionRows() {
-  return rowsFor(state, ui.runId, { ...ui.filters, priority: false }).filter((row) => {
+  const rank = { failed: 0, never: 1, overdue: 2, unknown: 3, healthy: 4, excluded: 5 };
+  const statusFilter = ui.filters.backupStatus;
+  const matched = [];
+  for (const row of rowsFor(state, ui.runId, { ...ui.filters, priority: false })) {
     const health = backupHealth(state, row.resource.id);
-    return ui.filters.backupStatus === "all" || (ui.filters.backupStatus === "problem" ? health.red
-      : health.status === ui.filters.backupStatus);
-  }).sort((a, b) => {
-    const rank = { failed: 0, never: 1, overdue: 2, unknown: 3, healthy: 4, excluded: 5 };
-    return rank[backupHealth(state, a.resource.id).status] - rank[backupHealth(state, b.resource.id).status]
-      || a.resource.name.localeCompare(b.resource.name);
-  });
+    if (statusFilter === "all" || (statusFilter === "problem" ? health.red : health.status === statusFilter)) {
+      matched.push({ row, rank: rank[health.status] });
+    }
+  }
+  matched.sort((a, b) => a.rank - b.rank || a.row.resource.name.localeCompare(b.row.resource.name));
+  return matched.map((entry) => entry.row);
 }
 function selectedRow() { return rowsFor(state, ui.runId).find((row) => row.resource.id === ui.selected); }
 function selectedRun() { return ui.runId === "latest" ? state.latestView : state.runs.find((run) => run.id === ui.runId); }
@@ -715,6 +732,7 @@ function selectRestoreAction(record, intent = "restore") {
   } else {
     bundlePreferences = {
       runId: record.afterRunId,
+      primaryResourceIds: [row.resource.id],
       selected: [row.resource.id],
       includeRelated: intent === "clone",
       excludedRelated: [],
@@ -731,6 +749,7 @@ function selectRestoreAction(record, intent = "restore") {
 }
 function openBundle(row, sourceRunId = row?.snapshot.sourceRunId || ui.runId, intent = "restore") {
   bundlePreferences = { runId: row ? sourceRunId : "current",
+    primaryResourceIds: row ? [row.resource.id] : [],
     selected: row ? [row.resource.id] : [], includeRelated: intent === "clone",
     mode: intent === "clone" ? "clone" : (row?.observation?.status === "missing" ? "create" : "update") };
   if (row) ui.restoreTarget = row.resource.id;
@@ -1153,7 +1172,12 @@ function statusHeadingHtml() {
 }
 function summaryCardsHtml() {
   const all = rowsFor(state, ui.runId);
-  return `<section class="summary-cards" aria-label="리소스별 최근 일반 백업 상태">${Object.entries(BACKUP_STATUS).map(([status, info]) => `<button class="summary-card backup-${status}" data-action="backup-filter" data-id="${status}" title="백업 현황에서 이 상태의 리소스만 보기" aria-pressed="${ui.filters.backupStatus === status}"><span class="summary-top"><span class="summary-icon">${icon(info.icon)}</span>${info.label}</span><span class="summary-value">${all.filter((row) => backupHealth(state, row.resource.id).status === status).length}<small>개</small></span></button>`).join("")}</section>`;
+  const counts = {};
+  for (const row of all) {
+    const s = backupHealth(state, row.resource.id).status;
+    counts[s] = (counts[s] || 0) + 1;
+  }
+  return `<section class="summary-cards" aria-label="리소스별 최근 일반 백업 상태">${Object.entries(BACKUP_STATUS).map(([status, info]) => `<button class="summary-card backup-${status}" data-action="backup-filter" data-id="${status}" title="백업 현황에서 이 상태의 리소스만 보기" aria-pressed="${ui.filters.backupStatus === status}"><span class="summary-top"><span class="summary-icon">${icon(info.icon)}</span>${info.label}</span><span class="summary-value">${counts[status] || 0}<small>개</small></span></button>`).join("")}</section>`;
 }
 function renderStatus() {
   unmountTreeArea?.();
@@ -1195,6 +1219,10 @@ function renderStatus() {
 }
 function loadRecentHistory() {
   if (historyCache || recentHistoryPromise || ui.recentHistoryError) return;
+  if (state.workspace.collectionMode === "scheduled-collector" && Array.isArray(state.changeHistory?.records)) {
+    historyCache = state.changeHistory;
+    return;
+  }
   const observed = state.materializedView?.contentSha256 || state.observedAt;
   const history = state.workspace.collectionMode === "scheduled-collector"
     ? Promise.resolve(state.changeHistory) : api.history();
@@ -1223,11 +1251,44 @@ function loadRecentHistory() {
 function miniCalendar(resourceId) {
   const lower = resourceId.toLowerCase();
   const observed = state?.current[lower];
-  const resource = state?.resources?.find((item) => item.id.toLowerCase() === lower);
-  const absentTimestamps = (state?.runs || []).flatMap((run) => (run.absences || [])
-    .filter((entry) => entry.resourceId?.toLowerCase() === lower && entry.status === "ConfirmedAbsent")
-    .map((entry) => entry.observedAt));
-  const days = recentResourceDays(historyCache, resourceId, Date.now(), ui.timezone, {
+  let calIndex = state ? MINI_CALENDAR_INDEX.get(state) : null;
+  if (
+    state && (
+      !calIndex
+      || calIndex.resRef !== state.resources || calIndex.resLen !== (state.resources?.length ?? 0)
+      || calIndex.runsRef !== state.runs || calIndex.runsLen !== (state.runs?.length ?? 0)
+    )
+  ) {
+    const resourceById = new Map();
+    for (const item of state.resources || []) resourceById.set(item.id.toLowerCase(), item);
+    const absencesById = new Map();
+    for (const run of state.runs || []) {
+      for (const entry of run.absences || []) {
+        if (entry.status !== "ConfirmedAbsent" || !entry.resourceId) continue;
+        const key = entry.resourceId.toLowerCase();
+        let list = absencesById.get(key);
+        if (!list) {
+          list = [];
+          absencesById.set(key, list);
+        }
+        list.push(entry.observedAt);
+      }
+    }
+    calIndex = {
+      resRef: state.resources, resLen: state.resources?.length ?? 0,
+      runsRef: state.runs, runsLen: state.runs?.length ?? 0,
+      resourceById, absencesById,
+    };
+    MINI_CALENDAR_INDEX.set(state, calIndex);
+  }
+  const resource = calIndex ? calIndex.resourceById.get(lower) : state?.resources?.find((item) => item.id.toLowerCase() === lower);
+  const absentTimestamps = calIndex ? (calIndex.absencesById.get(lower) || []) : [];
+  const effectiveHistory = historyCache || (
+    state?.workspace?.collectionMode === "scheduled-collector" && Array.isArray(state?.changeHistory?.records)
+      ? state.changeHistory
+      : null
+  );
+  const days = recentResourceDays(effectiveHistory, resourceId, Date.now(), ui.timezone, {
     missingNow: observed?.status === "missing" && observed.confirmed === true,
     createdAt: resource?.createdAt || "",
     absentTimestamps,
@@ -1238,7 +1299,7 @@ function miniCalendar(resourceId) {
       if ((!day.backedUp && !day.deleted) || day.status === "loading") {
         return `<span class="${classes}" role="img" title="${label}" aria-label="${label}">${inner}</span>`;
       }
-      return `<button class="${classes}" data-action="recent-day" data-resource="${esc(resourceId)}" data-day="${day.date}" title="${label}" aria-label="${label}" ${!historyCache ? "disabled" : ""}>${inner}</button>`;
+      return `<button class="${classes}" data-action="recent-day" data-resource="${esc(resourceId)}" data-day="${day.date}" title="${label}" aria-label="${label}" ${!effectiveHistory ? "disabled" : ""}>${inner}</button>`;
     },
   })}</div>`;
 }
@@ -1378,7 +1439,12 @@ function updateTree(reveal = false) {
 }
 function healthSignature() {
   const all = rowsFor(state, ui.runId);
-  return Object.keys(BACKUP_STATUS).map((status) => all.filter((row) => backupHealth(state, row.resource.id).status === status).length).join(",");
+  const counts = {};
+  for (const row of all) {
+    const s = backupHealth(state, row.resource.id).status;
+    counts[s] = (counts[s] || 0) + 1;
+  }
+  return Object.keys(BACKUP_STATUS).map((status) => counts[status] || 0).join(",");
 }
 function diffTable(diffs, truncated = false) {
   return renderDiffWorkbenchHtml(diffs, {

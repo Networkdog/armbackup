@@ -2093,4 +2093,59 @@ def test_shared_appservice_env_config_keyvault_grace_and_container_autocreate():
     assert storage_res["properties"]["networkAcls"]["defaultAction"] == "Deny"
 
 
+def test_cached_state_view_reuses_pointer_etag_dedupes_collection_and_compresses_http(live_url):
+    url, server = live_url
+    console = server.console
+    console.snapshot_only = True
+    console.verify_connection = Mock()
+    inventory_spy = Mock(wraps=console.inventory)
+    console.inventory = inventory_spy
+    try:
+        collected = collect_once(console)
+        # collect_state() reuses state() inventory & observations for relations instead of re-querying ARM
+        assert inventory_spy.call_count == 1
+        snap = collected["runs"][0]["snapshots"][0]
+        assert "properties" not in snap["raw"]
+        assert snap["raw"]["tags"]["customer"] == "alpha"
+        assert snap["configSha256"]
+        assert snap["prevDiff"]["kind"] == "baseline"
+        assert "properties" in collected["current"][RID.lower()]["raw"]
+
+        read_paths: list[str] = []
+        orig_read_pointer = console.archive.read_pointer
+
+        def tracked_read_pointer(name: str):
+            read_paths.append(name)
+            return orig_read_pointer(name)
+
+        console.archive.read_pointer = tracked_read_pointer
+        first_read = console.stored_state()
+        # First read resolves object directly from in-memory StateRefresher cache without downloading objects/<sha>.json
+        assert not any("/objects/" in p for p in read_paths)
+        assert first_read["runs"][0]["snapshots"][0]["comparison"]["status"] == "same"
+
+        read_paths.clear()
+        second_read = console.stored_state()
+        # Second read with unchanged pointer ETag skips both marker and object reads
+        assert not any("/complete/" in p or "/objects/" in p for p in read_paths)
+        assert second_read["materializedView"]["contentSha256"] == first_read["materializedView"]["contentSha256"]
+
+        headers = {"X-Console-Token": server.session_token, "Accept-Encoding": "gzip"}
+        resp_gz = requests.get(url + "/api/state", headers=headers, timeout=5)
+        assert resp_gz.status_code == 200
+        assert resp_gz.headers.get("Content-Encoding") == "gzip"
+        assert resp_gz.json()["resources"][0]["id"] == RID
+
+        resp_plain = requests.get(
+            url + "/api/state",
+            headers={"X-Console-Token": server.session_token, "Accept-Encoding": "gzip;q=0"},
+            timeout=5,
+        )
+        assert resp_plain.status_code == 200
+        assert "Content-Encoding" not in resp_plain.headers
+    finally:
+        console.snapshot_only = False
+
+
+
 

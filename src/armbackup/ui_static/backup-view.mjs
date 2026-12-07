@@ -79,6 +79,48 @@ export function backupHealth(state, resourceId, now = Date.now()) {
     red: ["failed", "overdue", "never"].includes(status) };
 }
 
+const HISTORY_INDEX_CACHE = new WeakMap();
+
+function getHistoryIndex(rawRecords) {
+  if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
+    return { byResource: new Map(), mutatedChildRuns: new Map() };
+  }
+  const len = rawRecords.length;
+  const first = rawRecords[0];
+  const last = rawRecords[len - 1];
+  const cached = HISTORY_INDEX_CACHE.get(rawRecords);
+  if (cached && cached.len === len && cached.first === first && cached.last === last) {
+    return cached;
+  }
+  const byResource = new Map();
+  const mutatedChildRuns = new Map();
+  for (const rec of rawRecords) {
+    const rLow = String(rec.resourceId || "").toLowerCase();
+    let bucket = byResource.get(rLow);
+    if (!bucket) {
+      bucket = [];
+      byResource.set(rLow, bucket);
+    }
+    bucket.push(rec);
+    if (rec.afterRunId && isMutation(rec)) {
+      const isArm = rLow.startsWith("/subscriptions/");
+      for (let cut = rLow.lastIndexOf("/"); cut > 0; cut = rLow.lastIndexOf("/", cut - 1)) {
+        const parentId = rLow.slice(0, cut);
+        if (isArm && parentId.split("/").length < 9) break;
+        let runSet = mutatedChildRuns.get(parentId);
+        if (!runSet) {
+          runSet = new Set();
+          mutatedChildRuns.set(parentId, runSet);
+        }
+        runSet.add(rec.afterRunId);
+      }
+    }
+  }
+  const built = { len, first, last, byResource, mutatedChildRuns };
+  HISTORY_INDEX_CACHE.set(rawRecords, built);
+  return built;
+}
+
 export function recentResourceDays(
   data,
   resourceId,
@@ -89,36 +131,33 @@ export function recentResourceDays(
   const end = dateNumber(dateKey(now, timezone)), id = resourceId.toLowerCase();
   const isTopResource = id.startsWith("/subscriptions/") ? id.split("/").length <= 9 : true;
   const rawRecords = data?.records || [];
-  const ownRecords = rawRecords.filter((record) => record.resourceId.toLowerCase() === id);
-  const childByRun = new Map();
-  if (isTopResource) {
-    const childPrefix = `${id}/`;
-    for (const rec of rawRecords) {
-      const rLow = rec.resourceId.toLowerCase();
-      if (!rLow.startsWith(childPrefix) || !rec.afterRunId) continue;
-      let list = childByRun.get(rec.afterRunId);
-      if (!list) {
-        list = [];
-        childByRun.set(rec.afterRunId, list);
-      }
-      list.push(rec);
+  const index = getHistoryIndex(rawRecords);
+  const ownRecords = index.byResource.get(id) || [];
+  const mutatedRuns = isTopResource ? index.mutatedChildRuns.get(id) : null;
+  const records = mutatedRuns?.size
+    ? ownRecords.map((rec) => (
+        rec.kind === "unchanged" && rec.afterRunId && mutatedRuns.has(rec.afterRunId)
+          ? { ...rec, kind: "changed" }
+          : rec
+      ))
+    : ownRecords;
+  const byDate = new Map();
+  for (const record of records) {
+    const dKey = dateKey(record.at, timezone);
+    let list = byDate.get(dKey);
+    if (!list) {
+      list = [];
+      byDate.set(dKey, list);
     }
+    list.push(record);
   }
-  const records = ownRecords.map((rec) => {
-    const kids = rec.afterRunId ? childByRun.get(rec.afterRunId) : null;
-    if (!kids?.length || rec.kind !== "unchanged") return rec;
-    if (kids.some((k) => isMutation(k))) {
-      return { ...rec, kind: "changed" };
-    }
-    return rec;
-  });
   const existedFromDate = createdAt && Number.isFinite(Date.parse(createdAt)) ? dateKey(createdAt, timezone) : "";
   const absentDates = new Set(
     (absentTimestamps || []).filter((at) => Number.isFinite(Date.parse(at))).map((at) => dateKey(at, timezone)),
   );
   return Array.from({ length: 10 }, (_, i) => {
     const date = new Date(end - (9 - i) * DAY_MS).toISOString().slice(0, 10);
-    const items = records.filter((record) => dateKey(record.at, timezone) === date);
+    const items = byDate.get(date) || [];
     const count = (kind) => items.filter((record) => record.kind === kind).length;
     const counts = { changed: count("changed"), added: count("inventory_added"), removed: count("inventory_removed"),
       unchanged: count("unchanged"), baseline: count("baseline"), unknown: count("unknown") };
