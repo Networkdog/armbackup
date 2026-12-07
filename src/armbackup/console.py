@@ -1959,6 +1959,12 @@ class LiveConsole:
             node.pop("body", None)
         return graph
 
+    def bundle_analyze(self, payload: JsonObject) -> JsonObject:
+        from armbackup.bundle_console import BundleConsole
+
+        with self.agent_memory.evolution_scope():
+            return BundleConsole(self).analyze(payload)
+
     def bundle_review(self, payload: JsonObject) -> JsonObject:
         from armbackup.bundle_console import BundleConsole
 

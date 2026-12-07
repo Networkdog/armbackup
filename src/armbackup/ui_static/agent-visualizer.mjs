@@ -29,7 +29,11 @@ function engineBadgeHtml(agent, { esc, icon }) {
   const label = isFoundry
     ? `Foundry Agent · ${agent.model || "gpt-4.1"}`
     : "적응형 제어 평면 에이전트";
-  return `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(label)}</span>`;
+  const loopTurns = Number(agent?.loopTurns) || 0;
+  const harnessBadge = agent?.harnessVersion
+    ? `<span class="count-pill agent-harness-pill">${icon("shield")}${esc(isFoundry && loopTurns > 0 ? `하네스 v${agent.harnessVersion} · 검증 ${loopTurns}회` : `하네스 v${agent.harnessVersion} · 스키마 검증됨`)}</span>`
+    : "";
+  return `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(label)}</span>${harnessBadge}`;
 }
 
 export function renderAgentPlanCard(agentPlan, {

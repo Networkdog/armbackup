@@ -977,7 +977,7 @@ def suggest_placeholder_ip(
 
 
 DEFERRED_PORTAL_KINDS = {
-    "private-ip", "dns-label", "ssl-cert", "lb-pool", "agw-pool", "subnet-binding", "companion",
+    "private-ip", "dns-label", "ssl-cert", "lb-pool", "agw-pool", "subnet-binding", "companion", "dynamic-option",
 }
 
 

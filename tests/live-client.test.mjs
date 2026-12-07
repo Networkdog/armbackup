@@ -381,3 +381,26 @@ test("API and job failures retain structured diagnostics and translate save-and-
   });
 });
 
+test("bundleAnalyze posts pre-display AI analysis payload to /api/bundle/analyze", async () => {
+  const calls = [];
+  const client = new LiveClient(async (path, options) => {
+    calls.push({ path, options });
+    return response({
+      runId: "run-1",
+      intent: "clone",
+      resolvedMode: "clone",
+      graph: { nodes: [], edges: [], addresses: [] },
+      analysis: { harnessVersion: "2.0", steps: [] },
+      initialPlan: null,
+    });
+  });
+  const payload = { runId: "run-1", resourceIds: ["/scope/edge"], intent: "clone", clonePrefix: "copy" };
+  const res = await client.bundleAnalyze(payload);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/bundle/analyze");
+  assert.equal(calls[0].options.method, "POST");
+  assert.deepEqual(JSON.parse(calls[0].options.body), payload);
+  assert.equal(res.analysis.harnessVersion, "2.0");
+});
+
+

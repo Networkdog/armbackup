@@ -528,6 +528,7 @@ export class LiveClient {
   async previewMigration(pruneLegacy = true) { return this.request("/api/admin/migration/preview", { pruneLegacy }); }
   async setBackupPin(runId, pinned) { return this.request("/api/admin/pin", { runId, pinned }); }
   async bundle(runId) { return this.request(`/api/bundle?runId=${encodeURIComponent(runId)}`); }
+  async bundleAnalyze(input) { return this.request("/api/bundle/analyze", input); }
   async bundleReview(input) { return this.request("/api/bundle/review", input); }
   async diagnostics(resourceId) { return this.request(`/api/diagnostics?resourceId=${encodeURIComponent(resourceId)}`); }
   async historyDetail(record) {

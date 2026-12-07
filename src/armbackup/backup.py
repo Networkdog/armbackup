@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -31,8 +32,22 @@ def _is_browse_archive(archive: Archive) -> bool:
     )
 
 
+_RUN_ID_LOCK = threading.Lock()
+_LAST_RUN_SEC = ""
+_LAST_RUN_SUB = -1
+
+
 def new_run_id() -> str:
-    return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
+    global _LAST_RUN_SEC, _LAST_RUN_SUB
+    now = datetime.now(UTC)
+    sec = now.strftime("%Y%m%dT%H%M%SZ")
+    sub = min(0xFFFFFF, now.microsecond << 4)
+    with _RUN_ID_LOCK:
+        if sec == _LAST_RUN_SEC and sub <= _LAST_RUN_SUB:
+            sub = min(0xFFFFFF, _LAST_RUN_SUB + 1)
+        _LAST_RUN_SEC = sec
+        _LAST_RUN_SUB = sub
+    return f"{sec}-{sub:06x}{uuid.uuid4().hex[:6]}"
 
 
 class Backup:

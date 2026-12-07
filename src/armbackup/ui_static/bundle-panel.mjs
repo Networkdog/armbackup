@@ -437,6 +437,7 @@ function collectActionInputs(model, graph, selected, subnetLookup = null) {
   const smartKv = model.smartKeyVaultCerts || {};
   const smartPoolIps = model.smartPoolIps || {};
   const smartAgwPools = model.smartAgwPools || {};
+  const smartDynamic = model.smartDynamicOptions || {};
   const deferredMap = model.deferredPortal || {};
   const configuredCerts = model.configuredCerts || {};
   const rawBindings = model.referenceBindings || {};
@@ -638,6 +639,34 @@ function collectActionInputs(model, graph, selected, subnetLookup = null) {
         }
       }
     }
+  }
+  const dynamicOptions = Array.isArray(model.agentDynamicOptions) && model.agentDynamicOptions.length
+    ? model.agentDynamicOptions
+    : (Array.isArray(model.plan?.agentPlan?.discoveredOptions) ? model.plan.agentPlan.discoveredOptions : []);
+  for (const opt of dynamicOptions) {
+    if (!opt?.id || !opt?.resourceId || !opt?.path) continue;
+    const targetNode = selected.find((n) => key(n.id) === key(opt.resourceId));
+    if (!targetNode) continue;
+    const itemKey = `dynopt:${opt.id}`;
+    const defModeLow = String(opt.defaultMode || "").toLowerCase();
+    const defaultDeferred = defModeLow.includes("portal") || defModeLow.includes("defer");
+    const isDeferred = Object.hasOwn(deferredMap, itemKey)
+      ? Boolean(deferredMap[itemKey])
+      : defaultDeferred;
+    if (isDeferred) {
+      deferredPortal.push({ resourceId: targetNode.id, kind: "dynamic-option", target: opt.path });
+      continue;
+    }
+    const rawVal = Object.hasOwn(smartDynamic, opt.id) ? smartDynamic[opt.id] : (opt.suggestedValue ?? "");
+    const trimmed = String(rawVal ?? "").trim();
+    const overrideKey = `${key(targetNode.id)}::${opt.path}`;
+    if (!trimmed || manualKeys.has(overrideKey)) continue;
+    let parsedValue = trimmed;
+    if ((trimmed.startsWith("[") && trimmed.endsWith("]")) || (trimmed.startsWith("{") && trimmed.endsWith("}")) || trimmed === "true" || trimmed === "false") {
+      try { parsedValue = JSON.parse(trimmed); } catch { parsedValue = trimmed; }
+    }
+    overrides.push({ resourceId: targetNode.id, path: opt.path, value: parsedValue });
+    manualKeys.add(overrideKey);
   }
   return { overrides, referenceBindings, hasBackendPools, activeLbPools, placeholderIps, deferredPortal };
 }
@@ -843,7 +872,8 @@ export class BundlePanel {
     const defaults = {
       runId: "current", selected: [], includeRelated: intent === "clone", excludedRelated: [], overridesText: "",
       targetLocation: "", backendPoolMode: "placeholder", smartNames: {}, directNames: {}, smartDnsLabels: {}, smartPrivateIps: {},
-      smartPoolIps: {}, smartAgwPools: {}, smartKeyVaultCerts: {}, deferredPortal: {}, configuredCerts: {},
+      smartPoolIps: {}, smartAgwPools: {}, smartKeyVaultCerts: {}, smartAksNodeRgs: {}, smartDynamicOptions: {}, agentDynamicOptions: [],
+      deferredPortal: {}, configuredCerts: {},
       referenceBindings: {}, customBindingModes: {},
       immutableConflict: "keep-current", query: "",
       mode: intent === "clone" ? "clone" : "update", cloneNameMode: "prefix", clonePrefix: "copy", cloneSuffix: "copy", cloneSequence: "", targetSubscription: "", targetGroup: "",
@@ -855,6 +885,7 @@ export class BundlePanel {
     if (this.intent === "clone") this.model.mode = "clone";
     else if (this.intent === "restore" && this.model.mode === "clone") this.model.mode = "update";
     this.generation = 0; this.alive = true; this.graph = null; this.diagnostics = null;
+    this.preAnalyzing = false; this.agentAnalysis = null;
     this.controller = new AbortController();
     root.addEventListener("click", (event) => this.click(event).catch((error) => this.error(error)), { signal: this.controller.signal });
     root.addEventListener("change", (event) => this.change(event).catch((error) => this.error(error)), { signal: this.controller.signal });
@@ -914,8 +945,12 @@ export class BundlePanel {
     this.model.smartPoolIps = {};
     this.model.smartAgwPools = {};
     this.model.smartKeyVaultCerts = {};
+    this.model.smartAksNodeRgs = {};
+    this.model.smartDynamicOptions = {};
+    this.model.agentDynamicOptions = [];
     this.model.deferredPortal = {};
     this.model.configuredCerts = {};
+    this.agentAnalysis = null;
     this.prefilledKeys?.clear();
     this.autoPrefilledIps?.clear();
     this.autoPrefilledDns?.clear();
@@ -936,6 +971,7 @@ export class BundlePanel {
     this.model.includeRelated = nextMode === "clone";
     if (nextMode !== "clone") this.model.excludedRelated = [];
     if (Array.isArray(resourceIds)) this.model.selected = [...resourceIds];
+    if (runId) this.model.runId = runId;
     if (selectionChanged || modeChanged) {
       this.resetContextInputs();
     }
@@ -947,8 +983,10 @@ export class BundlePanel {
       this.invalidate();
       this.planStale = false;
     }
-    if (runChanged) {
-      this.model.runId = runId;
+    const hasLoaderApi = typeof this.api?.bundleAnalyze === "function"
+      || typeof this.api?.bundle === "function"
+      || typeof this.api?.relations === "function";
+    if ((runChanged || selectionChanged || modeChanged || !this.graph) && hasLoaderApi) {
       await this.load();
     } else if (this.graph) {
       this.syncCloneConstraints();
@@ -1031,16 +1069,8 @@ export class BundlePanel {
     if (ov && Object.hasOwn(ov, 3)) return Boolean(ov[3]);
     return true;
   }
-  maybeAutoReview() {
-    if (!this.embedded || !this.alive || !this.graph) return;
-    const m = this.model;
-    if (!m || m.plan || m.result || m.busy || this.isJobRunning() || this.autoReviewPending) return;
-    if (!m.runId || m.runId === "current" || typeof this.api?.bundleReview !== "function") return;
-    if (m.mode === "clone" && typeof this.api?.restoreTargets === "function") {
-      const t = this.targets;
-      if (!t || (!t.loaded && !t.error) || t.loading) return;
-      if (t.networkLoading && Object.values(t.networkLoading).some(Boolean)) return;
-    }
+  currentAutoReviewKey() {
+    const m = this.model || {};
     const branchSig = [
       m.targetSubscription || "",
       m.targetGroup || "",
@@ -1049,7 +1079,101 @@ export class BundlePanel {
       (m.excludedRelated || []).map(key).sort().join(","),
       m.immutableConflict || "keep-current",
     ].join("|");
-    const contextKey = `${m.runId}::${m.mode}::${(m.selected || []).map(key).sort().join(",")}::${branchSig}`;
+    return `${m.runId || ""}::${m.mode || ""}::${(m.selected || []).map(key).sort().join(",")}::${branchSig}`;
+  }
+
+  applyAgentAnalysis(analysis) {
+    if (!analysis || typeof analysis !== "object") return;
+    this.agentAnalysis = analysis;
+    const discovered = Array.isArray(analysis.discoveredOptions) ? analysis.discoveredOptions : [];
+    this.model.agentDynamicOptions = discovered;
+    this.model.smartDynamicOptions ||= {};
+    this.model.deferredPortal ||= {};
+    for (const opt of discovered) {
+      if (!opt?.id) continue;
+      const itemKey = `dynopt:${opt.id}`;
+      const defModeLow = String(opt.defaultMode || "").toLowerCase();
+      const defaultDeferred = defModeLow.includes("portal") || defModeLow.includes("defer");
+      if (!Object.hasOwn(this.model.deferredPortal, itemKey) && defaultDeferred) {
+        this.model.deferredPortal[itemKey] = true;
+      }
+      if (!Object.hasOwn(this.model.smartDynamicOptions, opt.id) && opt.suggestedValue !== undefined && opt.suggestedValue !== null) {
+        this.model.smartDynamicOptions[opt.id] = String(opt.suggestedValue);
+      }
+    }
+  }
+
+  renderPreAnalysisWaitingHtml() {
+    const isClone = this.intent === "clone" || this.model?.mode === "clone";
+    const actionWord = isClone ? "복제" : "복원";
+    const targetCount = Array.isArray(this.model?.selected) && this.model.selected.length ? this.model.selected.length : 1;
+    return `<section class="panel agent-preanalysis-wait" id="agent-preanalysis-wait" role="status" aria-live="polite" aria-busy="true" aria-label="AI 에이전트 ${actionWord} 사전 분석 대기 안내">
+      <div class="agent-wait-head">
+        <span class="spinner agent-wait-spinner" aria-hidden="true"></span>
+        <div class="agent-wait-copy">
+          <div class="agent-wait-title-row">
+            <h2 class="agent-wait-title">AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 있습니다</h2>
+            <span class="side-badge step-current">AI 분석 중</span>
+          </div>
+          <p class="agent-wait-desc">선택한 리소스(${targetCount}개 기준)의 백업 형상·실시간 Azure 상태·종속 관계를 분석하여 사용자 입력 옵션과 ${actionWord} 계획을 수립하고 있습니다. 완료되면 계획 및 옵션 섹션이 표시되니 잠시만 기다려 주세요.</p>
+        </div>
+      </div>
+      <ol class="agent-wait-stages" aria-label="AI 에이전트 사전 분석 절차">
+        <li class="agent-wait-stage is-active"><span class="agent-step-num">1</span><span>백업 · 실시간 형상 및 API 스키마 대조</span></li>
+        <li class="agent-wait-stage"><span class="agent-step-num">2</span><span>필수 · 포털 후속 맞춤 옵션 도출</span></li>
+        <li class="agent-wait-stage"><span class="agent-step-num">3</span><span>위상 순서 실행 계획 수립 및 검증</span></li>
+      </ol>
+    </section>`;
+  }
+
+  async loadTargetsBeforeReveal(version) {
+    if (this.model.mode !== "clone" || typeof this.api?.restoreTargets !== "function") return;
+    try {
+      const data = await this.api.restoreTargets();
+      if (!this.alive || version !== this.generation) return;
+      const curSub = data.currentSubscription || "";
+      this.targets = {
+        loading: false,
+        loaded: true,
+        enabled: Boolean(data.enabled),
+        currentSubscription: curSub,
+        subscriptions: Array.isArray(data.subscriptions) ? data.subscriptions : [],
+        groups: { ...(this.targets?.groups || {}), [curSub]: Array.isArray(data.resourceGroups) ? data.resourceGroups : [] },
+        networks: { ...(this.targets?.networks || {}) },
+        networkLoading: {},
+        error: "",
+      };
+      if (this.targets.enabled && this.hasSharedNetworkEdges()) {
+        const sid = this.targetSubscriptionId() || curSub;
+        if (sid && !this.targets.networks[sid]) {
+          const netData = await this.api.restoreTargets(sid, { networks: true });
+          if (!this.alive || version !== this.generation) return;
+          const rSid = netData.subscriptionId || sid;
+          if (Array.isArray(netData.resourceGroups)) this.targets.groups[rSid] = netData.resourceGroups;
+          this.targets.networks[rSid] = Array.isArray(netData.virtualNetworks) ? netData.virtualNetworks : [];
+        }
+      }
+    } catch (error) {
+      if (!this.alive || version !== this.generation) return;
+      this.targets = {
+        loading: false, loaded: false, enabled: false, currentSubscription: "",
+        subscriptions: [], groups: {}, networks: {}, networkLoading: {},
+        error: error instanceof Error ? error.message : "대상 구독·리소스 그룹 조회 실패",
+      };
+    }
+  }
+
+  maybeAutoReview() {
+    if (!this.embedded || !this.alive || !this.graph || this.preAnalyzing) return;
+    const m = this.model;
+    if (!m || m.plan || m.result || m.busy || this.isJobRunning() || this.autoReviewPending) return;
+    if (!m.runId || m.runId === "current" || typeof this.api?.bundleReview !== "function") return;
+    if (m.mode === "clone" && typeof this.api?.restoreTargets === "function") {
+      const t = this.targets;
+      if (!t || (!t.loaded && !t.error) || t.loading) return;
+      if (t.networkLoading && Object.values(t.networkLoading).some(Boolean)) return;
+    }
+    const contextKey = this.currentAutoReviewKey();
     if (this.autoReviewDoneForKey === contextKey) return;
     let payload;
     try {
@@ -1067,6 +1191,7 @@ export class BundlePanel {
       this.autoReviewPending = false;
       this.planStale = false;
       this.model.plan = plan;
+      if (plan?.agentPlan) this.applyAgentAnalysis(plan.agentPlan);
       this.render();
     }).catch(() => {
       if (!this.alive || epoch !== this.planEpoch) return;
@@ -1084,21 +1209,174 @@ export class BundlePanel {
       hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(value)) : "미확인";
   }
   async load() {
-    const version = ++this.generation;
+    this.generation = (this.generation || 0) + 1;
+    const version = this.generation;
     this.graph = null;
-    this.root.innerHTML = `<div class="operation-strip" role="status"><span class="spinner"></span>자원·포함 설정·ARM 참조를 읽고 있습니다.</div>`;
+    const isEmbeddedPlanFlow = Boolean(
+      this.embedded && this.model.runId && this.model.runId !== "current" && !this.isJobRunning() && !this.model.result,
+    );
+    if (!isEmbeddedPlanFlow) {
+      this.preAnalyzing = false;
+      if (this.root) {
+        this.root.innerHTML = `<div class="operation-strip" role="status"><span class="spinner"></span>자원·포함 설정·ARM 참조를 읽고 있습니다.</div>`;
+      }
+      try {
+        const graph = await (this.model.runId === "current" ? this.api.relations() : this.api.bundle(this.model.runId));
+        if (!this.alive || version !== this.generation) return;
+        if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.addresses)) throw new Error("관계 데이터 형식이 올바르지 않습니다.");
+        this.graph = graph;
+        this.model.selected = this.model.selected.filter((id) => graph.nodes.some((node) => key(node.id) === key(id)));
+        this.syncCloneConstraints();
+        this.render();
+      } catch (error) {
+        if (!this.alive || version !== this.generation) return;
+        this.model.error = error instanceof Error ? error.message : "관계 조회 실패";
+        if (this.root) {
+          this.root.innerHTML = `<div class="notice error" role="alert">${esc(this.model.error)}</div><button class="button" data-bundle="reload">다시 조회</button>`;
+        }
+      }
+      return;
+    }
+
+    const actionWord = (this.intent === "clone" || this.model.mode === "clone") ? "복제" : "복원";
+    this.preAnalyzing = true;
+    if (this.root) this.root.innerHTML = this.renderPreAnalysisWaitingHtml();
+    this.notify?.({
+      key: "agent-preanalysis",
+      level: "progress",
+      message: `AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 맞춤 옵션과 계획을 수립하고 있습니다. 잠시만 기다려 주세요.`,
+    });
+
     try {
-      const graph = await (this.model.runId === "current" ? this.api.relations() : this.api.bundle(this.model.runId));
-      if (!this.alive || version !== this.generation) return;
-      if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.addresses)) throw new Error("관계 데이터 형식이 올바르지 않습니다.");
-      this.graph = graph;
-      this.model.selected = this.model.selected.filter((id) => graph.nodes.some((node) => key(node.id) === key(id)));
-      this.syncCloneConstraints();
+      if (typeof this.api?.bundleAnalyze === "function") {
+        const res = await this.api.bundleAnalyze({
+          runId: this.model.runId,
+          resourceIds: this.model.selected,
+          intent: this.intent || (this.model.mode === "clone" ? "clone" : "restore"),
+          clonePrefix: this.model.clonePrefix || "copy",
+        });
+        if (!this.alive || version !== this.generation) return;
+        const graph = res?.graph;
+        if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.addresses)) {
+          throw new Error("사전 분석 관계 데이터 형식이 올바르지 않습니다.");
+        }
+        this.graph = graph;
+        this.model.selected = this.model.selected.filter((id) => graph.nodes.some((node) => key(node.id) === key(id)));
+        if (["create", "update", "clone"].includes(res.resolvedMode)) {
+          this.model.mode = res.resolvedMode;
+        }
+        if (typeof res.includeRelated === "boolean") this.model.includeRelated = res.includeRelated;
+        if (Array.isArray(res.excludedRelated)) this.model.excludedRelated = [...res.excludedRelated];
+        if (res.targets && this.model.mode === "clone") {
+          const curSub = res.targets.currentSubscription || "";
+          const sid = this.targetSubscriptionId() || curSub;
+          this.targets = {
+            loading: false,
+            loaded: true,
+            enabled: Boolean(res.targets.enabled),
+            currentSubscription: curSub,
+            subscriptions: Array.isArray(res.targets.subscriptions) ? res.targets.subscriptions : [],
+            groups: { ...(this.targets?.groups || {}), [sid]: Array.isArray(res.targets.resourceGroups) ? res.targets.resourceGroups : [] },
+            networks: { ...(this.targets?.networks || {}), [sid]: Array.isArray(res.targets.virtualNetworks) ? res.targets.virtualNetworks : [] },
+            networkLoading: {},
+            error: "",
+          };
+        }
+        if (res.prefilled && typeof res.prefilled === "object") {
+          if (res.prefilled.smartDnsLabels && typeof res.prefilled.smartDnsLabels === "object") {
+            this.autoPrefilledDns ||= new Map();
+            for (const [k, v] of Object.entries(res.prefilled.smartDnsLabels)) {
+              if (!Object.hasOwn(this.model.smartDnsLabels, k)) {
+                this.model.smartDnsLabels[k] = v;
+                this.autoPrefilledDns.set(k, v);
+              }
+            }
+          }
+          if (res.prefilled.smartPrivateIps && typeof res.prefilled.smartPrivateIps === "object") {
+            this.autoPrefilledIps ||= new Map();
+            for (const [k, v] of Object.entries(res.prefilled.smartPrivateIps)) {
+              if (!Object.hasOwn(this.model.smartPrivateIps, k)) {
+                this.model.smartPrivateIps[k] = v;
+                this.autoPrefilledIps.set(k, v);
+              }
+            }
+          }
+        }
+        this.syncCloneConstraints();
+        this.prefillSamples();
+        this.applyAgentAnalysis(res.analysis || res.initialPlan?.agentPlan || null);
+        if (res.initialPlan) {
+          this.model.plan = res.initialPlan;
+          this.planStale = false;
+          this.autoReviewDoneForKey = this.currentAutoReviewKey();
+        }
+      } else {
+        const graph = await this.api.bundle(this.model.runId);
+        if (!this.alive || version !== this.generation) return;
+        if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges) || !Array.isArray(graph.addresses)) {
+          throw new Error("관계 데이터 형식이 올바르지 않습니다.");
+        }
+        this.graph = graph;
+        this.model.selected = this.model.selected.filter((id) => graph.nodes.some((node) => key(node.id) === key(id)));
+        this.syncCloneConstraints();
+        await this.loadTargetsBeforeReveal(version);
+        if (!this.alive || version !== this.generation) return;
+        this.prefillSamples();
+        if (typeof this.api?.bundleReview === "function") {
+          let payload = null;
+          try {
+            const { subnetLookup } = this.networkLookup();
+            payload = bundleReviewInput(this.model, this.graph, subnetLookup);
+          } catch {
+            payload = null;
+          }
+          if (payload) {
+            const plan = await this.api.bundleReview(payload);
+            if (!this.alive || version !== this.generation) return;
+            if (plan) {
+              this.model.plan = plan;
+              this.planStale = false;
+              this.applyAgentAnalysis(plan.agentPlan || null);
+              this.autoReviewDoneForKey = this.currentAutoReviewKey();
+            }
+          }
+        }
+      }
+
+      this.preAnalyzing = false;
+      const stepCount = this.model.plan?.agentPlan?.steps?.length
+        || this.model.plan?.actions?.length
+        || this.orderedPlanNodes().length;
+      this.notify?.({
+        key: "agent-preanalysis",
+        level: "info",
+        ttl: 4500,
+        message: `AI 에이전트 사전 분석 완료 · ${stepCount}단계 ${actionWord} 계획 및 맞춤 옵션이 준비되었습니다.`,
+      });
       this.render();
+      scrollRestoreSectionIntoView("#restore-step-3", this.root?.ownerDocument);
     } catch (error) {
       if (!this.alive || version !== this.generation) return;
-      this.model.error = error instanceof Error ? error.message : "관계 조회 실패";
-      this.root.innerHTML = `<div class="notice error" role="alert">${esc(this.model.error)}</div><button class="button" data-bundle="reload">다시 조회</button>`;
+      this.preAnalyzing = false;
+      this.model.error = error instanceof Error ? error.message : "AI 에이전트 사전 분석 실패";
+      this.notify?.({
+        key: "agent-preanalysis",
+        level: "error",
+        message: `${actionWord} 대상 사전 분석 실패 · ${this.model.error}`,
+        details: error?.details || null,
+      });
+      if (this.root) {
+        this.root.innerHTML = `<section class="panel agent-preanalysis-wait is-error" id="agent-preanalysis-error" role="alert">
+          <div class="agent-wait-head">
+            <span class="agent-wait-icon is-error" aria-hidden="true">${icon("alert")}</span>
+            <div class="agent-wait-copy">
+              <h2 class="agent-wait-title">${actionWord} 대상 사전 분석을 완료하지 못했습니다</h2>
+              <p class="agent-wait-desc">${esc(this.model.error)}</p>
+            </div>
+            <button type="button" class="button primary small" data-bundle="reload">${icon("refresh")}다시 분석</button>
+          </div>
+        </section>`;
+      }
     }
   }
 
@@ -1304,7 +1582,12 @@ export class BundlePanel {
   }
 
   render() {
-    if (!this.alive || !this.graph) return;
+    if (!this.alive) return;
+    if (this.embedded && this.preAnalyzing) {
+      this.root.innerHTML = this.renderPreAnalysisWaitingHtml();
+      return;
+    }
+    if (!this.graph) return;
     this.syncCloneConstraints();
     this.wantTargets();
     this.prefillSamples();
@@ -1706,8 +1989,14 @@ export class BundlePanel {
           .map((e) => nodes.get(key(e.to))?.name || e.to.split("/").at(-1))
       : [];
 
-    const agentPlan = plan?.agentPlan && typeof plan.agentPlan === "object" ? plan.agentPlan : null;
-    const hasAgentSteps = Boolean(agentPlan && Array.isArray(agentPlan.steps) && agentPlan.steps.length);
+    const agentPlan = (plan?.agentPlan && typeof plan.agentPlan === "object")
+      ? plan.agentPlan
+      : (this.agentAnalysis && typeof this.agentAnalysis === "object" ? this.agentAnalysis : null);
+    const hasAgentSteps = Boolean(plan?.agentPlan && Array.isArray(plan.agentPlan.steps) && plan.agentPlan.steps.length);
+    const agentAnalysisBySrcKey = new Map(
+      (Array.isArray(agentPlan?.steps) ? agentPlan.steps : [])
+        .map((st) => [key(st.sourceResourceId || st.resourceId || ""), st]),
+    );
     const actionByKey = new Map(
       (Array.isArray(plan?.actions) ? plan.actions : []).map((act) => [key(act.resourceId || ""), act]),
     );
@@ -1756,10 +2045,15 @@ export class BundlePanel {
         const srcId = String(act.sourceResourceId || act.resourceId || "");
         const srcKey = key(srcId);
         const fallbackEntry = stepByNodeKey.get(srcKey);
+        const cachedStep = agentAnalysisBySrcKey.get(srcKey);
         const srcName = fallbackEntry
           ? (fallbackEntry.isChild && fallbackEntry.parentNode ? `${fallbackEntry.parentNode.name} / ${fallbackEntry.node.name}` : fallbackEntry.node.name)
           : (srcId.split("/").at(-1) || act.name);
         const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(srcKey) : "";
+        const checkParts = [
+          optNote || "",
+          cachedStep?.verification ? `검증: ${cachedStep.verification}` : "",
+        ].filter(Boolean).join(" · ");
         return {
           step: stepNum,
           srcKey,
@@ -1768,11 +2062,11 @@ export class BundlePanel {
           targetName: act.name,
           isChild: Boolean(fallbackEntry?.isChild),
           typeText: fallbackEntry?.node?.label || act.resourceType || "",
-          apiVersion: act.apiVersion || fallbackEntry?.node?.captureApiVersion || "",
-          rationaleText: fallbackEntry?.rationaleText || (act.wasPresent ? "백업 시점 형상으로 기존 설정을 업데이트합니다." : "지정된 대상 환경에 리소스를 생성합니다."),
-          checkText: optNote || "",
+          apiVersion: act.apiVersion || cachedStep?.apiVersion || fallbackEntry?.node?.captureApiVersion || "",
+          rationaleText: cachedStep?.rationale || fallbackEntry?.rationaleText || (act.wasPresent ? "백업 시점 형상으로 기존 설정을 업데이트합니다." : "지정된 대상 환경에 리소스를 생성합니다."),
+          checkText: checkParts,
           opText: act.wasPresent ? "업데이트" : "생성",
-          riskClass: "",
+          riskClass: cachedStep?.risk === "medium" || cachedStep?.risk === "high" ? "placeholder" : "",
         };
       });
     } else {
@@ -1780,6 +2074,7 @@ export class BundlePanel {
         const { step, node, nodeKey, isChild, parentNode, targetName, roleText, rationaleText } = entry;
         const displayOrigin = isChild && parentNode ? `${parentNode.name} / ${node.name}` : node.name;
         const optNote = optionNotesBySource instanceof Map ? optionNotesBySource.get(nodeKey) : "";
+        const cachedStep = agentAnalysisBySrcKey.get(nodeKey);
         return {
           step,
           srcKey: nodeKey,
@@ -1788,11 +2083,11 @@ export class BundlePanel {
           targetName,
           isChild,
           typeText: node.label || node.resourceType || "",
-          apiVersion: node.captureApiVersion || "",
-          rationaleText,
+          apiVersion: cachedStep?.apiVersion || node.captureApiVersion || "",
+          rationaleText: cachedStep?.rationale || rationaleText,
           checkText: optNote || "",
           opText: roleText,
-          riskClass: "",
+          riskClass: cachedStep?.risk === "medium" || cachedStep?.risk === "high" ? "placeholder" : "",
         };
       });
     }
@@ -1800,8 +2095,12 @@ export class BundlePanel {
     const recalled = Array.isArray(agentPlan?.recalledMemories) ? agentPlan.recalledMemories : [];
     const planVer = Number(agentPlan?.planVersion) || 1;
     const isFoundry = agentPlan?.engineMode === "foundry-agent" || agentPlan?.provider === "foundry";
+    const loopTurns = Number(agentPlan?.loopTurns) || 0;
+    const harnessBadge = agentPlan?.harnessVersion
+      ? `<span class="count-pill agent-harness-pill" title="모델 출력 스키마 정규화 및 ARM ID·경로 그라운딩 검증 완료">${icon("shield")}${esc(isFoundry && loopTurns > 0 ? `하네스 v${agentPlan.harnessVersion} · 검증 ${loopTurns}회` : `하네스 v${agentPlan.harnessVersion} · 스키마 검증됨`)}</span>`
+      : "";
     const engineBadge = agentPlan
-      ? `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(isFoundry ? `Foundry Agent${agentPlan.model ? ` · ${agentPlan.model}` : ""}` : "적응형 제어 평면 에이전트")}</span><span class="count-pill">계획 v${planVer}</span>`
+      ? `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(isFoundry ? `Foundry Agent${agentPlan.model ? ` · ${agentPlan.model}` : ""}` : "적응형 제어 평면 에이전트")}</span><span class="count-pill">계획 v${planVer}</span>${harnessBadge}`
       : "";
     const memoryBtn = agentPlan
       ? `<button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리${recalled.length ? ` (${recalled.length})` : ""}</button>`
@@ -2630,6 +2929,9 @@ export class BundlePanel {
     for (const pfxEntry of this.pfxCertificateEntries(topChosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
       entries.push(pfxEntry);
     }
+    for (const dynEntry of this.dynamicOptionEntries(chosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
+      entries.push(dynEntry);
+    }
 
     if (!entries.length) return "";
     if (stepNumByNodeKey instanceof Map) {
@@ -2690,6 +2992,71 @@ export class BundlePanel {
 
   pfxCertificateFields(topChosen, locked) {
     return this.pfxCertificateEntries(topChosen, locked).map((e) => e.html).join("");
+  }
+
+  dynamicOptionEntries(chosen, locked, { stepNumByNodeKey = null, optionNotesBySource = null } = {}) {
+    const m = this.model;
+    const isClone = m.mode === "clone";
+    const deferredMap = m.deferredPortal || {};
+    const smartDynamic = m.smartDynamicOptions || {};
+    const dynamicList = Array.isArray(m.agentDynamicOptions) && m.agentDynamicOptions.length
+      ? m.agentDynamicOptions
+      : (Array.isArray(this.agentAnalysis?.discoveredOptions)
+          ? this.agentAnalysis.discoveredOptions
+          : (Array.isArray(m.plan?.agentPlan?.discoveredOptions) ? m.plan.agentPlan.discoveredOptions : []));
+    if (!dynamicList.length) return [];
+
+    const staticCoveredPaths = new Set([
+      "name",
+      "properties.dnssettings.domainnamelabel",
+      "properties.noderesourcegroup",
+    ]);
+    const entries = [];
+    for (const opt of dynamicList) {
+      if (!opt?.id || !opt?.resourceId || !opt?.path) continue;
+      const pLow = String(opt.path).toLowerCase();
+      if (staticCoveredPaths.has(pLow)) continue;
+      if (pLow.includes("frontendipconfigurations") && pLow.endsWith(".privateipaddress")) continue;
+      if (pLow.includes("backendaddresspools")) continue;
+      if (pLow.includes("sslcertificates") && pLow.endsWith(".keyvaultsecretid")) continue;
+      const node = chosen.find((n) => key(n.id) === key(opt.resourceId));
+      if (!node) continue;
+      const nKey = key(node.id);
+      const itemKey = `dynopt:${opt.id}`;
+      const defModeLow = String(opt.defaultMode || "").toLowerCase();
+      const defaultDeferred = defModeLow.includes("portal") || defModeLow.includes("defer");
+      const checked = Object.hasOwn(deferredMap, itemKey)
+        ? !deferredMap[itemKey]
+        : !defaultDeferred;
+      const curVal = Object.hasOwn(smartDynamic, opt.id)
+        ? smartDynamic[opt.id]
+        : (opt.suggestedValue ?? "");
+      const stepNum = Number(opt.step) || (stepNumByNodeKey instanceof Map ? stepNumByNodeKey.get(nKey) : 0) || 0;
+      const sourceTag = opt.source === "ai-agent" ? "AI 에이전트 도출" : "스키마 자동 감지";
+      const labelTitle = `${opt.title || opt.path} · ${sourceTag}`;
+      if (optionNotesBySource instanceof Map && stepNum) {
+        const prev = optionNotesBySource.get(nKey);
+        const shortTitle = opt.title || opt.path;
+        optionNotesBySource.set(nKey, prev ? `${prev}, ${shortTitle}` : `맞춤 옵션: ${shortTitle}`);
+      }
+      entries.push({
+        stepOrder: stepNum || 999,
+        html: configItemCardHtml({
+          itemKey,
+          stepAnchor: stepNum ? String(stepNum) : "",
+          sourceNodeKey: stepNum ? nKey : "",
+          targetDisplay: stepNum ? (isClone ? (resolveCloneTargetName(node, m) || node.name) : node.name) : "",
+          title: labelTitle,
+          subtitle: node.name,
+          checked,
+          deferredHint: opt.deferredHint || "백업 기본 형상으로 먼저 생성·적용하고 완료 후 Azure 포털에서 직접 확인·조정합니다",
+          bodyHtml: `<label class="field"><span class="field-label">${esc(opt.title || "속성 값")} (<code>${esc(opt.path)}</code>)</span><input type="text" data-smart-dynopt="${esc(opt.id)}" value="${esc(curVal)}" placeholder="${esc(opt.suggestedValue || opt.currentValue || "적용할 값 입력")}" ${locked}></label><small class="field-hint">${esc(opt.reason || "")}${opt.currentValue ? ` · 백업 원본: ${esc(opt.currentValue)}` : ""}</small>`,
+          locked,
+          span2: true,
+        }),
+      });
+    }
+    return entries;
   }
 
   restorePropertyFields(locked, {
@@ -2867,6 +3234,9 @@ export class BundlePanel {
 
     for (const pfxEntry of this.pfxCertificateEntries(topChosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
       entries.push(pfxEntry);
+    }
+    for (const dynEntry of this.dynamicOptionEntries(chosen, locked, { stepNumByNodeKey, optionNotesBySource })) {
+      entries.push(dynEntry);
     }
     if (!entries.length) return "";
     if (stepNumByNodeKey instanceof Map) {
@@ -3359,6 +3729,14 @@ export class BundlePanel {
     if (target.dataset?.smartAksNrg) {
       this.model.smartAksNodeRgs ||= {};
       this.model.smartAksNodeRgs[key(target.dataset.smartAksNrg)] = target.value;
+      this.invalidate();
+      this.syncPlanPaneAfterInput(hadPlan);
+      this.updateGates();
+      return;
+    }
+    if (target.dataset?.smartDynopt) {
+      this.model.smartDynamicOptions ||= {};
+      this.model.smartDynamicOptions[target.dataset.smartDynopt] = target.value;
       this.invalidate();
       this.syncPlanPaneAfterInput(hadPlan);
       this.updateGates();

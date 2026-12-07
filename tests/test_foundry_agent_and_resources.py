@@ -958,4 +958,249 @@ def test_backup_auto_upgrades_retired_api_version_and_captures_app_service_confi
     assert WEB_SITE_CONFIG in captured_types
 
 
+def test_agent_harness_handles_reasoning_models_self_repairs_invalid_output_and_discovers_dynamic_api_options(
+    tmp_path: Any,
+) -> None:
+    from armbackup.agent_harness import (
+        extract_response_text,
+        normalize_analysis_response,
+        parse_model_json_object,
+        run_agent_harness_loop,
+        scan_dynamic_arm_characteristics,
+        validate_analysis_response,
+    )
+
+    # 1. Reasoning model output extraction (<think> block + output[].content[] + markdown fence)
+    reasoning_envelope: JsonObject = {
+        "id": "resp_reason_1",
+        "output": [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "internal chain of thought"}]},
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "<think>Let me analyze the schema carefully {not: json}</think>\nHere is the result:\n```json\n{\"strategy\": \"안전 분리\", \"step_notes\": []}\n```",
+                    }
+                ],
+            },
+        ],
+    }
+    raw_text = extract_response_text(reasoning_envelope)
+    parsed_obj = parse_model_json_object(raw_text)
+    assert parsed_obj["strategy"] == "안전 분리"
+
+    # 2. Multi-turn Self-Repair Loop: Turn 1 hallucinates ungrounded ARM ID / invalid step -> Critic rejects -> Turn 2 repairs!
+    sa_id = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stharness01"
+
+    class SelfRepairingModelReasoner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, JsonObject, str | None]] = []
+
+        def invoke_json(
+            self,
+            task_name: str,
+            payload: JsonObject,
+            *,
+            previous_response_id: str | None = None,
+        ) -> tuple[JsonObject, str]:
+            self.calls.append((task_name, payload, previous_response_id))
+            if len(self.calls) % 2 == 1:
+                # Hallucinated step=99 + ungrounded resourceId + empty strategy -> rejected by Critic!
+                return (
+                    {
+                        "strategy": "",
+                        "stepNotes": [{"step": 99, "rationale": "wrong step"}],
+                        "additionalOptions": [
+                            {
+                                "resourceId": "/subscriptions/fake/resourceGroups/fake/providers/Microsoft.Storage/storageAccounts/ghost",
+                                "path": "properties.futureCustomEndpoint.fqdn",
+                                "title": "bad",
+                            }
+                        ],
+                    },
+                    "resp_turn_1",
+                )
+            # Turn 2 inspects previousTurnValidationErrors in envelope and returns grounded snake_case aliases
+            assert payload.get("turn") == 2
+            assert payload.get("previousTurnValidationErrors")
+            return (
+                {
+                    "summary": "보정 완료된 전역 고유 스토리지 복제 전략",
+                    "steps": [
+                        {
+                            "step_number": 1,
+                            "rationale": "검증 루프를 통해 보정된 스토리지 복제 단계",
+                            "risk": "low",
+                            "verification": "provisioningState=Succeeded 검증",
+                        }
+                    ],
+                    "dynamic_options": [
+                        {
+                            "resource_id": sa_id,
+                            "field_path": "properties.futureCustomEndpoint.fqdn",
+                            "title": "차세대 커스텀 엔드포인트 FQDN",
+                            "suggested_value": "copy-api.contoso.io",
+                            "reason": "신규 Azure API 스키마의 고유 FQDN 충돌 방지",
+                            "default_mode": "immediate",
+                        }
+                    ],
+                },
+                "resp_turn_2",
+            )
+
+    reasoner = SelfRepairingModelReasoner()
+    future_body: JsonObject = {
+        "id": sa_id,
+        "name": "stharness01",
+        "type": STORAGE_ACCOUNT,
+        "location": "koreacentral",
+        "sku": {"name": "Standard_LRS"},
+        "kind": "StorageV2",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "futureCustomEndpoint": {"fqdn": "api.contoso.io"},
+            "futureExternalVault": {
+                "id": f"/subscriptions/{SID}/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-ext-99"
+            },
+        },
+    }
+
+    # Dynamic ARM schema scanner detects unknown future API attributes without static catalog updates
+    dyn_scan = scan_dynamic_arm_characteristics(
+        resource_id=sa_id,
+        resource_type=STORAGE_ACCOUNT,
+        body=future_body,
+        capture_api_version="2025-08-01",
+        effective_api_version="2026-06-01",
+        known_edge_targets=set(),
+    )
+    assert dyn_scan["apiChanged"] is True
+    assert any("kv-ext-99" in ref["referenceId"] for ref in dyn_scan["unhandledExternalRefs"])
+    assert any(c["path"] == "properties.futureCustomEndpoint.fqdn" for c in dyn_scan["dynamicCollisionCandidates"])
+
+    loop_outcome = run_agent_harness_loop(
+        task="analyze_target_and_plan",
+        payload={"mode": "clone"},
+        invoke_fn=lambda t_name, env, prev_id: reasoner.invoke_json(t_name, env, previous_response_id=prev_id),
+        normalize_fn=normalize_analysis_response,
+        validate_fn=lambda norm_doc: validate_analysis_response(
+            norm_doc,
+            expected_steps={1},
+            bodies_by_resource_key={sa_id.lower(): future_body["properties"] if False else {"properties": future_body["properties"]}},
+            canonical_resources_by_key={sa_id.lower(): sa_id},
+        ),
+        max_turns=3,
+    )
+    assert loop_outcome["ok"] is True
+    assert loop_outcome["turnsUsed"] == 2
+    assert loop_outcome["responseId"] == "resp_turn_2"
+    assert loop_outcome["data"]["strategy"] == "보정 완료된 전역 고유 스토리지 복제 전략"
+    assert len(loop_outcome["data"]["additionalOptions"]) == 1
+
+    # End-to-end BundleConsole.analyze() pre-display API check:
+    # Case A: missing external vault -> analyze() gracefully returns analysis + planGateNote without crashing
+    foundry_cfg = FoundryAgentConfig(
+        project_endpoint="https://example-foundry.services.ai.azure.com/api/projects/demo",
+        model_deployment="o4-mini",
+    )
+    e2e_reasoner = SelfRepairingModelReasoner()
+    console = make_console(tmp_path, foundry=foundry_cfg, reasoner=e2e_reasoner)
+    console.arm.resources[sa_id.lower()] = copy.deepcopy(future_body)
+    console.save_policy(
+        {"id": "pol-h"},
+        {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT], "tags": []}},
+    )
+    cap = console.backup({"id": "cap-h"}, {})
+    analyzed_missing_ext = console.bundle_analyze({
+        "runId": cap["runId"],
+        "resourceIds": [sa_id],
+        "intent": "clone",
+        "clonePrefix": "copy",
+    })
+    assert analyzed_missing_ext["resolvedMode"] == "clone"
+    assert analyzed_missing_ext["analysis"]["engineMode"] == "foundry-agent"
+    assert analyzed_missing_ext["analysis"]["harnessVersion"] == "2.0"
+    assert analyzed_missing_ext["analysis"]["loopTurns"] == 2
+    matched_opt = next(
+        opt for opt in analyzed_missing_ext["analysis"]["discoveredOptions"]
+        if opt["path"] == "properties.futureCustomEndpoint.fqdn"
+    )
+    assert matched_opt["source"] == "ai-agent"
+    assert matched_opt["suggestedValue"] == "copy-api.contoso.io"
+    assert analyzed_missing_ext["initialPlan"] is None
+    assert analyzed_missing_ext["planGateNote"]
+
+    # Case B: external vault exists in Azure -> analyze() returns ready initialPlan + AI analysis in one pass
+    ext_kv_id = f"/subscriptions/{SID}/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-ext-99"
+    console.arm.resources[ext_kv_id.lower()] = {
+        "id": ext_kv_id,
+        "name": "kv-ext-99",
+        "type": KEY_VAULT,
+        "location": "koreacentral",
+        "properties": {"provisioningState": "Succeeded"},
+    }
+    analyzed_ready = console.bundle_analyze({
+        "runId": cap["runId"],
+        "resourceIds": [sa_id],
+        "intent": "clone",
+        "clonePrefix": "copy",
+    })
+    assert analyzed_ready["initialPlan"] is not None
+    assert analyzed_ready["initialPlan"]["agentPlan"]["harnessVersion"] == "2.0"
+
+
+def test_foundry_client_falls_back_to_direct_model_when_agent_endpoint_or_model_binding_changes(
+    monkeypatch: Any,
+) -> None:
+    from azure.core.credentials import AccessToken
+    from armbackup.foundry_agent import FoundryProjectClient
+
+    class FakeCred:
+        def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+            return AccessToken("fake-bearer", 4102444800)
+
+    client = FoundryProjectClient(
+        FoundryAgentConfig(
+            project_endpoint="https://aif-pilot.services.ai.azure.com/api/projects/proj-1",
+            model_deployment="DeepSeek-R1",
+            agent_name="armbackup-restore-agent",
+        ),
+        FakeCred(),
+    )
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: JsonObject, text: str = "") -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> JsonObject:
+            return self._payload
+
+    calls: list[tuple[str, JsonObject]] = []
+
+    def fake_post(url: str, *, headers: dict[str, str], json: JsonObject, timeout: int) -> FakeResp:
+        calls.append((url, json))
+        if "/agents" in url:
+            return FakeResp(404, {"error": "agents API disabled on this endpoint"}, "not found")
+        assert json.get("model") == "DeepSeek-R1"
+        assert "instructions" in json
+        assert "agent_reference" not in json
+        return FakeResp(
+            200,
+            {"id": "resp_direct_r1", "output_text": "<think>reasoning</think>{\"strategy\":\"direct-ok\",\"stepNotes\":[]}"},
+        )
+
+    monkeypatch.setattr(client._session, "post", fake_post)
+    parsed, rid = client.invoke_json("analyze_target_and_plan", {"mode": "clone"})
+    assert rid == "resp_direct_r1"
+    assert parsed["strategy"] == "direct-ok"
+
+
+
 

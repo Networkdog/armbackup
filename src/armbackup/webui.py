@@ -464,6 +464,8 @@ class ConsoleHandler(PreviewHandler):
                 self._json(refresh, 202 if refresh["status"] == "Running" else 200)
             elif path == "/api/restore/review":
                 self._json(console.prepare(payload))
+            elif path == "/api/bundle/analyze":
+                self._json(console.bundle_analyze(payload))
             elif path == "/api/bundle/review":
                 self._json(console.bundle_review(payload))
             elif path == "/api/logs":

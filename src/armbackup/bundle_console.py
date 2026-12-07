@@ -632,7 +632,220 @@ class BundleConsole:
                         f"{action['name']}: 복제본의 위치({here})와 참조하는 자원({reference['id'].rsplit('/', 1)[-1]}, {there})가 "
                         "달라 연결할 수 없습니다. 참조 자원도 같은 위치로 함께 복제하세요.")
 
-    def prepare(self, payload: JsonObject) -> JsonObject:
+    def analyze(self, payload: JsonObject) -> JsonObject:
+        """Pre-UI AI Agent resource analysis, option synthesis, and initial plan generation."""
+        keys(payload, {"runId", "resourceIds", "intent", "clonePrefix"}, "bundle analyze")
+        self.console.guard_scope()
+        run_id = payload.get("runId")
+        resources = payload.get("resourceIds")
+        intent = payload.get("intent", "restore")
+        raw_prefix = payload.get("clonePrefix", "copy")
+        if (
+            not isinstance(run_id, str)
+            or not run_id
+            or not isinstance(resources, list)
+            or not 1 <= len(resources) <= 50
+            or not all(isinstance(v, str) and v for v in resources)
+            or intent not in {"restore", "clone"}
+            or (raw_prefix is not None and not isinstance(raw_prefix, str))
+        ):
+            raise BackupError("Valid runId, resourceIds, and intent ('restore' or 'clone') are required")
+        for resource_id in resources:
+            self.config.read_resource(resource_id)
+
+        source = self.console.read_run(run_id)
+        if not source["verified"]:
+            raise BackupError("Bundle source is not a verified complete backup")
+        raw_graph = topology(source["envelopes"])
+        self._mark_profile(raw_graph, source["envelopes"])
+        bodies_by_source: dict[str, JsonObject] = {
+            str(n["id"]).lower(): deepcopy(n["body"])
+            for n in raw_graph["nodes"]
+            if isinstance(n.get("body"), dict)
+        }
+        public_graph: JsonObject = {
+            **self._public_graph(deepcopy(raw_graph)),
+            "sourceRunId": run_id,
+            "scope": self.config.scope,
+        }
+
+        is_clone = intent == "clone"
+        clone_prefix = (raw_prefix or "copy").strip().lower() if is_clone else ""
+        if is_clone and not re.fullmatch(r"[a-z][a-z0-9-]{1,19}", clone_prefix):
+            clone_prefix = "copy"
+
+        targets_data: JsonObject | None = None
+        subnet_cidrs_by_id: dict[str, list[str]] = {}
+        if is_clone:
+            targets_data = self.targets(self.config.subscription, include_networks=True)
+            for vnet in targets_data.get("virtualNetworks") or []:
+                if not isinstance(vnet, dict):
+                    continue
+                for sub in vnet.get("subnets") or []:
+                    if isinstance(sub, dict) and isinstance(sub.get("id"), str):
+                        subnet_cidrs_by_id[sub["id"].lower()] = [
+                            str(p) for p in (sub.get("addressPrefixes") or []) if isinstance(p, str)
+                        ]
+            resolved_mode = "clone"
+            include_related = True
+            excluded_related: list[str] = []
+        else:
+            primary_res = self.config.read_resource(resources[0])
+            primary_obs = self.console.observe(
+                primary_res,
+                self.console._effective_api(primary_res.type),
+                require_ownership=self.config.inventory_scope == "lab",
+            )
+            resolved_mode = "create" if primary_obs.get("status") == "missing" else "update"
+            base_def = bundle_definition(raw_graph, resources, include_related=True, exclude_related=[])
+            root_keys = {r.lower() for r in resources}
+            rel_candidates = [
+                rid
+                for rid in base_def["resourceIds"]
+                if rid.lower() not in root_keys and not arm_identity(rid)[2]
+            ]
+            missing_rel: set[str] = set()
+            for rel_id in rel_candidates:
+                rel_res = self.config.read_resource(rel_id)
+                rel_obs = self.console.observe(
+                    rel_res,
+                    self.console._effective_api(rel_res.type),
+                    require_ownership=self.config.inventory_scope == "lab",
+                )
+                if rel_obs.get("status") == "missing":
+                    missing_rel.add(rel_id.lower())
+            if missing_rel:
+                include_related = True
+                excluded_related = [rid for rid in rel_candidates if rid.lower() not in missing_rel]
+            else:
+                include_related = False
+                excluded_related = []
+
+        definition = bundle_definition(
+            raw_graph,
+            resources,
+            include_related=include_related,
+            exclude_related=excluded_related,
+            require_restorable=False,
+        )
+        nodes_by_key = {str(n["id"]).lower(): n for n in public_graph["nodes"]}
+
+        # Synthesize safe initial overrides & deferred portal defaults so initial plan validation succeeds
+        auto_overrides: list[JsonObject] = []
+        auto_deferred: list[JsonObject] = []
+        prefilled_dns: dict[str, str] = {}
+        prefilled_ips: dict[str, str] = {}
+        for rid in definition["resourceIds"]:
+            nkey = rid.lower()
+            node = nodes_by_key.get(nkey)
+            if not node or node.get("parentId"):
+                continue
+            hints = node.get("cloneHints") if isinstance(node.get("cloneHints"), dict) else {}
+            for cert_name in hints.get("pfxCertificates") or []:
+                if isinstance(cert_name, str) and cert_name:
+                    auto_deferred.append({"resourceId": node["id"], "kind": "ssl-cert", "target": cert_name})
+            if is_clone:
+                dns_base = hints.get("dnsLabel")
+                if isinstance(dns_base, str) and dns_base:
+                    cand_dns = re.sub(r"[^a-z0-9-]+", "-", f"{clone_prefix}-{dns_base}".lower()).strip("-")[:63].rstrip("-")
+                    if len(cand_dns) >= 2:
+                        prefilled_dns[nkey] = cand_dns
+                        auto_overrides.append({
+                            "resourceId": node["id"],
+                            "path": "properties.dnsSettings.domainNameLabel",
+                            "value": cand_dns,
+                        })
+                for fe in hints.get("staticFrontends") or []:
+                    if not isinstance(fe, dict) or not isinstance(fe.get("name"), str):
+                        continue
+                    fe_name = fe["name"]
+                    orig_ip = str(fe.get("privateIPAddress") or "")
+                    sub_id = str(fe.get("subnetId") or "").lower()
+                    cidrs = subnet_cidrs_by_id.get(sub_id, [])
+                    suggested_ip = (
+                        suggest_placeholder_ip(cidrs, [orig_ip] if orig_ip else (), avoid_ips={orig_ip} if orig_ip else set())
+                        or str(fe.get("suggestedPrivateIp") or "")
+                    )
+                    if suggested_ip:
+                        prefilled_ips[f"{nkey}::{fe_name.lower()}"] = suggested_ip
+                        col_field = str(fe.get("collectionField") or "frontendIPConfigurations")
+                        auto_overrides.append({
+                            "resourceId": node["id"],
+                            "path": f"properties.{col_field}[name={fe_name}].properties.privateIPAddress",
+                            "value": suggested_ip,
+                        })
+
+        initial_plan: JsonObject | None = None
+        plan_gate_note = ""
+        if self.config.restore_enabled and all(
+            bool(nodes_by_key.get(rid.lower(), {}).get("restoreSupported", True))
+            for rid in definition["resourceIds"]
+        ):
+            review_payload: JsonObject = {
+                "runId": run_id,
+                "resourceIds": resources,
+                "mode": resolved_mode,
+                "includeRelated": include_related,
+                "excludedRelated": excluded_related,
+                "acknowledgeExternal": True,
+                "overrides": auto_overrides,
+                "deferredPortal": auto_deferred,
+                **({"clonePrefix": clone_prefix, "backendPoolMode": "placeholder"} if is_clone else {}),
+                **({"immutableConflict": "keep-current"} if resolved_mode == "update" else {}),
+            }
+            try:
+                initial_plan = self.prepare(review_payload, _task_name="analyze_target_and_plan")
+            except BackupError as exc:
+                plan_gate_note = str(exc)
+
+        if initial_plan is not None and isinstance(initial_plan.get("agentPlan"), dict):
+            agent_analysis = initial_plan["agentPlan"]
+        else:
+            draft_actions: list[JsonObject] = []
+            for rid in definition["resourceIds"]:
+                nkey = rid.lower()
+                node = nodes_by_key.get(nkey, {"id": rid, "name": rid.rsplit("/", 1)[-1], "resourceType": ""})
+                rtype = str(node.get("resourceType") or "")
+                tname = f"{clone_prefix}-{node.get('name', '')}" if (is_clone and not node.get("parentId")) else str(node.get("name") or "")
+                draft_actions.append({
+                    "resourceId": rid,
+                    "sourceResourceId": rid,
+                    "resourceType": rtype,
+                    "name": tname,
+                    "operation": resolved_mode,
+                    "apiVersion": self.console._effective_api(rtype) if rtype else "",
+                    "body": bodies_by_source.get(nkey, {}),
+                    "adjustments": [],
+                    "warnings": [plan_gate_note] if plan_gate_note else [],
+                })
+            agent_analysis = self.console.agent_orchestrator.build_plan(
+                mode=resolved_mode,
+                actions=draft_actions,
+                warnings=[plan_gate_note] if plan_gate_note else [],
+                external_references=list(definition.get("externalReferences") or []),
+                task_name="analyze_target_and_plan",
+                bodies_by_source=bodies_by_source,
+            )
+
+        return {
+            "analyzedAt": utc_now(),
+            "intent": intent,
+            "resolvedMode": resolved_mode,
+            "includeRelated": include_related,
+            "excludedRelated": excluded_related,
+            "prefilled": {
+                "clonePrefix": clone_prefix,
+                "smartDnsLabels": prefilled_dns,
+                "smartPrivateIps": prefilled_ips,
+            },
+            "graph": public_graph,
+            "targets": targets_data,
+            "analysis": agent_analysis,
+            "initialPlan": initial_plan,
+            "planGateNote": plan_gate_note,
+        }
+
+    def prepare(self, payload: JsonObject, *, _task_name: str = "plan_restore_workflow") -> JsonObject:
         keys(payload, {"runId", "resourceIds", "mode", "includeRelated", "ticket", "reason",
                        "acknowledgeExternal", "clonePrefix", "targetSubscriptionId", "targetResourceGroup",
                        "excludedRelated", "overrides", "immutableConflict",
@@ -1203,6 +1416,7 @@ class BundleConsole:
             "agw-pool": ("Application Gateway 백엔드 풀", "포털 › Application Gateway › 백엔드 풀에서 대상 서버 IP·FQDN 입력"),
             "subnet-binding": ("게이트웨이·프런트엔드 서브넷", "포털 › 가상 네트워크 / 서브넷 구성 점검"),
             "companion": ("연관 정책·동반 리소스", "포털에서 연관 정책 리소스 직접 생성 또는 연결 확인"),
+            "dynamic-option": ("AI·스키마 분석 맞춤 속성", "포털 › 해당 리소스 설정 블레이드에서 속성 값 직접 확인 및 조정"),
         }
         for d_item in deferred_items:
             src_low = str(d_item["resourceId"]).lower()
@@ -1230,11 +1444,18 @@ class BundleConsole:
         all_warnings = [w for act in actions for w in act.get("warnings", [])]
         for act in actions:
             act["operation"] = "clone" if mode == "clone" else ("update" if act.get("wasPresent") else "create")
+        bodies_by_source = {
+            str(act.get("sourceResourceId") or act["resourceId"]).lower(): act["body"]
+            for act in actions
+            if isinstance(act.get("body"), dict)
+        }
         agent_plan = self.console.agent_orchestrator.build_plan(
             mode=mode,
             actions=actions,
             warnings=all_warnings,
             external_references=external,
+            task_name=_task_name,
+            bodies_by_source=bodies_by_source,
         )
         identifier = str(uuid.uuid4())
         plan: JsonObject = {

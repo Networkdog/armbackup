@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { freezeTreeGrid } from "../src/armbackup/ui_static/tree-grid.mjs";
 import {
   LAYOUT_KEY, WIDTH_KEY, bindTreePane, buildPaneNodes, createPaneState, paneRows, rowsInScope, scopeBarHtml, treePaneHtml, treePath,
 } from "../src/armbackup/ui_static/tree-pane.mjs";
@@ -190,4 +191,155 @@ test("both status screens mount the shared tree grid and pane and register the m
   const server = readFileSync(new URL("../src/armbackup/webui.py", import.meta.url), "utf8");
   assert.match(server, /"\/tree-grid\.mjs"/);
   assert.match(server, /"\/tree-pane\.mjs"/);
+});
+
+test("freezeTreeGrid pins nested scope rows with zoom-safe percentage top, stack order, and accurate collapse alignment", () => {
+  const prevElement = globalThis.HTMLElement;
+  const prevComputed = globalThis.getComputedStyle;
+  const prevResize = globalThis.ResizeObserver;
+  const prevMutation = globalThis.MutationObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+
+  class FakeElement {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.dataset = {};
+      this.attributes = new Map();
+      this.children = [];
+      this.parentElement = null;
+      this.style = {
+        top: "",
+        scrollPaddingTop: "",
+        removeProperty(prop) {
+          if (prop === "top") this.top = "";
+          if (prop === "scroll-padding-top") this.scrollPaddingTop = "";
+        },
+      };
+    }
+    setAttribute(name, value) {
+      this.attributes.set(name, String(value));
+      if (name.startsWith("data-")) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = String(value);
+      }
+    }
+    getAttribute(name) {
+      if (name.startsWith("data-")) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        return Object.hasOwn(this.dataset, camel) ? this.dataset[camel] : null;
+      }
+      return this.attributes.get(name) ?? null;
+    }
+    removeAttribute(name) {
+      this.attributes.delete(name);
+      if (name.startsWith("data-")) {
+        const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        delete this.dataset[camel];
+      }
+    }
+  }
+
+  try {
+    globalThis.HTMLElement = FakeElement;
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+    globalThis.requestAnimationFrame = () => 1;
+    globalThis.cancelAnimationFrame = () => {};
+
+    const zoom = 0.9;
+    const container = new FakeElement("div");
+    container.offsetHeight = 400;
+    container.clientHeight = 400;
+    container.clientTop = 0;
+    container.scrollTop = 0;
+    let scrolledTo = null;
+    container.scrollTo = ({ top }) => { scrolledTo = top; };
+    container.getBoundingClientRect = () => ({ top: 100, height: 400 * zoom });
+
+    const listeners = new Map();
+    container.addEventListener = (type, fn) => listeners.set(type, fn);
+    container.removeEventListener = (type) => listeners.delete(type);
+
+    const table = new FakeElement("table");
+    const thead = new FakeElement("thead");
+    thead.getBoundingClientRect = () => ({ top: 100 - container.scrollTop * zoom, height: 40 * zoom });
+
+    const makeHeading = (depth, naturalTop) => {
+      const tr = new FakeElement("tr");
+      tr.setAttribute("aria-expanded", "true");
+      tr.getBoundingClientRect = () => ({
+        top: 100 + (naturalTop - container.scrollTop) * zoom,
+        height: 50 * zoom,
+      });
+      const td = new FakeElement("td");
+      td.dataset.treeDepth = String(depth);
+      td.parentElement = tr;
+      td.getBoundingClientRect = () => ({
+        top: 100 + (naturalTop - container.scrollTop) * zoom,
+        height: 50 * zoom,
+      });
+      tr.children = [td];
+      return td;
+    };
+
+    const h0 = makeHeading(0, 40);
+    const h1 = makeHeading(1, 90);
+    const h2 = makeHeading(2, 140);
+    const allCells = [h0, h1, h2];
+    container.firstElementChild = table;
+    container.querySelector = (sel) => {
+      if (sel === "table") return table;
+      if (sel === "thead") return thead;
+      if (sel === "[data-tree-pinned]") return allCells.find((c) => c.dataset.treePinned === "true") || null;
+      return null;
+    };
+    container.querySelectorAll = (sel) => {
+      if (sel.includes("td[data-tree-depth]")) return allCells;
+      if (sel === "[data-tree-pinned]") return allCells.filter((c) => c.dataset.treePinned === "true");
+      return [];
+    };
+
+    globalThis.getComputedStyle = (el) => {
+      if (el === container) return { overflowY: "auto", borderTopWidth: "0px", borderBottomWidth: "0px" };
+      if (el === table) return { display: "table" };
+      return {};
+    };
+
+    const cleanup = freezeTreeGrid(container);
+    container.scrollTop = 220;
+    listeners.get("scroll")();
+
+    assert.equal(h0.style.top, "10%");
+    assert.equal(h1.style.top, "22.5%");
+    assert.equal(h2.style.top, "35%");
+    assert.deepEqual(allCells.map((c) => c.dataset.treeStack), ["0", "1", "2"]);
+    assert.equal(h2.dataset.treePinnedLast, "true");
+    assert.equal(h1.dataset.treePinnedLast, undefined);
+
+    // Collapsing h2 (naturalTop = 140, pinnedTop = 140) scrolls cleanly to 0 instead of subtracting raw "%"
+    const toggleTarget = {
+      closest: (sel) => {
+        if (sel === ".tree-toggle") return { closest: (s) => (s === "td[data-tree-pinned]" ? h2 : null) };
+        return null;
+      },
+    };
+    listeners.get("click")({ target: toggleTarget });
+    assert.equal(Math.round(scrolledTo), 0);
+
+    cleanup();
+    for (const cell of allCells) {
+      assert.equal(cell.dataset.treePinned, undefined);
+      assert.equal(cell.dataset.treeStack, undefined);
+      assert.equal(cell.dataset.treePinnedTop, undefined);
+      assert.equal(cell.style.top, "");
+    }
+  } finally {
+    globalThis.HTMLElement = prevElement;
+    globalThis.getComputedStyle = prevComputed;
+    globalThis.ResizeObserver = prevResize;
+    globalThis.MutationObserver = prevMutation;
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+  }
 });

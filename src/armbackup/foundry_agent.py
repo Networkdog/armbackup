@@ -19,6 +19,20 @@ from typing import Any, Protocol
 import requests
 from azure.identity import get_bearer_token_provider
 
+from armbackup.agent_harness import (
+    AGENT_SYSTEM_INSTRUCTIONS,
+    HARNESS_VERSION,
+    MAX_HARNESS_TURNS,
+    extract_response_text as _harness_extract_text,
+    instruction_fingerprint,
+    normalize_analysis_response,
+    normalize_step_diagnosis_response,
+    parse_model_json_object,
+    run_agent_harness_loop,
+    scan_dynamic_arm_characteristics,
+    validate_analysis_response,
+    validate_step_diagnosis_response,
+)
 from armbackup.contracts import (
     ArmHttpError,
     BackupError,
@@ -41,15 +55,6 @@ PROPERTY_QUOTED_RE = re.compile(
     re.IGNORECASE,
 )
 FORBIDDEN_DROP_ROOTS = {"id", "name", "type"}
-
-AGENT_SYSTEM_INSTRUCTIONS = """You are the Configuration Vault Restore & Clone Architect Agent running on Microsoft Foundry.
-Your job is to plan, monitor, and dynamically adapt Azure ARM control-plane restore and clone workflows.
-Rules:
-1. Always preserve subscription and resource-group security boundaries.
-2. Respect Azure resource characteristics: dependency order (shared-infra -> exclusive/shareable companions -> parent -> contained children), create-only immutable properties, operational state transitions, and naming rules.
-3. Incorporate recalled evolutionary memories from prior runs (learned API versions, newly discovered read-only/deprecated properties, andimmutable field constraints).
-4. When a step reports an ARM error or state conflict, diagnose the exact root cause and return a minimal, surgical plan revision JSON.
-5. Respond ONLY with a valid JSON object matching the requested schema."""
 
 
 class AgentReasoner(Protocol):
@@ -75,6 +80,7 @@ class FoundryAgentConfig:
     agent_name: str = "armbackup-restore-agent"
     memory_store_name: str = ""
     timeout_seconds: int = 25
+    max_loop_turns: int = MAX_HARNESS_TURNS
 
     @property
     def enabled(self) -> bool:
@@ -99,23 +105,28 @@ class FoundryAgentConfig:
         memory_store = _clean(env.get("ARMBACKUP_FOUNDRY_MEMORY_STORE"))
         raw_timeout = _clean(env.get("ARMBACKUP_FOUNDRY_TIMEOUT_SECONDS")) or "25"
         timeout = int(raw_timeout) if raw_timeout.isdecimal() and 5 <= int(raw_timeout) <= 120 else 25
+        raw_turns = _clean(env.get("ARMBACKUP_FOUNDRY_MAX_TURNS")) or str(MAX_HARNESS_TURNS)
+        max_turns = int(raw_turns) if raw_turns.isdecimal() and 1 <= int(raw_turns) <= 6 else MAX_HARNESS_TURNS
         return cls(
             project_endpoint=endpoint,
             model_deployment=model,
             agent_name=agent_name,
             memory_store_name=memory_store,
             timeout_seconds=timeout,
+            max_loop_turns=max_turns,
         )
 
 
 class FoundryProjectClient:
-    """Calls Microsoft Foundry Agent Service (v1 Prompt Agents + OpenAI Responses API)."""
+    """Model-agnostic Microsoft Foundry Agent client (Prompt Agents + Direct Responses fallback)."""
 
     def __init__(self, config: FoundryAgentConfig, credential_obj: Any) -> None:
         self.config = config
         self._token_provider = get_bearer_token_provider(credential_obj, FOUNDRY_SCOPE)
         self._session = requests.Session()
         self._agent_ready = False
+        self._synced_signature = ""
+        self._direct_model_only = False
 
     def _headers(self) -> dict[str, str]:
         token = self._token_provider()
@@ -124,11 +135,7 @@ class FoundryProjectClient:
             "Content-Type": "application/json",
         }
 
-    def ensure_agent(self) -> str:
-        if not self.config.enabled:
-            return ""
-        if self._agent_ready:
-            return self.config.agent_name
+    def _build_definition(self) -> JsonObject:
         tools: list[JsonObject] = []
         if self.config.memory_store_name:
             tools.append({
@@ -143,6 +150,15 @@ class FoundryProjectClient:
         }
         if tools:
             definition["tools"] = tools
+        return definition
+
+    def ensure_agent(self) -> str:
+        if not self.config.enabled:
+            return ""
+        sig = f"{self.config.agent_name}::{instruction_fingerprint(self.config.model_deployment)}"
+        if self._agent_ready and self._synced_signature == sig:
+            return self.config.agent_name
+        definition = self._build_definition()
         url = f"{self.config.project_endpoint}/agents?api-version=v1"
         resp = self._session.post(
             url,
@@ -150,9 +166,28 @@ class FoundryProjectClient:
             json={"name": self.config.agent_name, "definition": definition},
             timeout=self.config.timeout_seconds,
         )
-        if resp.status_code not in {200, 201, 409}:
+        if resp.status_code == 409:
+            # Existing agent name: publish a new version so model/instruction switches take effect
+            ver_url = f"{self.config.project_endpoint}/agents/{self.config.agent_name}/versions?api-version=v1"
+            try:
+                self._session.post(
+                    ver_url,
+                    headers=self._headers(),
+                    json={"definition": definition},
+                    timeout=self.config.timeout_seconds,
+                )
+            except Exception:
+                pass
+        elif resp.status_code in {404, 405, 501}:
+            # Endpoint supports Responses API directly without Prompt Agent registry
+            self._direct_model_only = True
+            self._agent_ready = True
+            self._synced_signature = sig
+            return self.config.agent_name
+        elif resp.status_code not in {200, 201}:
             resp.raise_for_status()
         self._agent_ready = True
+        self._synced_signature = sig
         return self.config.agent_name
 
     def invoke_json(
@@ -165,19 +200,41 @@ class FoundryProjectClient:
         if not self.config.enabled:
             raise BackupError("Foundry project endpoint is not configured")
         self.ensure_agent()
-        body: JsonObject = {
-            "agent_reference": {"name": self.config.agent_name, "type": "agent_reference"},
-            "input": json.dumps({"task": task, **payload}, ensure_ascii=False),
-        }
-        if previous_response_id:
-            body["previous_response_id"] = previous_response_id
+        serialized_input = json.dumps({"task": task, **payload}, ensure_ascii=False)
         url = f"{self.config.project_endpoint}/openai/v1/responses"
-        resp = self._session.post(
-            url,
-            headers=self._headers(),
-            json=body,
-            timeout=self.config.timeout_seconds,
-        )
+
+        def _post_responses(use_direct_model: bool, prev_id: str) -> requests.Response:
+            req_body: JsonObject = (
+                {
+                    "model": self.config.model_deployment,
+                    "instructions": AGENT_SYSTEM_INSTRUCTIONS,
+                    "input": serialized_input,
+                }
+                if use_direct_model
+                else {
+                    "agent_reference": {"name": self.config.agent_name, "type": "agent_reference"},
+                    "input": serialized_input,
+                }
+            )
+            if prev_id:
+                req_body["previous_response_id"] = prev_id
+            return self._session.post(
+                url,
+                headers=self._headers(),
+                json=req_body,
+                timeout=self.config.timeout_seconds,
+            )
+
+        resp = _post_responses(self._direct_model_only, previous_response_id)
+        if resp.status_code in {400, 404, 422} and previous_response_id:
+            # Stateless retry if the switched model does not support previous_response_id chaining
+            resp = _post_responses(self._direct_model_only, "")
+        if resp.status_code in {400, 404, 422} and not self._direct_model_only:
+            # Direct model fallback if the switched model cannot be invoked via agent_reference
+            fallback_resp = _post_responses(True, "")
+            if fallback_resp.ok:
+                self._direct_model_only = True
+                resp = fallback_resp
         resp.raise_for_status()
         raw_doc = resp.json()
         response_id = str(raw_doc.get("id", "")) if isinstance(raw_doc, dict) else ""
@@ -187,35 +244,11 @@ class FoundryProjectClient:
 
 
 def _extract_response_text(doc: Any) -> str:
-    if not isinstance(doc, dict):
-        return ""
-    if isinstance(doc.get("output_text"), str) and doc["output_text"].strip():
-        return str(doc["output_text"]).strip()
-    chunks: list[str] = []
-    for item in doc.get("output", []) if isinstance(doc.get("output"), list) else []:
-        if not isinstance(item, dict):
-            continue
-        if isinstance(item.get("text"), str):
-            chunks.append(item["text"])
-        for content in item.get("content", []) if isinstance(item.get("content"), list) else []:
-            if isinstance(content, dict) and isinstance(content.get("text"), str):
-                chunks.append(content["text"])
-    return "\n".join(chunks).strip()
+    return _harness_extract_text(doc)
 
 
 def _extract_json_object(text: str) -> JsonObject:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        raise ValueError("Agent response did not contain a JSON object")
-    parsed = json.loads(cleaned[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("Agent response root must be a JSON object")
-    return parsed
+    return parse_model_json_object(text)
 
 
 class AgentMemoryStore:
@@ -626,12 +659,25 @@ class RestoreAgentOrchestrator:
         actions: list[JsonObject],
         warnings: list[str],
         external_references: list[JsonObject],
+        task_name: str = "plan_restore_workflow",
+        dynamic_scans: list[JsonObject] | None = None,
+        bodies_by_source: dict[str, JsonObject] | None = None,
     ) -> JsonObject:
         rtypes = [str(action.get("resourceType", "")).lower() for action in actions]
         recalled = self.memory_store.recall_for_types(rtypes)
         steps: list[JsonObject] = []
+        step_by_source_key: dict[str, int] = {}
+        canonical_sources: dict[str, str] = {}
+        effective_bodies: dict[str, JsonObject] = dict(bodies_by_source or {})
+
         for index, action in enumerate(actions, start=1):
             rtype = str(action.get("resourceType", "")).lower()
+            src_id = str(action.get("sourceResourceId") or action["resourceId"])
+            src_key = src_id.lower()
+            step_by_source_key[src_key] = index
+            canonical_sources[src_key] = src_id
+            if src_key not in effective_bodies and isinstance(action.get("body"), dict):
+                effective_bodies[src_key] = action["body"]
             label = PROFILE_LABELS.get(rtype, (rtype, "box"))[0]
             adj_count = len(action.get("adjustments", []))
             immutable_count = len(action.get("immutableConflicts", []))
@@ -641,7 +687,7 @@ class RestoreAgentOrchestrator:
             steps.append({
                 "step": index,
                 "resourceId": action["resourceId"],
-                "sourceResourceId": action.get("sourceResourceId", action["resourceId"]),
+                "sourceResourceId": src_id,
                 "name": action.get("name", ""),
                 "resourceType": rtype,
                 "label": label,
@@ -658,49 +704,131 @@ class RestoreAgentOrchestrator:
                 "feedback": [],
             })
 
+        scans = list(dynamic_scans or [])
+        if not scans and effective_bodies:
+            known_ext = {str(ext.get("id") or "").lower() for ext in external_references if ext.get("id")} | set(canonical_sources.keys())
+            for st in steps:
+                skey = str(st["sourceResourceId"]).lower()
+                if skey in effective_bodies:
+                    scans.append(
+                        scan_dynamic_arm_characteristics(
+                            resource_id=str(st["sourceResourceId"]),
+                            resource_type=str(st["resourceType"]),
+                            body=effective_bodies[skey],
+                            capture_api_version=str(st["apiVersion"]),
+                            effective_api_version=str(st["apiVersion"]),
+                            known_edge_targets=known_ext,
+                        )
+                    )
+
+        # Deterministic baseline dynamic options surfaced when Azure APIs introduce new unique/secret fields
+        discovered_options: list[JsonObject] = []
+        seen_opt_keys: set[tuple[str, str]] = set()
+        if mode in {"clone", "create"}:
+            for scan in scans:
+                s_rid = str(scan.get("resourceId") or "")
+                s_key = s_rid.lower()
+                step_no = step_by_source_key.get(s_key, 1)
+                for cand in scan.get("dynamicCollisionCandidates") or []:
+                    if not isinstance(cand, dict):
+                        continue
+                    cpath = str(cand.get("path") or "").strip()
+                    if not cpath or (s_key, cpath.lower()) in seen_opt_keys:
+                        continue
+                    seen_opt_keys.add((s_key, cpath.lower()))
+                    leaf = cpath.rsplit(".", 1)[-1]
+                    discovered_options.append({
+                        "id": f"dyn:{s_key}::{cpath.lower()}",
+                        "resourceId": s_rid,
+                        "step": step_no,
+                        "path": cpath,
+                        "title": f"스키마 감지 속성 ({leaf})",
+                        "currentValue": str(cand.get("currentValue") or ""),
+                        "suggestedValue": "",
+                        "reason": str(cand.get("reason") or ""),
+                        "deferredHint": "체크 해제 시 백업 원본(또는 Azure 기본값)으로 먼저 진행하고 완료 후 포털에서 확인합니다.",
+                        "defaultMode": "deferred-portal",
+                        "source": "dynamic-arm-scan",
+                    })
+
         engine_mode = "adaptive-local"
         response_id = ""
         fallback_reason = ""
         strategy = _default_plan_strategy(mode, steps, recalled, external_references)
+        loop_turns = 0
+        turn_log: list[JsonObject] = []
+        option_insights: list[JsonObject] = []
 
         if self.reasoner is not None and self.config.enabled and steps:
-            try:
-                agent_doc, response_id = self.reasoner.invoke_json(
-                    "plan_restore_workflow",
+            expected_step_nums = {int(s["step"]) for s in steps}
+            reasoner_ref = self.reasoner
+            loop_payload: JsonObject = {
+                "mode": mode,
+                "stepCount": len(steps),
+                "steps": [
                     {
-                        "mode": mode,
-                        "stepCount": len(steps),
-                        "steps": [
-                            {
-                                "step": s["step"],
-                                "name": s["name"],
-                                "resourceType": s["resourceType"],
-                                "operation": s["operation"],
-                                "apiVersion": s["apiVersion"],
-                                "adjustmentCount": s["adjustmentCount"],
-                                "noChange": s["noChange"],
-                            }
-                            for s in steps
-                        ],
-                        "warnings": warnings[:10],
-                        "externalReferenceCount": len(external_references),
-                        "recalledMemories": [
-                            {
-                                "kind": m.get("kind"),
-                                "resourceType": m.get("resourceType"),
-                                "apiVersion": m.get("apiVersion"),
-                                "fieldPath": m.get("fieldPath"),
-                                "summary": m.get("summary") or m.get("reason"),
-                            }
-                            for m in recalled[-10:]
-                        ],
-                        "responseSchema": {
-                            "strategy": "Korean concise strategy summary",
-                            "stepNotes": [{"step": 1, "rationale": "Korean rationale", "risk": "low|medium|high"}],
-                        },
-                    },
-                )
+                        "step": s["step"],
+                        "name": s["name"],
+                        "sourceResourceId": s["sourceResourceId"],
+                        "resourceType": s["resourceType"],
+                        "operation": s["operation"],
+                        "apiVersion": s["apiVersion"],
+                        "adjustmentCount": s["adjustmentCount"],
+                        "noChange": s["noChange"],
+                    }
+                    for s in steps
+                ],
+                "warnings": warnings[:10],
+                "externalReferenceCount": len(external_references),
+                "dynamicSchemaFindings": scans[:12],
+                "recalledMemories": [
+                    {
+                        "kind": m.get("kind"),
+                        "resourceType": m.get("resourceType"),
+                        "apiVersion": m.get("apiVersion"),
+                        "fieldPath": m.get("fieldPath"),
+                        "summary": m.get("summary") or m.get("reason"),
+                    }
+                    for m in recalled[-10:]
+                ],
+                "responseSchema": {
+                    "strategy": "Korean concise analysis & execution strategy summary",
+                    "stepNotes": [{"step": 1, "rationale": "Korean rationale", "risk": "low|medium|high", "verification": "optional Korean verification"}],
+                    "optionInsights": [{"optionKey": "dns|ip|subnet|pool|cert", "guidance": "Korean guidance", "recommendedMode": "immediate|deferred-portal"}],
+                    "additionalOptions": [
+                        {
+                            "resourceId": "exact sourceResourceId from steps",
+                            "path": "existing mutable dot path in resource body",
+                            "title": "Korean option title",
+                            "reason": "Korean reason why user may want to customize this field",
+                            "suggestedValue": "optional suggested value",
+                            "deferredHint": "Korean explanation when deferred to Azure Portal",
+                            "defaultMode": "immediate|deferred-portal",
+                        }
+                    ],
+                },
+            }
+            loop_outcome = run_agent_harness_loop(
+                task=task_name,
+                payload=loop_payload,
+                invoke_fn=lambda t_name, env, prev_id: reasoner_ref.invoke_json(
+                    t_name, env, previous_response_id=prev_id,
+                ),
+                normalize_fn=normalize_analysis_response,
+                validate_fn=lambda norm_doc: validate_analysis_response(
+                    norm_doc,
+                    expected_steps=expected_step_nums,
+                    bodies_by_resource_key=effective_bodies,
+                    canonical_resources_by_key=canonical_sources,
+                ),
+                max_turns=self.config.max_loop_turns,
+            )
+            loop_turns = int(loop_outcome["turnsUsed"])
+            turn_log = list(loop_outcome["turnLog"])
+            response_id = str(loop_outcome.get("responseId") or "")
+            if loop_outcome["ok"]:
                 engine_mode = "foundry-agent"
+                agent_doc = loop_outcome["data"]
                 if isinstance(agent_doc.get("strategy"), str) and agent_doc["strategy"].strip():
                     strategy = agent_doc["strategy"].strip()
                 notes_by_step = {
@@ -715,17 +843,58 @@ class RestoreAgentOrchestrator:
                             s["rationale"] = note["rationale"].strip()
                         if note.get("risk") in {"low", "medium", "high"}:
                             s["risk"] = note["risk"]
-            except Exception as exc:
-                fallback_reason = str(exc)[:240]
+                        if isinstance(note.get("verification"), str) and note["verification"].strip():
+                            s["verification"] = note["verification"].strip()
+                option_insights = list(agent_doc.get("optionInsights") or [])
+                for ai_opt in agent_doc.get("additionalOptions") or []:
+                    if not isinstance(ai_opt, dict):
+                        continue
+                    o_rid = str(ai_opt["resourceId"])
+                    o_key = o_rid.lower()
+                    o_path = str(ai_opt["path"])
+                    dedupe_pair = (o_key, o_path.lower())
+                    existing_entry = next(
+                        (
+                            item for item in discovered_options
+                            if str(item.get("resourceId") or "").lower() == o_key
+                            and str(item.get("path") or "").lower() == o_path.lower()
+                        ),
+                        None,
+                    )
+                    if existing_entry is not None:
+                        existing_entry["id"] = f"aiopt:{o_key}::{o_path.lower()}"
+                        existing_entry["title"] = str(ai_opt["title"])
+                        existing_entry["suggestedValue"] = str(ai_opt.get("suggestedValue") or "")
+                        existing_entry["reason"] = str(ai_opt.get("reason") or existing_entry.get("reason") or "")
+                        existing_entry["deferredHint"] = str(ai_opt.get("deferredHint") or existing_entry.get("deferredHint") or "")
+                        existing_entry["defaultMode"] = str(ai_opt.get("defaultMode") or "immediate")
+                        existing_entry["source"] = "ai-agent"
+                        continue
+                    seen_opt_keys.add(dedupe_pair)
+                    discovered_options.append({
+                        "id": f"aiopt:{o_key}::{o_path.lower()}",
+                        "resourceId": o_rid,
+                        "step": step_by_source_key.get(o_key, 1),
+                        "path": o_path,
+                        "title": str(ai_opt["title"]),
+                        "currentValue": "",
+                        "suggestedValue": str(ai_opt.get("suggestedValue") or ""),
+                        "reason": str(ai_opt.get("reason") or ""),
+                        "deferredHint": str(ai_opt.get("deferredHint") or ""),
+                        "defaultMode": str(ai_opt.get("defaultMode") or "immediate"),
+                        "source": "ai-agent",
+                    })
+            else:
+                fallback_reason = str(loop_outcome.get("fallbackReason") or "")[:240]
 
         timeline: list[JsonObject] = [
             {
                 "at": utc_now(),
                 "phase": "plan-created",
                 "title": (
-                    f"Foundry Agent({self.config.model_deployment}) 작업 계획 수립 완료"
+                    f"Foundry Agent({self.config.model_deployment}) 리소스 분석 및 계획 수립 완료 (검증 루프 {loop_turns}회)"
                     if engine_mode == "foundry-agent"
-                    else "적응형 제어 평면 에이전트 작업 계획 수립 완료"
+                    else "적응형 제어 평면 에이전트 리소스 분석 및 계획 수립 완료"
                 ),
                 "detail": strategy,
                 "memoryCount": len(recalled),
@@ -733,14 +902,21 @@ class RestoreAgentOrchestrator:
         ]
         return {
             "planVersion": 1,
+            "harnessVersion": HARNESS_VERSION,
             "engineMode": engine_mode,
             "foundryConfigured": self.config.enabled,
             "agentName": self.config.agent_name,
             "model": self.config.model_deployment if engine_mode == "foundry-agent" else "built-in-adaptive",
             "responseId": response_id,
+            "loopTurns": loop_turns,
+            "maxLoopTurns": self.config.max_loop_turns,
+            "turnLog": turn_log,
             "fallbackReason": fallback_reason,
             "strategy": strategy,
             "recalledMemories": recalled,
+            "optionInsights": option_insights,
+            "discoveredOptions": discovered_options,
+            "dynamicSchemaScanCount": len(scans),
             "steps": steps,
             "revisions": [],
             "timeline": timeline,
@@ -780,39 +956,46 @@ class RestoreAgentOrchestrator:
 
         agent_suggestion: JsonObject = {}
         if self.reasoner is not None and self.config.enabled:
-            try:
-                agent_suggestion, next_resp_id = self.reasoner.invoke_json(
-                    "diagnose_step_failure_and_revise_plan",
-                    {
-                        "step": step_index,
-                        "mode": mode,
-                        "resourceType": rtype,
-                        "resourceName": action.get("name", ""),
-                        "apiVersion": action.get("apiVersion", ""),
-                        "httpStatus": exc.status,
-                        "errorCode": err_code,
-                        "errorTarget": str(getattr(exc, "target", "") or ""),
-                        "supportedApiVersions": list(getattr(exc, "supported_api_versions", ()) or ()),
-                        "errorMessage": err_msg[:500],
-                        "bodyTopKeys": list(action.get("body", {}).keys()) if isinstance(action.get("body"), dict) else [],
-                        "propertyKeys": (
-                            list(action["body"]["properties"].keys())
-                            if isinstance(action.get("body"), dict) and isinstance(action["body"].get("properties"), dict)
-                            else []
-                        ),
-                        "responseSchema": {
-                            "action": "upgrade_api_version | drop_field | keep_live_field | retry_transient | abort",
-                            "fieldPath": "optional dot path in body",
-                            "apiVersion": "optional YYYY-MM-DD",
-                            "reason": "Korean explanation",
-                        },
-                    },
-                    previous_response_id=str(agent_state.get("responseId") or ""),
-                )
-                if next_resp_id:
-                    agent_state["responseId"] = next_resp_id
-            except Exception:
-                agent_suggestion = {}
+            reasoner_ref = self.reasoner
+            diag_payload: JsonObject = {
+                "step": step_index,
+                "mode": mode,
+                "resourceType": rtype,
+                "resourceName": action.get("name", ""),
+                "apiVersion": action.get("apiVersion", ""),
+                "httpStatus": exc.status,
+                "errorCode": err_code,
+                "errorTarget": str(getattr(exc, "target", "") or ""),
+                "supportedApiVersions": list(getattr(exc, "supported_api_versions", ()) or ()),
+                "errorMessage": err_msg[:500],
+                "bodyTopKeys": list(action.get("body", {}).keys()) if isinstance(action.get("body"), dict) else [],
+                "propertyKeys": (
+                    list(action["body"]["properties"].keys())
+                    if isinstance(action.get("body"), dict) and isinstance(action["body"].get("properties"), dict)
+                    else []
+                ),
+                "responseSchema": {
+                    "action": "upgrade_api_version | drop_field | keep_live_field | retry_transient | abort",
+                    "fieldPath": "optional dot path in body",
+                    "apiVersion": "optional YYYY-MM-DD GA version",
+                    "reason": "Korean explanation",
+                },
+            }
+            diag_loop = run_agent_harness_loop(
+                task="diagnose_step_failure_and_revise_plan",
+                payload=diag_payload,
+                invoke_fn=lambda t_name, env, prev_id: reasoner_ref.invoke_json(
+                    t_name, env, previous_response_id=prev_id,
+                ),
+                normalize_fn=normalize_step_diagnosis_response,
+                validate_fn=lambda norm_doc: validate_step_diagnosis_response(norm_doc, allow_preview=False),
+                initial_previous_response_id=str(agent_state.get("responseId") or ""),
+                max_turns=min(2, self.config.max_loop_turns),
+            )
+            if diag_loop.get("responseId"):
+                agent_state["responseId"] = diag_loop["responseId"]
+            if diag_loop["ok"]:
+                agent_suggestion = diag_loop["data"]
 
         # 1. API version retirement / update adaptation
         low_code = err_code.lower()

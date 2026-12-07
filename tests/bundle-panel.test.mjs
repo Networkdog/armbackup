@@ -791,6 +791,245 @@ test("Foundry Agent plan pipeline, live step-feedback revisions, evolved memorie
   assert.match(root.innerHTML, /신규 자가 진화 메모리 1건이 Blob 저장소에 축적되었습니다/);
 });
 
+test("AI agent pre-analysis gate shows waiting message and hides step 03 until target analysis finishes", async () => {
+  const saId = "/subscriptions/s1/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprodvault01";
+  const saGraph = {
+    nodes: [{
+      id: saId,
+      name: "stprodvault01",
+      label: "Storage Account",
+      icon: "storage",
+      resourceType: "microsoft.storage/storageaccounts",
+      location: "koreacentral",
+      restoreSupported: true,
+      parentId: null,
+      excluded: [],
+      tags: {},
+      cloneHints: {
+        globallyUniqueName: {
+          domainSuffix: ".blob.core.windows.net",
+          rule: "전역 고유 3~24자 소문자 영문·숫자",
+        },
+      },
+    }],
+    edges: [],
+    addresses: [],
+  };
+
+  let resolveAnalyze = null;
+  const analyzeCalls = [];
+  const notices = [];
+  const root = {
+    innerHTML: "",
+    addEventListener: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+  const panel = new BundlePanel(root, {
+    embedded: true,
+    intent: "clone",
+    api: {
+      bundleAnalyze: (input) => {
+        analyzeCalls.push(input);
+        return new Promise((resolve) => { resolveAnalyze = resolve; });
+      },
+    },
+    state: {
+      workspace: { subscription: "s1", subscriptionName: "Sub-Prod" },
+      current: { [saId.toLowerCase()]: { status: "present" } },
+      runs: [{ id: "run-pre-1", status: "Captured", capturedAt: "2026-11-15T01:00:00Z", snapshots: [] }],
+    },
+    model: {
+      runId: "run-pre-1",
+      selected: [saId],
+      includeRelated: true,
+      excludedRelated: [],
+      mode: "clone",
+      cloneNameMode: "prefix",
+      clonePrefix: "dr",
+    },
+    notify: (notice) => notices.push(notice),
+  });
+
+  // Before AI Agent resolves: waiting message is shown, and Step 03 MUST NOT be rendered yet.
+  assert.equal(analyzeCalls.length, 1);
+  assert.deepEqual(analyzeCalls[0], {
+    runId: "run-pre-1",
+    resourceIds: [saId],
+    intent: "clone",
+    clonePrefix: "dr",
+  });
+  assert.match(root.innerHTML, /id="agent-preanalysis-wait"/);
+  assert.match(root.innerHTML, /AI 에이전트가 복제 대상 리소스를 분석하고 있습니다/);
+  assert.match(root.innerHTML, /잠시만 기다려 주세요/);
+  assert.doesNotMatch(root.innerHTML, /id="restore-step-3"/);
+  assert.equal(notices.at(-1)?.key, "agent-preanalysis");
+  assert.equal(notices.at(-1)?.level, "progress");
+
+  // Resolve AI Agent pre-analysis with custom model + harness metadata + discovered option
+  const targetId = "/subscriptions/s1/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/drstprodvault01";
+  resolveAnalyze({
+    runId: "run-pre-1",
+    intent: "clone",
+    resolvedMode: "clone",
+    includeRelated: true,
+    excludedRelated: [],
+    graph: saGraph,
+    targets: {
+      enabled: true,
+      currentSubscription: "s1",
+      subscriptions: [{ subscriptionId: "s1", name: "Sub-Prod" }],
+      resourceGroups: [{ id: "/subscriptions/s1/resourceGroups/rg-prod", name: "rg-prod", location: "koreacentral" }],
+      virtualNetworks: [],
+    },
+    prefilled: { smartDnsLabels: {}, smartPrivateIps: {} },
+    analysis: {
+      planVersion: 1,
+      engineMode: "foundry-agent",
+      provider: "foundry",
+      model: "o4-mini",
+      harnessVersion: "2.0",
+      loopTurns: 2,
+      strategy: "전역 고유 스토리지 계정 이름과 신규 API 커스텀 도메인 충돌을 사전 분리합니다.",
+      steps: [{
+        step: 1,
+        resourceId: targetId,
+        sourceResourceId: saId,
+        name: "drstprodvault01",
+        resourceType: "microsoft.storage/storageaccounts",
+        label: "Storage Account",
+        operation: "clone",
+        apiVersion: "2025-08-01",
+        status: "planned",
+        risk: "low",
+        rationale: "독립 스토리지 계정을 새 전역 고유 이름으로 생성합니다.",
+        preconditions: ["전역 이름 중복 없음 확인"],
+        verification: "provisioningState=Succeeded 확인",
+      }],
+      discoveredOptions: [{
+        id: "dyn-custom-domain",
+        resourceId: saId,
+        step: 1,
+        path: "properties.customDomain.name",
+        title: "신규 API 커스텀 도메인 호스트명",
+        currentValue: "files.contoso.com",
+        suggestedValue: "dr-files.contoso.com",
+        reason: "원본 스토리지 계정에 이미 바인딩된 커스텀 도메인 충돌을 피하기 위해 다른 도메인을 입력하거나 포털 후속 설정으로 전환하세요.",
+        deferredHint: "커스텀 도메인 없이 스토리지 계정을 먼저 생성하고 완료 후 포털에서 CNAME 검증 후 연결합니다",
+        defaultMode: "input",
+        source: "ai-agent",
+      }],
+      recalledMemories: [],
+    },
+    initialPlan: {
+      id: "plan-pre-1",
+      mode: "clone",
+      expiresAt: "2026-11-15T02:00:00Z",
+      actions: [{
+        step: 1,
+        resourceId: targetId,
+        sourceResourceId: saId,
+        name: "drstprodvault01",
+        resourceType: "microsoft.storage/storageaccounts",
+        apiVersion: "2025-08-01",
+        wasPresent: false,
+      }],
+      adjustments: [],
+      agentPlan: null,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+
+  // After AI Agent resolves: waiting panel is replaced by Step 03 with harness badge + AI-discovered option
+  assert.doesNotMatch(root.innerHTML, /id="agent-preanalysis-wait"/);
+  assert.match(root.innerHTML, /id="restore-step-3"/);
+  assert.match(root.innerHTML, /Foundry Agent · o4-mini/);
+  assert.match(root.innerHTML, /하네스 v2\.0 · 검증 2회/);
+  assert.match(root.innerHTML, /신규 API 커스텀 도메인 호스트명 · AI 에이전트 도출/);
+  assert.match(root.innerHTML, /data-smart-dynopt="dyn-custom-domain"/);
+  assert.equal(notices.at(-1)?.key, "agent-preanalysis");
+  assert.equal(notices.at(-1)?.level, "info");
+
+  // Immediate override vs portal deferral on AI-discovered dynamic option
+  const immediatePayload = bundleReviewInput(panel.model, saGraph);
+  assert.ok((immediatePayload.overrides || []).some(
+    (ov) => ov.resourceId === saId && ov.path === "properties.customDomain.name" && ov.value === "dr-files.contoso.com",
+  ));
+  panel.model.deferredPortal["dynopt:dyn-custom-domain"] = true;
+  const deferredPayload = bundleReviewInput(panel.model, saGraph);
+  assert.ok(!(deferredPayload.overrides || []).some((ov) => ov.path === "properties.customDomain.name"));
+  assert.ok((deferredPayload.deferredPortal || []).some(
+    (dp) => dp.resourceId === saId && dp.kind === "dynamic-option" && dp.target === "properties.customDomain.name",
+  ));
+
+  // Switching action to restore re-enters AI pre-analysis waiting gate before showing restore Step 03
+  let resolveRestoreAnalyze = null;
+  panel.api.bundleAnalyze = (input) => {
+    analyzeCalls.push(input);
+    return new Promise((resolve) => { resolveRestoreAnalyze = resolve; });
+  };
+  const switchPromise = panel.setPlanContext({
+    runId: "run-pre-1",
+    resourceIds: [saId],
+    intent: "restore",
+    defaultRestoreMode: "update",
+  });
+  assert.match(root.innerHTML, /id="agent-preanalysis-wait"/);
+  assert.match(root.innerHTML, /AI 에이전트가 복원 대상 리소스를 분석하고 있습니다/);
+  assert.doesNotMatch(root.innerHTML, /id="restore-step-3"/);
+  resolveRestoreAnalyze({
+    runId: "run-pre-1",
+    intent: "restore",
+    resolvedMode: "update",
+    includeRelated: false,
+    excludedRelated: [],
+    graph: saGraph,
+    targets: null,
+    prefilled: {},
+    analysis: {
+      planVersion: 1,
+      engineMode: "adaptive-local",
+      harnessVersion: "2.0",
+      strategy: "기존 스토리지 계정을 안전 백업 후 복원합니다.",
+      steps: [{
+        step: 1,
+        resourceId: saId,
+        sourceResourceId: saId,
+        name: "stprodvault01",
+        resourceType: "microsoft.storage/storageaccounts",
+        label: "Storage Account",
+        operation: "update",
+        apiVersion: "2025-08-01",
+        status: "planned",
+        rationale: "안전 백업 후 형상을 업데이트합니다.",
+      }],
+      discoveredOptions: [],
+      recalledMemories: [],
+    },
+    initialPlan: {
+      id: "plan-restore-1",
+      mode: "update",
+      expiresAt: "2026-11-15T02:00:00Z",
+      actions: [{
+        step: 1,
+        resourceId: saId,
+        sourceResourceId: saId,
+        name: "stprodvault01",
+        resourceType: "microsoft.storage/storageaccounts",
+        apiVersion: "2025-08-01",
+        wasPresent: true,
+      }],
+      adjustments: [],
+    },
+  });
+  await switchPromise;
+  assert.doesNotMatch(root.innerHTML, /id="agent-preanalysis-wait"/);
+  assert.match(root.innerHTML, /id="restore-step-3"/);
+  assert.match(root.innerHTML, /복원 계획 및 옵션/);
+  panel.destroy();
+});
+
+
 
 
 

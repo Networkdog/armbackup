@@ -749,6 +749,11 @@ function startRestore(id, runId = ui.runId, fromCalendar = false, intent = "rest
   }
   const present = store.state.current[resource.id.toLowerCase()]?.status === "present";
   const isClone = intent === "clone";
+  if (ui.restoreAnalyzeTimer) {
+    clearTimeout(ui.restoreAnalyzeTimer);
+    ui.restoreAnalyzeTimer = null;
+  }
+  const actionWord = isClone ? "복제" : "복원";
   ui.restore = {
     resourceId: resource.id,
     runId: selectedRun.id,
@@ -763,6 +768,7 @@ function startRestore(id, runId = ui.runId, fromCalendar = false, intent = "rest
     name: isClone ? `copy-${resource.name}`.slice(0, 63) : resource.name,
     confirmed: false,
     plan: null,
+    analyzing: true,
     busy: false,
     phase: null,
     result: null,
@@ -770,11 +776,31 @@ function startRestore(id, runId = ui.runId, fromCalendar = false, intent = "rest
   };
   ui.restoreTarget = resource.id;
   ui.restoreStepOverrides = {};
+  notifier.notify({
+    key: "agent-preanalysis",
+    level: "progress",
+    message: `AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 맞춤 옵션과 계획을 수립하고 있습니다. 잠시만 기다려 주세요.`,
+  });
+  ui.restoreAnalyzeTimer = setTimeout(() => {
+    ui.restoreAnalyzeTimer = null;
+    if (!ui.restore || ui.restore.resourceId !== resource.id || ui.restore.runId !== selectedRun.id) return;
+    ui.restore.analyzing = false;
+    notifier.notify({
+      key: "agent-preanalysis",
+      level: "info",
+      ttl: 4000,
+      message: `AI 에이전트 사전 분석 완료 · ${actionWord} 계획 및 맞춤 옵션 섹션이 준비되었습니다.`,
+    });
+    if (location.hash === "#restore" && $("#restore-plan-section")) {
+      renderRestorePlanSection();
+      scrollRestoreSectionIntoView("#restore-step-3, #restore-plan-section");
+    }
+  }, 320);
   if (location.hash === "#restore" && $("#restore-plan-section")) {
     historyPanel?.setActiveAction(intent);
     syncDemoRestoreSteps();
     renderRestorePlanSection();
-    scrollRestoreSectionIntoView("#restore-step-3, #restore-plan-section");
+    scrollRestoreSectionIntoView("#agent-preanalysis-wait, #restore-plan-section");
     return;
   }
   if (location.hash === "#restore") renderRestore();
@@ -863,6 +889,27 @@ function renderRestorePlanSection() {
     return;
   }
   const isClone = r.intent === "clone";
+  if (r.analyzing) {
+    const actionWord = isClone ? "복제" : "복원";
+    target.innerHTML = `<section class="panel agent-preanalysis-wait" id="agent-preanalysis-wait" role="status" aria-live="polite" aria-busy="true" aria-label="AI 에이전트 ${actionWord} 사전 분석 대기 안내">
+      <div class="agent-wait-head">
+        <span class="spinner agent-wait-spinner" aria-hidden="true"></span>
+        <div class="agent-wait-copy">
+          <div class="agent-wait-title-row">
+            <h2 class="agent-wait-title">AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 있습니다</h2>
+            <span class="side-badge step-current">AI 분석 중</span>
+          </div>
+          <p class="agent-wait-desc">선택한 리소스(${esc(resource.name)})의 백업 형상·실시간 상태·종속 관계를 분석하여 사용자 입력 옵션과 ${actionWord} 계획을 수립하고 있습니다. 완료되면 계획 및 옵션 섹션이 표시되니 잠시만 기다려 주세요.</p>
+        </div>
+      </div>
+      <ol class="agent-wait-stages" aria-label="AI 에이전트 사전 분석 절차">
+        <li class="agent-wait-stage is-active"><span class="agent-step-num">1</span><span>백업 · 실시간 형상 및 API 스키마 대조</span></li>
+        <li class="agent-wait-stage"><span class="agent-step-num">2</span><span>필수 · 포털 후속 맞춤 옵션 도출</span></li>
+        <li class="agent-wait-stage"><span class="agent-step-num">3</span><span>위상 순서 실행 계획 수립 및 검증</span></li>
+      </ol>
+    </section>`;
+    return;
+  }
   const observed = store.state.current[resource.id.toLowerCase()];
   const canUpdate = observed?.status === "present";
   const groups = store.state.scopes.filter((scope) => scope.kind === "resourceGroup");

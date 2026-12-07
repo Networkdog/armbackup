@@ -1310,4 +1310,20 @@ def test_more_than_thirty_single_item_backups_preserve_other_resources_latest_vi
     assert summary[agw["id"].lower()]["lastSuccessAt"] != ""
 
 
+def test_new_run_id_stays_strictly_monotonic_within_same_second() -> None:
+    from datetime import UTC, datetime
+
+    from armbackup.backup import new_run_id
+    from armbackup.console import RUN_ID
+
+    frozen = datetime(2026, 12, 7, 0, 48, 5, 123456, tzinfo=UTC)
+    with patch("armbackup.backup.datetime") as mock_dt:
+        mock_dt.now.return_value = frozen
+        generated = [new_run_id() for _ in range(50)]
+    assert all(RUN_ID.fullmatch(rid) for rid in generated)
+    assert generated == sorted(generated)
+    assert len(set(generated)) == 50
+
+
+
 

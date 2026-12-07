@@ -18,6 +18,8 @@ function scrollable(container) {
 function release(cell) {
   cell.removeAttribute("data-tree-pinned");
   cell.removeAttribute("data-tree-pinned-last");
+  cell.removeAttribute("data-tree-stack");
+  delete cell.dataset.treePinnedTop;
   cell.style.removeProperty("top");
 }
 
@@ -27,28 +29,37 @@ function clearPins(container) {
 
 const cssScale = (element) => (element.offsetHeight ? element.getBoundingClientRect().height / element.offsetHeight : 1) || 1;
 
+function containerBorderY(container) {
+  const style = getComputedStyle(container);
+  return (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0);
+}
+
 // 접힌 제목을 누르면 사용자가 제목에서 멀리 떨어진 곳에 남으므로, 먼저 제목을 자기 자리로 가져온다.
 function alignFrozenHeading(container, cell) {
   const box = container.getBoundingClientRect();
   const natural = (cell.parentElement.getBoundingClientRect().top - box.top) / cssScale(container) - container.clientTop + container.scrollTop;
-  container.scrollTo({ top: Math.max(0, natural - (Number.parseFloat(cell.style.top) || 0)), behavior: "instant" });
+  const pinnedTop = Number.parseFloat(cell.dataset.treePinnedTop ?? cell.style.top) || 0;
+  container.scrollTo({ top: Math.max(0, natural - pinnedTop), behavior: "instant" });
 }
 
 // 머리글 아래에 첫 번째 보이는 행을 포함하는 제목을 깊이 순서대로 고정한다. 정리 함수를 돌려준다.
 export function freezeTreeGrid(container) {
   let headings = [];
   let header = 0;
+  let stickyHeight = 0;
   let frame = 0;
 
   function measure() {
     if (!scrollable(container)) {
       headings = [];
+      stickyHeight = 0;
       clearPins(container);
       container.style.removeProperty("scroll-padding-top");
       return;
     }
     const scale = cssScale(container);
     const box = container.getBoundingClientRect();
+    stickyHeight = Math.max(0, container.offsetHeight - containerBorderY(container));
     const thead = container.querySelector("thead");
     header = thead ? thead.getBoundingClientRect().height / scale : 0;
     headings = [...container.querySelectorAll(HEADING_SELECTOR)].map((cell) => ({
@@ -94,9 +105,14 @@ export function freezeTreeGrid(container) {
     for (const cell of container.querySelectorAll("[data-tree-pinned]")) if (!pinned.has(cell)) release(cell);
     let top = header;
     stack.forEach((item, index) => {
-      const value = `${top}px`;
+      // CSS zoom(0.9) 아래에서 px 단위 sticky top은 컴포지터 배율 오차로 행 사이 틈을 만들므로 컨테이너 높이 대비 %를 쓴다.
+      const value = stickyHeight > 0 ? `${(top / stickyHeight) * 100}%` : `${top}px`;
+      const stackIndex = String(index);
+      const pinnedTop = String(top);
       for (const cell of rowCells(item.cell)) {
         if (cell.dataset.treePinned !== "true") cell.dataset.treePinned = "true";
+        if (cell.dataset.treeStack !== stackIndex) cell.dataset.treeStack = stackIndex;
+        if (cell.dataset.treePinnedTop !== pinnedTop) cell.dataset.treePinnedTop = pinnedTop;
         if (cell.style.top !== value) cell.style.top = value;
         if (index === stack.length - 1) cell.dataset.treePinnedLast = "true"; else cell.removeAttribute("data-tree-pinned-last");
       }

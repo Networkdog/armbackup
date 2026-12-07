@@ -322,4 +322,30 @@ test("restore stepper stacks collapsible step sections vertically and keeps spac
   assert.equal(Number((targetTreeRem / baseTreeRem).toFixed(2)), 1.3);
 });
 
+test("floating tree-grid scope rows seal subpixel seams and stack strictly above 10-day calendar overlays", () => {
+  assert.match(rule("\n.table-scroll"), /isolation:\s*isolate/);
+  assert.match(rule(".recent-days"), /isolation:\s*isolate/);
+  assert.match(rule(".recent-days"), /z-index:\s*0\b/);
+  assert.match(rule("\n.day-cell"), /isolation:\s*isolate/);
+  assert.match(rule('.tree-grid td[data-tree-pinned="true"]::before'), /bottom:\s*100%/);
+  assert.match(rule('.tree-grid td[data-tree-pinned="true"]::before'), /background:\s*var\(--scope-fill,\s*inherit\)/);
+
+  const zOf = (selector) => {
+    const match = rule(selector).match(/z-index:\s*(\d+)/);
+    assert.ok(match, `Missing numeric z-index on ${selector}`);
+    return Number(match[1]);
+  };
+  const headerZ = zOf(".resource-table thead th");
+  const stackZs = [0, 1, 2, 3, 4, 5, 6].map((idx) => zOf(`.tree-grid td[data-tree-pinned="true"][data-tree-stack="${idx}"]`));
+  const basePinnedZ = zOf('.tree-grid td[data-tree-pinned="true"]');
+  const calendarZ = zOf(".recent-days");
+
+  assert.ok(headerZ > stackZs[0], "Table header must sit above the topmost pinned scope row");
+  for (let i = 0; i < stackZs.length - 1; i++) {
+    assert.ok(stackZs[i] > stackZs[i + 1], `Pinned stack ${i} must sit above stack ${i + 1} so upward seam fills stay behind parent borders`);
+  }
+  assert.ok(stackZs[stackZs.length - 1] > basePinnedZ);
+  assert.ok(basePinnedZ > calendarZ, "Pinned scope rows must sit strictly above 10-day calendar overlays");
+});
+
 

@@ -136,7 +136,21 @@ Linux `manylinux` 의존성 wheel과 사전 컴파일된 `azuredeploy.json`, 무
 
 일일 예약 백업과 화면 수집은 웹 프로세스 내부 스케줄러(`BackupScheduler`·`SnapshotScheduler`)가 수행한다(Oryx 압축 배포에서 동작하지 않는 레거시 `webjob/` 패키저는 제거됨). 예약 기본값은 **KST 02:00**이다.
 
-## 테스트
+## 테스트 및 Commit/Push 전 사전 검증
+
+```powershell
+# 최초 1회: Git pre-commit / pre-push 자동 검증 훅 등록
+.\.venv\Scripts\python.exe scripts\verify_ci.py --install-hooks
+
+# 수동 전체 검증 (GitHub Actions validate 잡과 100% 동일)
+.\.venv\Scripts\python.exe scripts\verify_ci.py
+```
+
+`--install-hooks`를 한 번 실행해 두면 `git config core.hooksPath .githooks`가 설정되어 VS Code 소스 제어 UI나 터미널에서 Commit/Push할 때 자동으로 사전 검증이 수행된다:
+- **pre-commit (`--quick`)**: `ruff` + `mypy` + `node --test` + 변경된 파일 관련 `pytest` (수 초 내 완료)
+- **pre-push**: `ruff` + `mypy` + `node --test` + 전체 `pytest -q` (GitHub Actions와 동일, 실패 시 Push 차단)
+
+개별 실행 명령은 아래와 같다.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
