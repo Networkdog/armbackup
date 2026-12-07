@@ -18,7 +18,6 @@ from armbackup.azure_semantics import (
 )
 from armbackup.contracts import BackupError, JsonObject, digest, encode_json
 from armbackup.resource_profiles import (
-    AFD,
     AFD_ORIGIN,
     AFD_ORIGIN_GROUP,
     AFD_ROUTE,

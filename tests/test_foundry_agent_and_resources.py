@@ -1154,6 +1154,7 @@ def test_foundry_client_falls_back_to_direct_model_when_agent_endpoint_or_model_
     monkeypatch: Any,
 ) -> None:
     from azure.core.credentials import AccessToken
+
     from armbackup.foundry_agent import FoundryProjectClient
 
     class FakeCred:

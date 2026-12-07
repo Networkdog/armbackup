@@ -23,7 +23,6 @@ from armbackup.agent_harness import (
     AGENT_SYSTEM_INSTRUCTIONS,
     HARNESS_VERSION,
     MAX_HARNESS_TURNS,
-    extract_response_text as _harness_extract_text,
     instruction_fingerprint,
     normalize_analysis_response,
     normalize_step_diagnosis_response,
@@ -32,6 +31,9 @@ from armbackup.agent_harness import (
     scan_dynamic_arm_characteristics,
     validate_analysis_response,
     validate_step_diagnosis_response,
+)
+from armbackup.agent_harness import (
+    extract_response_text as _harness_extract_text,
 )
 from armbackup.contracts import (
     ArmHttpError,

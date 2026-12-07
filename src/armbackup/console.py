@@ -1245,7 +1245,7 @@ class LiveConsole:
 
         # Preserve per-resource latestView snapshots and backup health even when >30 single-item
         # backups push earlier full/partial v2 runs outside the 30-run DTO window.
-        for run_id, source_kind, cat_item in combined_candidates[30:]:
+        for _run_id, source_kind, cat_item in combined_candidates[30:]:
             if source_kind != "v2" or cat_item is None:
                 has_overflow_v1 = True
                 continue
