@@ -490,7 +490,7 @@ def test_foundry_agent_dynamically_revises_plan_and_evolves_memory_for_azure_upd
     # Drift live resource
     console.arm.resources[sa["id"].lower()]["properties"]["minimumTlsVersion"] = "TLS1_0"
 
-    # Plan 1: Foundry Agent creates initial plan (API 2023-05-01, futureReadOnlyPreviewFlag still in body)
+    # Plan 1: Normal restore planning uses Markdown Procedure Runbook (ZERO LLM calls!)
     plan1 = console.bundle_review({
         "runId": run_id,
         "resourceIds": [sa["id"]],
@@ -498,11 +498,13 @@ def test_foundry_agent_dynamically_revises_plan_and_evolves_memory_for_azure_upd
         "includeRelated": True,
         "acknowledgeExternal": True,
     })
-    assert plan1["agentPlan"]["engineMode"] == "foundry-agent"
-    assert plan1["agentPlan"]["responseId"] == "resp_plan_001"
+    assert plan1["agentPlan"]["engineMode"] == "procedure-runbook"
+    assert plan1["agentPlan"]["llmInvoked"] is False
+    assert len(reasoner.calls) == 0
     assert plan1["actions"][0]["apiVersion"] == "2023-05-01"
 
-    # Simulate Azure update: PUT rejects 2023-05-01 AND rejects futureReadOnlyPreviewFlag!
+    # Simulate Azure update: PUT rejects 2023-05-01 (handled by Tier-1 Runbook rule)
+    # AND rejects futureReadOnlyPreviewFlag (unhandled -> escalates to Tier-2 AI Evolver!)
     orig_request = console.arm.request
 
     def evolving_azure_request(method: str, path: str, api: str | None = None, body: JsonObject | None = None) -> JsonObject:
@@ -530,27 +532,31 @@ def test_foundry_agent_dynamically_revises_plan_and_evolves_memory_for_azure_upd
         "confirmGroup": SID,
     })
     assert res1["status"] == "Succeeded"
-    # Verify multi-turn previous_response_id continuity!
+    # Tier 1 handled InvalidApiVersionParameter with 0 LLM calls; Tier 2 called LLM once for ReadOnlyProperty!
     diag_calls = [call for call in reasoner.calls if call[0] == "diagnose_step_failure_and_revise_plan"]
-    assert len(diag_calls) == 2
-    assert diag_calls[0][2] == "resp_plan_001"
-    assert diag_calls[1][2] == "resp_rev_002"
-    # Verify live plan revisions & saved self-evolving memories in Blob/Archive!
+    assert len(diag_calls) == 1
+    assert "flightRecorderTelemetry" in diag_calls[0][1]
+    assert len(diag_calls[0][1]["flightRecorderTelemetry"]["currentJobRecentArmApiCalls"]) >= 1
+    # Verify live plan revisions, promoted Markdown Runbook v2, Flight Recorder logs, and Blob memories!
     agent_out = res1["agent"]
     assert agent_out["planVersion"] == 3
     assert [rev["kind"] for rev in agent_out["revisions"]] == ["api-version-upgrade", "drop-readonly-field"]
-    assert len(agent_out["newMemories"]) >= 2
-    assert console.archive.names("console/agent-memory")
+    assert len(agent_out["promotedProcedures"]) >= 1
+    assert console.procedure_detail(STORAGE_ACCOUNT)["revision"] >= 2
+    assert console.procedure_detail(STORAGE_ACCOUNT)["spec"]["apiPolicy"]["preferredApiVersion"] == "2025-01-01"
+    assert "properties.futureReadOnlyPreviewFlag" in console.procedure_detail(STORAGE_ACCOUNT)["spec"]["projection"]["stripPaths"]
+    assert console.archive.names("console/feedback/executions")
 
     # Verify agent_status() reflects the evolved rules!
     status = console.agent_status()
     assert status["foundryConfigured"] is True
     assert status["learnedApiVersions"][STORAGE_ACCOUNT] == "2025-01-01"
-    assert status["learnedFieldRuleCount"] >= 1
+    assert status["procedures"]["aiEvolvedCount"] >= 1
 
     # NEXT OPERATION (Self-Evolution Verification!):
-    # Drift again and run bundle_review() — the agent recalls its own memory BEFORE execution,
-    # automatically upgrading apiVersion to 2025-01-01 and omitting futureReadOnlyPreviewFlag proactively!
+    # Drift again and run bundle_review() — the evolved Markdown Runbook handles 2025-01-01
+    # and strips futureReadOnlyPreviewFlag proactively with ZERO LLM calls!
+    calls_before_plan2 = len(reasoner.calls)
     console.arm.resources[sa["id"].lower()]["properties"]["minimumTlsVersion"] = "TLS1_1"
     plan2 = console.bundle_review({
         "runId": run_id,
@@ -559,10 +565,10 @@ def test_foundry_agent_dynamically_revises_plan_and_evolves_memory_for_azure_upd
         "includeRelated": True,
         "acknowledgeExternal": True,
     })
+    assert len(reasoner.calls) == calls_before_plan2
     assert plan2["actions"][0]["apiVersion"] == "2025-01-01"
     assert any(adj["path"] == "apiVersion" for adj in plan2["actions"][0]["adjustments"])
     assert any("futureReadOnlyPreviewFlag" in adj["path"] for adj in plan2["actions"][0]["adjustments"])
-    assert len(plan2["agentPlan"]["recalledMemories"]) >= 2
 
     # Executing plan2 succeeds on the FIRST PUT attempt with 0 retries needed!
     put_calls_before = len([c for c in console.arm.calls if c[0] == "PUT"])
@@ -1201,6 +1207,841 @@ def test_foundry_client_falls_back_to_direct_model_when_agent_endpoint_or_model_
     parsed, rid = client.invoke_json("analyze_target_and_plan", {"mode": "clone"})
     assert rid == "resp_direct_r1"
     assert parsed["strategy"] == "direct-ok"
+
+
+def test_execution_error_probes_live_azure_state_replans_and_evolves_storage_account_plan(
+    tmp_path: Any,
+) -> None:
+    foundry_cfg = FoundryAgentConfig(
+        project_endpoint="https://example-foundry.services.ai.azure.com/api/projects/demo",
+        model_deployment="gpt-4.1",
+    )
+
+    class LiveAwareReplanReasoner:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, JsonObject]] = []
+
+        def invoke_json(
+            self,
+            task_name: str,
+            payload: JsonObject,
+            *,
+            previous_response_id: str | None = None,
+        ) -> tuple[JsonObject, str]:
+            self.calls.append((task_name, payload))
+            if task_name == "diagnose_step_failure_and_revise_plan":
+                live_sit = payload.get("liveSituation") or {}
+                assert "summary" in live_sit
+                err_code = str(payload.get("errorCode") or "")
+                if "IPAddressAlreadyAllocated" in err_code:
+                    assert "10.10.1.250" in (live_sit.get("occupiedIps") or [])
+                    return (
+                        {
+                            "action": "patch_conflict_value",
+                            "fieldPath": "properties.frontendIPConfigurations[name=fe-priv].properties.privateIPAddress",
+                            "patchValue": "10.10.1.240",
+                            "reason": "실시간 서브넷 점유 IP 확인 결과 10.10.1.250이 사용 중이어서 10.10.1.240으로 변경해 재실행합니다.",
+                        },
+                        f"resp_diag_{len(self.calls)}",
+                    )
+                if "ProvisioningFailed" in err_code or "LegacyFieldRejected" in err_code:
+                    return (
+                        {
+                            "action": "drop_field",
+                            "fieldPath": "properties.probes",
+                            "reason": "비동기 프로비저닝 실패 원인 하위 구성(properties.probes)을 제외하고 재실행합니다.",
+                        },
+                        f"resp_diag_{len(self.calls)}",
+                    )
+            return (
+                {
+                    "strategy": "Storage Account에 보관·진화되는 내부 Load Balancer 복제 전략",
+                    "stepNotes": [{"step": 1, "rationale": "서브넷 정적 IP 바인딩 및 Load Balancer 복제", "risk": "low"}],
+                },
+                f"resp_plan_{len(self.calls)}",
+            )
+
+    reasoner = LiveAwareReplanReasoner()
+    console = make_console(tmp_path, foundry=foundry_cfg, reasoner=reasoner)
+
+    vnet_id = f"{SCOPE}/providers/Microsoft.Network/virtualNetworks/vnet-replan"
+    subnet_id = f"{vnet_id}/subnets/sbn-app"
+    ilb_id = f"{SCOPE}/providers/Microsoft.Network/loadBalancers/ilb-app-01"
+
+    console.arm.resources[vnet_id.lower()] = {
+        "id": vnet_id,
+        "name": "vnet-replan",
+        "type": "Microsoft.Network/virtualNetworks",
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "addressSpace": {"addressPrefixes": ["10.10.0.0/16"]},
+            "subnets": [
+                {
+                    "id": subnet_id,
+                    "name": "sbn-app",
+                    "properties": {
+                        "provisioningState": "Succeeded",
+                        "addressPrefix": "10.10.1.0/24",
+                        "ipConfigurations": [
+                            {"id": "other-nic/ipConfigurations/ip1", "properties": {"privateIPAddress": "10.10.1.250"}}
+                        ],
+                    },
+                }
+            ],
+        },
+    }
+    console.arm.resources[subnet_id.lower()] = {
+        **copy.deepcopy(console.arm.resources[vnet_id.lower()]["properties"]["subnets"][0]),
+        "type": "Microsoft.Network/virtualNetworks/subnets",
+    }
+    console.arm.resources[ilb_id.lower()] = {
+        "id": ilb_id,
+        "name": "ilb-app-01",
+        "type": "Microsoft.Network/loadBalancers",
+        "location": "koreacentral",
+        "sku": {"name": "Standard"},
+        "properties": {
+            "provisioningState": "Succeeded",
+            "probes": [{"name": "legacy-probe", "properties": {"protocol": "Tcp", "port": 8080}}],
+            "frontendIPConfigurations": [
+                {
+                    "name": "fe-priv",
+                    "properties": {
+                        "privateIPAllocationMethod": "Static",
+                        "privateIPAddress": "10.10.1.10",
+                        "subnet": {"id": subnet_id},
+                    },
+                }
+            ],
+        },
+    }
+
+    console.save_policy(
+        {"id": "pol-ilb"},
+        {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": ["microsoft.network/loadbalancers"], "tags": []}},
+    )
+    cap = console.backup({"id": "cap-ilb"}, {})
+
+    # 1. First analyze builds & saves plan to Storage Account (console/agent-plans/*)
+    first_analyze = console.bundle_analyze({
+        "runId": cap["runId"],
+        "resourceIds": [ilb_id],
+        "intent": "clone",
+        "clonePrefix": "copy",
+    })
+    assert first_analyze["initialPlan"] is not None
+    assert first_analyze["initialPlan"]["agentPlan"]["planStore"]["stored"] is True
+    assert first_analyze["initialPlan"]["agentPlan"]["planStore"]["cacheHit"] is False
+    assert console.archive.names("console/agent-plans/cache")
+    assert console.archive.names("console/agent-plans/blueprints")
+    calls_after_first = len(reasoner.calls)
+
+    # 2. Second analyze with identical context hits Storage Account fast-reference cache (ZERO extra LLM calls!)
+    second_analyze = console.bundle_analyze({
+        "runId": cap["runId"],
+        "resourceIds": [ilb_id],
+        "intent": "clone",
+        "clonePrefix": "copy",
+    })
+    assert second_analyze["initialPlan"]["agentPlan"]["planStore"]["cacheHit"] is True
+    assert len(reasoner.calls) == calls_after_first
+
+    # 3. Force ILB clone plan with colliding IP 10.10.1.250 and execute with 2 sequential Azure failures:
+    #    Attempt 1 -> HTTP 400 IPAddressAlreadyAllocated (live subnet probe -> replans to 10.10.1.240)
+    #    Attempt 2 -> Async provisioningState=Failed with error LegacyFieldRejected (live target probe -> drops legacyUnsupportedFlag)
+    #    Attempt 3 -> Succeeded!
+    plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [ilb_id],
+        "mode": "clone",
+        "clonePrefix": "copy",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+        "overrides": [
+            {
+                "resourceId": ilb_id,
+                "path": "properties.frontendIPConfigurations[name=fe-priv].properties.privateIPAddress",
+                "value": "10.10.1.250",
+            }
+        ],
+    })
+    copy_ilb_id = f"{SCOPE}/providers/Microsoft.Network/loadBalancers/copy-ilb-app-01"
+    orig_req = console.arm.request
+    put_attempts = 0
+
+    def simulated_arm(method: str, path: str, api_version: str | None = None, body: JsonObject | None = None) -> JsonObject:
+        nonlocal put_attempts
+        if method == "PUT" and path.lower() == copy_ilb_id.lower() and isinstance(body, dict):
+            put_attempts += 1
+            cur_ip = body["properties"]["frontendIPConfigurations"][0]["properties"]["privateIPAddress"]
+            if cur_ip == "10.10.1.250":
+                raise ArmHttpError(400, "IPAddressAlreadyAllocated", target="properties.frontendIPConfigurations[0].properties.privateIPAddress")
+            if body.get("properties", {}).get("probes"):
+                # Simulate async 200 PUT followed by Failed provisioningState on live GET
+                stored = copy.deepcopy(body)
+                stored["id"] = copy_ilb_id
+                stored["name"] = "copy-ilb-app-01"
+                stored["type"] = "Microsoft.Network/loadBalancers"
+                stored["properties"]["provisioningState"] = "Failed"
+                stored["properties"]["error"] = {
+                    "code": "LegacyFieldRejected",
+                    "target": "properties.probes",
+                    "message": "Property probes caused async provisioning failure",
+                }
+                console.arm.resources[copy_ilb_id.lower()] = stored
+                return copy.deepcopy(stored)
+        return orig_req(method, path, api_version, body)
+
+    console.arm.request = simulated_arm  # type: ignore[method-assign]
+    job: JsonObject = {"id": "11111111-2222-3333-4444-555555555555", "writeAttempted": False}
+    outcome = console.bundle_restore(job, {
+        "planId": plan["id"],
+        "approvalSha256": plan["approvalSha256"],
+        "confirmGroup": "rg-lab",
+    })
+    assert outcome["status"] == "Succeeded"
+    assert put_attempts == 3
+    assert outcome["agent"]["planVersion"] == 3
+    assert outcome["agent"]["evolvedBlueprint"]["generation"] == 2
+    assert outcome["agent"]["evolvedBlueprint"]["maturity"] == "battle-hardened"
+    created_ilb = console.arm.resources[copy_ilb_id.lower()]
+    assert created_ilb["properties"]["frontendIPConfigurations"][0]["properties"]["privateIPAddress"] == "10.10.1.240"
+    assert not created_ilb["properties"].get("probes")
+
+    # 4. Next clone ('dr' prefix) inherits Generation 2 evolved blueprint from Storage Account upfront!
+    next_plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [ilb_id],
+        "mode": "clone",
+        "clonePrefix": "dr",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    assert next_plan["agentPlan"]["planStore"]["blueprintGeneration"] == 2
+    assert next_plan["agentPlan"]["planStore"]["blueprintMaturity"] == "battle-hardened"
+    status_info = console.agent_status()
+    assert status_info["planStore"]["battleHardenedCount"] >= 1
+
+
+def test_partial_bundle_clone_failure_builds_replan_proposal_and_resumes_already_created_companions(
+    tmp_path: Any,
+) -> None:
+    console = make_console(tmp_path)
+    pip_id = f"{SCOPE}/providers/Microsoft.Network/publicIPAddresses/pip-front-01"
+    lb_id = f"{SCOPE}/providers/Microsoft.Network/loadBalancers/lb-front-01"
+
+    console.arm.resources[pip_id.lower()] = {
+        "id": pip_id,
+        "name": "pip-front-01",
+        "type": "Microsoft.Network/publicIPAddresses",
+        "location": "koreacentral",
+        "sku": {"name": "Standard"},
+        "properties": {"provisioningState": "Succeeded", "publicIPAllocationMethod": "Static"},
+    }
+    console.arm.resources[lb_id.lower()] = {
+        "id": lb_id,
+        "name": "lb-front-01",
+        "type": "Microsoft.Network/loadBalancers",
+        "location": "koreacentral",
+        "sku": {"name": "Standard"},
+        "properties": {
+            "provisioningState": "Succeeded",
+            "frontendIPConfigurations": [
+                {"name": "fe-pub", "properties": {"publicIPAddress": {"id": pip_id}}}
+            ],
+        },
+    }
+    console.save_policy(
+        {"id": "pol-lb"},
+        {
+            "policy": {
+                "scopeIds": [f"/subscriptions/{SID}"],
+                "types": ["microsoft.network/loadbalancers"],
+                "tags": [],
+            }
+        },
+    )
+    cap = console.backup({"id": "cap-lb"}, {})
+    plan1 = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [lb_id],
+        "mode": "clone",
+        "clonePrefix": "copy",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    copy_pip_id = f"{SCOPE}/providers/Microsoft.Network/publicIPAddresses/copy-pip-front-01"
+    copy_lb_id = f"{SCOPE}/providers/Microsoft.Network/loadBalancers/copy-lb-front-01"
+
+    orig_req = console.arm.request
+    fail_lb_once = True
+
+    def arm_fail_lb(method: str, path: str, api_version: str | None = None, body: JsonObject | None = None) -> JsonObject:
+        if fail_lb_once and method == "PUT" and path.lower() == copy_lb_id.lower():
+            raise ArmHttpError(403, "AuthorizationFailed")
+        return orig_req(method, path, api_version, body)
+
+    console.arm.request = arm_fail_lb  # type: ignore[method-assign]
+    failed_job_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    job1: JsonObject = {"id": failed_job_id, "scope": console.config.scope, "writeAttempted": False}
+    console.jobs[failed_job_id] = job1
+    with pytest.raises(ArmHttpError):
+        console.bundle_restore(job1, {
+            "planId": plan1["id"],
+            "approvalSha256": plan1["approvalSha256"],
+            "confirmGroup": "rg-lab",
+        })
+
+    # Step 1 (copy-pip-front-01) succeeded in Azure; Step 2 failed -> replanProposal recorded with live state!
+    assert copy_pip_id.lower() in console.arm.resources
+    assert "replanProposal" in job1
+    proposal = job1["replanProposal"]
+    assert proposal["failedJobId"] == failed_job_id
+    assert proposal["alreadyAppliedResourceIds"] == [copy_pip_id]
+    assert "선행 완료 1개" in proposal["liveSummary"]
+
+    # Operator fixes RBAC and triggers replan with failureContext -> copy-pip-front-01 is reused instead of failing!
+    fail_lb_once = False
+    plan2 = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [lb_id],
+        "mode": "clone",
+        "clonePrefix": "copy",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+        "failureContext": {"failedJobId": failed_job_id},
+    })
+    pip_act = next(a for a in plan2["actions"] if a["resourceId"].lower() == copy_pip_id.lower())
+    assert pip_act["wasPresent"] is True
+
+    job2: JsonObject = {"id": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff", "scope": console.config.scope, "writeAttempted": False}
+    outcome2 = console.bundle_restore(job2, {
+        "planId": plan2["id"],
+        "approvalSha256": plan2["approvalSha256"],
+        "confirmGroup": "rg-lab",
+    })
+    assert outcome2["status"] == "Succeeded"
+    assert copy_lb_id.lower() in console.arm.resources
+
+
+def test_learn_mcp_sanitizer_streamable_http_client_and_foundry_mcp_integration(tmp_path: Any) -> None:
+    import json
+
+    from armbackup.foundry_agent import FoundryProjectClient, RestoreAgentOrchestrator
+    from armbackup.learn_mcp import (
+        DEFAULT_LEARN_MCP_URL,
+        LEARN_MCP_SERVER_LABEL,
+        MicrosoftLearnMcpClient,
+        sanitize_learn_query,
+        validate_learn_doc_url,
+    )
+
+    # 1. Privacy sanitizer strips subscription UUIDs, resource group/resource names, IPv4, and secrets
+    raw_query = (
+        f"Azure ARM /subscriptions/{SID}/resourceGroups/rg-secret-customer/providers/"
+        "Microsoft.Storage/storageAccounts/stsecretprod01 error VaultAlreadyExists "
+        "10.240.12.88 client_secret=superSecretTokenValue123456"
+    )
+    sanitized = sanitize_learn_query(raw_query)
+    assert SID not in sanitized
+    assert "rg-secret-customer" not in sanitized
+    assert "stsecretprod01" not in sanitized
+    assert "10.240.12.88" not in sanitized
+    assert "superSecretTokenValue123456" not in sanitized
+    assert "Microsoft.Storage/storageAccounts" in sanitized
+    assert "VaultAlreadyExists" in sanitized
+
+    assert validate_learn_doc_url("https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview?tabs=azure-portal#naming") == (
+        "https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview"
+    )
+    assert validate_learn_doc_url("https://evil.example.com/azure/storage") == ""
+
+    # 2. Streamable HTTP MCP client handles session negotiation, SSE + JSON responses, LRU cache, and 404 session expiry recovery
+    json_mod = json
+    mcp_calls: list[JsonObject] = []
+    session_expired_once = {"triggered": False}
+
+    class FakeHttpResponse:
+        def __init__(self, status_code: int, text: str, content_type: str = "application/json", headers: dict[str, str] | None = None) -> None:
+            self.status_code = status_code
+            self.text = text
+            self.headers = {"Content-Type": content_type, **(headers or {})}
+
+        def json(self) -> Any:
+            return json_mod.loads(self.text) if self.text else {}
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeHttpSession:
+        def post(
+            self,
+            url: str,
+            *,
+            headers: dict[str, str] | None = None,
+            json: JsonObject | None = None,
+            timeout: float = 8,
+        ) -> FakeHttpResponse:
+            assert url == DEFAULT_LEARN_MCP_URL
+            payload = json or {}
+            hdrs = headers or {}
+            mcp_calls.append({"method": payload.get("method"), "session": hdrs.get("Mcp-Session-Id", ""), "params": payload.get("params")})
+            method = payload.get("method")
+            if method == "initialize":
+                return FakeHttpResponse(
+                    200,
+                    json_mod.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}}),
+                    headers={"Mcp-Session-Id": "sess-learn-1"},
+                )
+            if method == "notifications/initialized":
+                return FakeHttpResponse(202, "")
+            if method == "tools/call":
+                params = payload["params"]
+                if params["name"] == "microsoft_docs_search":
+                    inner = json_mod.dumps({
+                        "results": [
+                            {
+                                "title": "Resolve storage account naming and custom domain conflicts",
+                                "contentUrl": "https://learn.microsoft.com/en-us/azure/storage/common/storage-account-create?wt.mc_id=test",
+                                "content": "Storage account names must be globally unique across Azure (3-24 lowercase letters and numbers).",
+                            },
+                            {
+                                "title": "Untrusted external link ignored",
+                                "contentUrl": "https://example.org/phishing",
+                                "content": "Must be filtered out",
+                            },
+                        ]
+                    })
+                    sse_text = (
+                        "event: message\n"
+                        f'data: {json_mod.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"content": [{"type": "text", "text": inner}]}})}\n\n'
+                    )
+                    return FakeHttpResponse(200, sse_text, content_type="text/event-stream")
+                if params["name"] == "microsoft_docs_fetch":
+                    if not session_expired_once["triggered"]:
+                        session_expired_once["triggered"] = True
+                        return FakeHttpResponse(404, "Session expired")
+                    md_body = "# Storage Account Custom Domain\n\nRegister CNAME before binding `properties.customDomain.name`."
+                    return FakeHttpResponse(
+                        200,
+                        json_mod.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"content": [{"type": "text", "text": md_body}]}}),
+                    )
+            return FakeHttpResponse(400, "unexpected")
+
+    learn_client = MicrosoftLearnMcpClient(session=FakeHttpSession())
+    docs = learn_client.search_docs("Microsoft.Storage/storageAccounts customDomain conflict")
+    assert len(docs) == 1
+    assert docs[0]["title"] == "Resolve storage account naming and custom domain conflicts"
+    assert docs[0]["url"] == "https://learn.microsoft.com/en-us/azure/storage/common/storage-account-create"
+
+    # Second identical search hits cache without extra HTTP calls
+    calls_before_cache = len(mcp_calls)
+    cached_docs = learn_client.search_docs("Microsoft.Storage/storageAccounts customDomain conflict")
+    assert cached_docs == docs
+    assert len(mcp_calls) == calls_before_cache
+
+    # Fetch doc recovers transparently when Mcp-Session-Id expires (HTTP 404 -> re-initialize -> retry)
+    fetched = learn_client.fetch_doc("https://learn.microsoft.com/en-us/azure/storage/common/storage-account-create")
+    assert fetched is not None
+    assert "customDomain.name" in fetched["markdown"]
+
+    # 3. FoundryProjectClient attaches remote `type: "mcp"` tool, auto-approves `mcp_approval_request`, and falls back if unsupported
+    foundry_requests: list[tuple[str, JsonObject | None]] = []
+
+    from azure.core.credentials import AccessToken
+
+    class FakeFoundryCred:
+        def get_token(self, *scopes: str, **kwargs: Any) -> AccessToken:
+            return AccessToken("fake-aad-token", 9999999999)
+
+    class FakeFoundryResp:
+        def __init__(self, status_code: int, payload: JsonObject) -> None:
+            self.status_code = status_code
+            self.ok = 200 <= status_code < 300
+            self._payload = payload
+            self.text = json_mod.dumps(payload)
+
+        def json(self) -> JsonObject:
+            return self._payload
+
+        def raise_for_status(self) -> None:
+            if not self.ok:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeFoundrySession:
+        def __init__(self, *, reject_mcp: bool = False) -> None:
+            self.reject_mcp = reject_mcp
+            self.response_turn = 0
+
+        def post(
+            self,
+            url: str,
+            *,
+            headers: dict[str, str] | None = None,
+            json: JsonObject | None = None,
+            timeout: float = 25,
+        ) -> FakeFoundryResp:
+            body = json
+            foundry_requests.append((url, body))
+            if url.endswith("/agents?api-version=v1"):
+                if self.reject_mcp and body and body.get("definition", {}).get("tools"):
+                    return FakeFoundryResp(400, {"error": {"message": "Unsupported tool type: mcp"}})
+                return FakeFoundryResp(200, {"version": "1", "name": "armbackup-restore-agent"})
+            if "/agents/" in url and "/versions" in url:
+                if self.reject_mcp and body and body.get("definition", {}).get("tools"):
+                    return FakeFoundryResp(400, {"error": {"message": "Unsupported tool type: mcp"}})
+                return FakeFoundryResp(200, {"version": "1", "name": "armbackup-restore-agent"})
+            if url.endswith("/openai/v1/responses"):
+                self.response_turn += 1
+                if self.response_turn == 1:
+                    # Emit an MCP approval request for microsoft_learn
+                    return FakeFoundryResp(200, {
+                        "id": "resp_1",
+                        "output": [{
+                            "type": "mcp_approval_request",
+                            "id": "mcpr_123",
+                            "server_label": LEARN_MCP_SERVER_LABEL,
+                            "name": "microsoft_docs_search",
+                        }],
+                    })
+                return FakeFoundryResp(200, {
+                    "id": "resp_2",
+                    "output_text": '{"strategy": "Grounded via Learn MCP", "steps": [], "discoveredOptions": []}',
+                    "output": [{
+                        "type": "mcp_call",
+                        "server_label": LEARN_MCP_SERVER_LABEL,
+                        "name": "microsoft_docs_search",
+                        "arguments": '{"query":"Azure Storage customDomain"}',
+                        "output": json_mod.dumps({
+                            "results": [{
+                                "title": "Configure a custom domain name for your Azure Storage account",
+                                "contentUrl": "https://learn.microsoft.com/en-us/azure/storage/blobs/storage-custom-domain-name",
+                                "content": "Verify CNAME record before setting customDomain.",
+                            }]
+                        }),
+                    }],
+                })
+            return FakeFoundryResp(500, {})
+
+    json_mod = json
+    f_cfg = FoundryAgentConfig(
+        project_endpoint="https://acct.services.ai.azure.com/api/projects/proj1",
+        model_deployment="gpt-4.1",
+        learn_mcp_enabled=True,
+    )
+    f_client = FoundryProjectClient(f_cfg, FakeFoundryCred(), session=FakeFoundrySession())
+    out, resp_id = f_client.invoke_json("analyze_target_and_plan", {"mode": "clone"})
+    assert out is not None
+    assert resp_id == "resp_2"
+    assert out["strategy"] == "Grounded via Learn MCP"
+    # Verify agent creation included Microsoft Learn MCP tool
+    ver_calls = [b for u, b in foundry_requests if "/agents" in u and b]
+    assert ver_calls[0]["definition"]["tools"][0]["type"] == "mcp"
+    assert ver_calls[0]["definition"]["tools"][0]["server_url"] == DEFAULT_LEARN_MCP_URL
+    # Verify approval response was automatically sent on second /responses call
+    resp_calls = [b for u, b in foundry_requests if u.endswith("/openai/v1/responses") and b]
+    assert len(resp_calls) == 2
+    assert resp_calls[1]["previous_response_id"] == "resp_1"
+    assert resp_calls[1]["input"][0] == {"type": "mcp_approval_response", "approve": True, "approval_request_id": "mcpr_123"}
+    assert len(f_client.last_mcp_activity) == 1
+    assert f_client.last_mcp_activity[0]["references"][0]["url"] == "https://learn.microsoft.com/en-us/azure/storage/blobs/storage-custom-domain-name"
+
+    # Verify graceful fallback when endpoint/model rejects `type: "mcp"`
+    foundry_requests.clear()
+    fallback_client = FoundryProjectClient(f_cfg, FakeFoundryCred(), session=FakeFoundrySession(reject_mcp=True))
+    v = fallback_client.ensure_agent()
+    assert v == "armbackup-restore-agent"
+    assert fallback_client._mcp_unsupported is True
+
+    # 4. On-demand `learnDocsQuery` loop in `RestoreAgentOrchestrator` + `LiveConsole` integration (when evolution trigger fires)
+    class LearnRequestingReasoner:
+        def __init__(self) -> None:
+            self.turn = 0
+
+        def ensure_agent(self) -> str:
+            return "armbackup-restore-agent"
+
+        def invoke_json(
+            self,
+            task: str,
+            payload: JsonObject,
+            *,
+            previous_response_id: str = "",
+        ) -> tuple[JsonObject, str]:
+            self.turn += 1
+            if "microsoftLearnDocs" not in payload or not isinstance(payload["microsoftLearnDocs"], list):
+                return {"learnDocsQuery": "Azure Storage Account customDomain PUT conflict"}, "r_learn_1"
+            assert payload["microsoftLearnDocs"][0]["url"].startswith("https://learn.microsoft.com/")
+            steps = payload["steps"]
+            return {
+                "strategy": "Microsoft Learn 공식 문서 확인 결과를 반영해 스토리지 계정 복제 절차를 검증했습니다.",
+                "stepNotes": [{"step": s["step"], "rationale": "Learn MCP 검증 완료", "risk": "low"} for s in steps],
+                "additionalOptions": [],
+            }, "r_learn_2"
+
+    sa_id = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stlearn01"
+    base_c = make_console(tmp_path / "learn-archive", foundry=f_cfg, reasoner=LearnRequestingReasoner())
+    base_c.learn_mcp = learn_client
+    base_c.agent_orchestrator.learn_mcp = learn_client
+    console = base_c
+    console.arm.resources[sa_id.lower()] = {
+        "id": sa_id,
+        "name": "stlearn01",
+        "type": "Microsoft.Storage/storageAccounts",
+        "location": "koreacentral",
+        "kind": "StorageV2",
+        "sku": {"name": "Standard_LRS"},
+        "properties": {"provisioningState": "Succeeded"},
+    }
+    console.save_policy({"id": "p-sa"}, {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT], "tags": []}})
+    cap = console.backup({"id": "c-sa"}, {})
+    analyzed = console.bundle_analyze({
+        "runId": cap["runId"],
+        "resourceIds": [sa_id],
+        "intent": "clone",
+        "clonePrefix": "dr",
+        "forceReplan": True,
+    })
+    agent_plan = analyzed["analysis"]
+    assert agent_plan["engineMode"] == "foundry-agent"
+    assert len(agent_plan["learnReferences"]) >= 1
+    assert agent_plan["learnReferences"][0]["url"].startswith("https://learn.microsoft.com/")
+    status = console.agent_status()
+    assert status["learnMcp"]["enabled"] is True
+    assert status["learnMcp"]["endpoint"] == DEFAULT_LEARN_MCP_URL
+    assert status["learnMcp"]["queryCount"] >= 1
+    assert isinstance(console.agent_orchestrator, RestoreAgentOrchestrator)
+
+
+def test_procedure_runbook_markdown_edit_and_rollback_alters_restore_clone_without_code_change(
+    tmp_path: Any,
+) -> None:
+    import json
+
+    from armbackup.procedure_store import (
+        parse_procedure_markdown,
+        render_updated_procedure_markdown,
+    )
+
+    # Verify every bundled seed Runbook parses cleanly
+    console = make_console(tmp_path)
+    overview = console.procedures_overview()
+    assert len(overview["procedures"]) >= 25
+    sa_detail = console.procedure_detail(STORAGE_ACCOUNT)
+    assert sa_detail["source"] == "seed"
+    assert sa_detail["revision"] == 1
+    assert sa_detail["spec"]["apiPolicy"]["preferredApiVersion"] == "2025-08-01"
+
+    # Capture a storage account containing an obsolete field & legacy field name
+    sa_id = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stproc01"
+    console.arm.resources[sa_id.lower()] = {
+        "id": sa_id,
+        "name": "stproc01",
+        "type": "Microsoft.Storage/storageAccounts",
+        "location": "koreacentral",
+        "kind": "StorageV2",
+        "sku": {"name": "Standard_LRS"},
+        "properties": {
+            "provisioningState": "Succeeded",
+            "minimumTlsVersion": "TLS1_2",
+            "obsoleteFlag2024": "remove-via-runbook",
+            "routingTag": "hub-east",
+        },
+    }
+    console.save_policy({"id": "p-proc"}, {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT], "tags": []}})
+    cap = console.backup({"id": "c-proc"}, {})
+
+    # Operator edits ONLY the Markdown Runbook (NO Python code changes!):
+    # - Upgrades preferredApiVersion to 2026-01-01 (marks 2025-08-01 deprecated)
+    # - Adds properties.obsoleteFlag2024 to stripPaths
+    # - Adds a customOverride enforcing allowSharedKeyAccess=False on clone
+    # - Adds a custom Runbook option for properties.routingTag
+    edited_spec = copy.deepcopy(sa_detail["spec"])
+    edited_spec["apiPolicy"]["preferredApiVersion"] = "2026-01-01"
+    edited_spec["apiPolicy"]["deprecatedApiVersions"] = ["2025-08-01"]
+    edited_spec["projection"]["stripPaths"].append("properties.obsoleteFlag2024")
+    edited_spec["projection"]["customOverrides"].append({
+        "op": "set-value",
+        "path": "properties.allowSharedKeyAccess",
+        "whenModes": ["clone"],
+        "value": False,
+        "reason": "운영 보안 절차: 복제 스토리지 계정은 공유 키 접근을 기본 비활성화합니다.",
+    })
+    edited_spec["options"].append({
+        "id": "routing-tag",
+        "path": "properties.routingTag",
+        "title": "라우팅 식별 태그",
+        "whenModes": ["clone"],
+        "whenPresentOnly": True,
+        "suggestedPrefix": "dr",
+        "defaultMode": "input",
+        "deferredStrategy": "drop",
+        "reason": "복제 환경의 라우팅 태그를 분리합니다.",
+        "portalGuide": "포털에서 라우팅 태그를 후속 지정합니다.",
+    })
+    edited_md = render_updated_procedure_markdown(sa_detail["markdown"], edited_spec)
+    validated = console.validate_procedure_markdown({"markdown": edited_md})
+    assert validated["valid"] is True
+    assert validated["preferredApiVersion"] == "2026-01-01"
+
+    saved_detail = console.save_procedure_markdown({
+        "slug": sa_detail["slug"],
+        "markdown": edited_md,
+        "summary": "2026-01-01 API 전환 및 복제 보안 기본값 추가",
+    })
+    assert saved_detail["revision"] == 2
+    assert saved_detail["source"] == "operator"
+    assert parse_procedure_markdown(saved_detail["markdown"])["revision"] == 2
+
+    # Analyze & review clone -> immediately reflects Runbook v2 with ZERO LLM calls!
+    analyzed = console.bundle_analyze({
+        "runId": cap["runId"],
+        "resourceIds": [sa_id],
+        "intent": "clone",
+        "clonePrefix": "dr",
+    })
+    assert analyzed["analysis"]["engineMode"] == "procedure-runbook"
+    assert analyzed["analysis"]["llmInvoked"] is False
+    rb_opt = next(o for o in analyzed["analysis"]["discoveredOptions"] if o["path"] == "properties.routingTag")
+    assert rb_opt["source"] == "procedure-runbook"
+    assert rb_opt["suggestedValue"] == "dr-hub-east"
+
+    plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [sa_id],
+        "mode": "clone",
+        "clonePrefix": "dr",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    root_act = next(a for a in plan["actions"] if a["resourceType"] == STORAGE_ACCOUNT)
+    assert root_act["apiVersion"] == "2026-01-01"
+    assert root_act["procedureRevision"] == 2
+
+    job_id = "22222222-3333-4444-5555-666666666666"
+    outcome = console.bundle_restore(
+        {"id": job_id, "writeAttempted": False},
+        {"planId": plan["id"], "approvalSha256": plan["approvalSha256"], "confirmGroup": GROUP},
+    )
+    assert outcome["status"] == "Succeeded"
+    cloned_id = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/drstproc01".lower()
+    cloned_doc = console.arm.resources[cloned_id]
+    assert "obsoleteFlag2024" not in cloned_doc["properties"]
+    assert cloned_doc["properties"]["allowSharedKeyAccess"] is False
+
+    # Verify Flight Recorder persisted full execution manifest and api-calls.jsonl
+    fb_detail = console.feedback_execution_detail(job_id)
+    assert fb_detail["manifest"]["jobId"] == job_id
+    assert fb_detail["manifest"]["llmInvoked"] is False
+    put_calls = [c for c in fb_detail["apiCalls"] if c["method"] == "PUT" and "drstproc01" in c["path"].lower()]
+    assert len(put_calls) >= 1
+    assert put_calls[0]["apiVersion"] == "2026-01-01"
+
+    # Rollback to initial Seed -> immediately restores v1 API policy (2025-08-01) while keeping history!
+    reset_detail = console.rollback_procedure_markdown({
+        "slug": sa_detail["slug"],
+        "historyBlob": "",
+        "resetToSeed": True,
+    })
+    assert reset_detail["source"] == "seed"
+    assert reset_detail["spec"]["apiPolicy"]["preferredApiVersion"] == "2025-08-01"
+    assert len(reset_detail["history"]) >= 2
+    _ = json.dumps(reset_detail["spec"])
+
+
+def test_flight_recorder_records_failed_patch_and_prevents_repeating_broken_fix(
+    tmp_path: Any,
+) -> None:
+    foundry_cfg = FoundryAgentConfig(
+        project_endpoint="https://example-foundry.services.ai.azure.com/api/projects/demo",
+        model_deployment="gpt-4.1",
+    )
+
+    class TwoAttemptEvolverReasoner:
+        def __init__(self) -> None:
+            self.payloads: list[JsonObject] = []
+
+        def ensure_agent(self) -> str:
+            return "armbackup-restore-agent"
+
+        def invoke_json(
+            self,
+            task: str,
+            payload: JsonObject,
+            *,
+            previous_response_id: str = "",
+        ) -> tuple[JsonObject, str]:
+            self.payloads.append(payload)
+            if len(self.payloads) == 1:
+                # Attempt 1: AI guesses wrong field -> will fail retry!
+                return {
+                    "action": "drop_field",
+                    "fieldPath": "properties.harmlessField",
+                    "reason": "1차 추정: harmlessField 제외 시도",
+                }, "r_try_1"
+            # Attempt 2: Verify Flight Recorder injected failedPatchesDoNotRepeat from Attempt 1!
+            hist = payload["flightRecorderTelemetry"]["historicalIncident"]
+            assert len(hist["failedPatchesDoNotRepeat"]) >= 1
+            assert "properties.harmlessField" in hist["failedPatchesDoNotRepeat"][0]["patch"]["addStripPaths"]
+            return {
+                "action": "drop_field",
+                "fieldPath": "properties.broken2027Field",
+                "reason": "Flight Recorder 실패 이력을 참고하여 실제 오류 원인 broken2027Field를 제외합니다.",
+            }, "r_try_2"
+
+    evolver = TwoAttemptEvolverReasoner()
+    console = make_console(tmp_path, foundry=foundry_cfg, reasoner=evolver)
+    kv_id = f"{SCOPE}/providers/Microsoft.KeyVault/vaults/kv-fb-01"
+    console.arm.resources[kv_id.lower()] = {
+        "id": kv_id,
+        "name": "kv-fb-01",
+        "type": "Microsoft.KeyVault/vaults",
+        "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "tenantId": SID,
+            "sku": {"family": "A", "name": "standard"},
+            "harmlessField": "keep-me",
+            "broken2027Field": "reject-me",
+        },
+    }
+    console.save_policy({"id": "p-kv"}, {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [KEY_VAULT], "tags": []}})
+    cap = console.backup({"id": "c-kv"}, {})
+    plan = console.bundle_review({
+        "runId": cap["runId"],
+        "resourceIds": [kv_id],
+        "mode": "clone",
+        "clonePrefix": "copy",
+        "includeRelated": True,
+        "acknowledgeExternal": True,
+    })
+    # Zero LLM calls during review!
+    assert len(evolver.payloads) == 0
+
+    orig_req = console.arm.request
+
+    def strict_kv_arm(method: str, path: str, api: str | None = None, body: JsonObject | None = None) -> JsonObject:
+        if method == "PUT" and "copy-kv-fb-01" in path.lower() and isinstance(body, dict):
+            if "broken2027Field" in body.get("properties", {}):
+                raise ArmHttpError(400, "FutureVaultPropertyRejected", error_message="broken2027Field is no longer supported")
+        return orig_req(method, path, api, body)
+
+    console.arm.request = strict_kv_arm  # type: ignore[method-assign]
+    outcome = console.bundle_restore(
+        {"id": "33333333-4444-5555-6666-777777777777", "writeAttempted": False},
+        {"planId": plan["id"], "approvalSha256": plan["approvalSha256"], "confirmGroup": GROUP},
+    )
+    assert outcome["status"] == "Succeeded"
+    assert len(evolver.payloads) == 2
+    # Only the VERIFIED second patch (broken2027Field) was promoted to the Key Vault Runbook — NOT harmlessField!
+    kv_proc = console.procedure_detail(KEY_VAULT)
+    assert kv_proc["revision"] == 2
+    assert "properties.broken2027Field" in kv_proc["spec"]["projection"]["stripPaths"]
+    assert "properties.harmlessField" not in kv_proc["spec"]["projection"]["stripPaths"]
+
+
 
 
 

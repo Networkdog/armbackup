@@ -49,6 +49,7 @@ from armbackup.contracts import (
 )
 from armbackup.discovery import Resource, discover, management_groups
 from armbackup.events import make_events, verify_log_destination
+from armbackup.feedback_store import FeedbackStore
 from armbackup.foundry_agent import (
     AgentMemoryStore,
     AgentReasoner,
@@ -58,6 +59,7 @@ from armbackup.foundry_agent import (
     RestoreAgentOrchestrator,
 )
 from armbackup.http import ArmClient
+from armbackup.learn_mcp import MicrosoftLearnMcpClient
 from armbackup.local_archive import LocalArchive
 from armbackup.monitoring import LogsReader, activity_changes, resource_actor
 from armbackup.pack_format import (
@@ -67,6 +69,7 @@ from armbackup.pack_format import (
     read_pack_full,
     read_pack_header,
 )
+from armbackup.procedure_store import ProcedureStore
 from armbackup.resource_profiles import (
     AFD,
     AFD_ENDPOINT,
@@ -483,6 +486,7 @@ class LiveConsole:
         self, config: ConsoleConfig, arm: Arm, archive: BrowseArchive,
         events_factory: Callable[[str], Events], logs_reader: LogsReader,
         *, agent_reasoner: AgentReasoner | None = None,
+        learn_mcp: MicrosoftLearnMcpClient | None = None,
     ) -> None:
         self.config, self.arm, self.archive = config, arm, archive
         self.events_factory, self.logs_reader = events_factory, logs_reader
@@ -512,14 +516,28 @@ class LiveConsole:
             inventory_scope=config.inventory_scope,
             lab_id=config.lab_id,
         )
-        self.agent_memory = AgentMemoryStore(archive)
+        self.procedure_store = ProcedureStore(archive)
+        self.feedback_store = FeedbackStore(archive)
+        self.agent_memory = AgentMemoryStore(archive, procedure_store=self.procedure_store)
         self.api_resolver = ProviderApiResolver(arm)
         self._runtime_api_overrides: dict[str, str] = {}
+        self.learn_mcp: MicrosoftLearnMcpClient | None = (
+            learn_mcp
+            if learn_mcp is not None
+            else (
+                MicrosoftLearnMcpClient(config.foundry.learn_mcp_url)
+                if config.foundry.learn_mcp_enabled and config.archive_mode == "blob"
+                else None
+            )
+        )
         self.agent_orchestrator = RestoreAgentOrchestrator(
             config=config.foundry,
             memory_store=self.agent_memory,
             api_resolver=self.api_resolver,
             reasoner=agent_reasoner,
+            learn_mcp=self.learn_mcp,
+            procedure_store=self.procedure_store,
+            feedback_store=self.feedback_store,
         )
         self.views = StateRefresher(
             self.state_view,
@@ -2514,13 +2532,96 @@ class LiveConsole:
         if self.config.archive_mode == "local" and self.config.local_archive is not None:
             storage["path"] = str(self.config.local_archive)
         active_ids = {op["id"] for op in self.active_operations()}
+        proc_list = self.procedure_store.list_procedures()
         return {
             "schedule": schedule_status(self.archive, datetime.now(UTC)),
             "runnerActive": self.scheduler_active,
             "storage": storage,
             "storageManagement": self.storage_manager.overview(active_job_ids=active_ids),
+            "proceduresSummary": {
+                "totalCount": len(proc_list),
+                "customizedCount": sum(1 for p in proc_list if p.get("customized")),
+                "aiEvolvedCount": sum(1 for p in proc_list if p.get("source") == "ai-evolved"),
+                "operatorEditedCount": sum(1 for p in proc_list if p.get("source") == "operator"),
+                "recentExecutionCount": len(self.feedback_store.list_recent_executions(limit=10)),
+            },
             "purge": {"confirmGroup": self.config.confirmation, "phrase": PURGE_PHRASE},
         }
+
+    def procedures_overview(self) -> JsonObject:
+        return {
+            "observedAt": utc_now(),
+            "procedures": self.procedure_store.list_procedures(),
+            "recentExecutions": self.feedback_store.list_recent_executions(limit=20),
+        }
+
+    def procedure_detail(self, slug_or_type: str) -> JsonObject:
+        if not isinstance(slug_or_type, str) or not slug_or_type.strip():
+            raise BackupError("절차 문서 식별자(slug 또는 resourceType)가 필요합니다.")
+        return self.procedure_store.get_procedure_detail(slug_or_type)
+
+    def validate_procedure_markdown(self, payload: JsonObject) -> JsonObject:
+        keys(payload, {"markdown"}, "procedure validate")
+        md = payload.get("markdown")
+        if not isinstance(md, str):
+            raise BackupError("markdown 문자열이 필요합니다.")
+        return self.procedure_store.validate_markdown(md)
+
+    def save_procedure_markdown(self, payload: JsonObject) -> JsonObject:
+        keys(payload, {"slug", "markdown", "summary"}, "procedure save")
+        self.guard_scope()
+        slug = payload.get("slug")
+        md = payload.get("markdown")
+        summary = payload.get("summary", "운영자가 절차 Runbook을 수정했습니다.")
+        if not isinstance(slug, str) or not slug.strip() or not isinstance(md, str):
+            raise BackupError("slug 및 markdown 문자열이 필요합니다.")
+        if not isinstance(summary, str):
+            raise BackupError("summary는 문자열이어야 합니다.")
+        detail = self.procedure_store.save_operator_markdown(slug, md, summary=summary.strip() or "운영자 수정")
+        op_id = str(uuid.uuid4())
+        events = self.events(op_id, op_id)
+        events.emit(
+            "procedure_runbook_saved",
+            status="Succeeded",
+            resource_id=self.config.scope,
+            procedureSlug=str(detail["slug"]),
+            revision=int(detail["revision"]),
+        )
+        events.flush()
+        return detail
+
+    def rollback_procedure_markdown(self, payload: JsonObject) -> JsonObject:
+        keys(payload, {"slug", "historyBlob", "resetToSeed"}, "procedure rollback")
+        self.guard_scope()
+        slug = payload.get("slug")
+        hist_blob = payload.get("historyBlob", "")
+        reset_seed = bool(payload.get("resetToSeed", False))
+        if not isinstance(slug, str) or not slug.strip() or not isinstance(hist_blob, str):
+            raise BackupError("유효한 slug가 필요합니다.")
+        detail = self.procedure_store.rollback_procedure(
+            slug,
+            target_history_blob=hist_blob,
+            reset_to_seed=reset_seed,
+        )
+        op_id = str(uuid.uuid4())
+        events = self.events(op_id, op_id)
+        events.emit(
+            "procedure_runbook_rolled_back",
+            status="Succeeded",
+            resource_id=self.config.scope,
+            procedureSlug=str(detail["slug"]),
+            revision=int(detail["revision"]),
+        )
+        events.flush()
+        return detail
+
+    def feedback_execution_detail(self, job_id_or_blob: str) -> JsonObject:
+        if not isinstance(job_id_or_blob, str) or not job_id_or_blob.strip():
+            raise BackupError("조회할 실행 작업 ID가 필요합니다.")
+        try:
+            return self.feedback_store.get_execution_detail(job_id_or_blob)
+        except ValueError as exc:
+            raise BackupError(str(exc)) from exc
 
     def storage_explorer(self, prefix: str = "") -> JsonObject:
         listing = self.archive.explore(prefix)

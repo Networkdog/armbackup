@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
-ALLOWED_SOURCE_SUFFIXES = frozenset({".py", ".json", ".html", ".css", ".mjs", ".svg"})
+ALLOWED_SOURCE_SUFFIXES = frozenset({".py", ".json", ".html", ".css", ".mjs", ".svg", ".md"})
 
 
 def package(output: Path, config: dict, root: Path, *, build: str = "") -> None:

@@ -726,6 +726,7 @@ export function bundleReviewInput(model, graph, subnetLookup = null) {
     ...((clone || model.mode === "create") && Object.keys(placeholderIps).length ? { placeholderIps } : {}),
     ...(deferredPortal.length ? { deferredPortal } : {}),
     ...(model.mode === "update" && ["keep-current", "block"].includes(model.immutableConflict) ? { immutableConflict: model.immutableConflict } : {}),
+    ...(model.failureContext && typeof model.failureContext === "object" ? { failureContext: model.failureContext } : {}),
     ...(clone && nameMode === "prefix" && model.clonePrefix ? { clonePrefix: model.clonePrefix } : {}),
     ...(clone && model.targetGroup ? { targetSubscriptionId: model.targetSubscription, targetResourceGroup: model.targetGroup } : {}) };
 }
@@ -928,11 +929,32 @@ export class BundlePanel {
     this.model.busy = false;
     if (job?.status === "Succeeded") {
       this.model.error = "";
+      this.model.failedExecution = null;
+      this.model.failureContext = null;
       this.model.result = job.result;
       if (job.action === "bundle-backup" && job.result?.runId) this.model.runId = job.result.runId;
       this.invalidate();
     } else if (job?.status === "Failed") {
       this.model.error = `${job.error || "작업 실패"}${job.safetyRunId ? ` · 안전 백업 ${job.safetyRunId}` : ""}`;
+      if (job.action === "bundle-restore" || job.replanProposal) {
+        const prop = job.replanProposal && typeof job.replanProposal === "object" ? job.replanProposal : {};
+        this.model.failedExecution = {
+          failedJobId: prop.failedJobId || job.id || "",
+          failedStep: prop.failedStep || null,
+          errorCode: prop.errorCode || job.errorCode || "",
+          httpStatus: prop.httpStatus || 0,
+          errorMessage: prop.errorMessage || job.error || "실행 중 오류가 발생했습니다.",
+          liveSummary: prop.liveSummary || job.liveSituation?.summary || "",
+          alreadyAppliedResourceIds: Array.isArray(prop.alreadyAppliedResourceIds)
+            ? prop.alreadyAppliedResourceIds
+            : (Array.isArray(job.appliedResources) ? job.appliedResources : []),
+          failedTargetCreatedInAzure: Boolean(prop.failedTargetCreatedInAzure),
+          suggestedClonePrefix: prop.suggestedClonePrefix || "",
+          operatorGuidance: prop.operatorGuidance || "오류 상황과 현재 Azure 리소스 상태를 반영해 계획을 다시 수립하고 필요한 단계를 반복 수행할 수 있습니다.",
+          learnReferences: Array.isArray(prop.learnReferences) ? prop.learnReferences : [],
+          safetyRunId: job.safetyRunId || "",
+        };
+      }
       this.invalidate();
     }
     if (this.alive && this.graph) this.render();
@@ -951,9 +973,12 @@ export class BundlePanel {
     this.model.smartAksNodeRgs = {};
     this.model.smartDynamicOptions = {};
     this.model.agentDynamicOptions = [];
+    this.model.failedExecution = null;
+    this.model.failureContext = null;
     this.model.deferredPortal = {};
     this.model.configuredCerts = {};
     this.agentAnalysis = null;
+    this.forceNextReplan = false;
     this.prefilledKeys?.clear();
     this.autoPrefilledIps?.clear();
     this.autoPrefilledDns?.clear();
@@ -1115,24 +1140,30 @@ export class BundlePanel {
     }
   }
 
-  renderPreAnalysisWaitingHtml() {
+  renderPreAnalysisWaitingHtml(isReplan = false) {
     const isClone = this.intent === "clone" || this.model?.mode === "clone";
     const actionWord = isClone ? "복제" : "복원";
     const targetCount = Array.isArray(this.model?.selected) && this.model.selected.length ? this.model.selected.length : 1;
+    const titleText = isReplan
+      ? `AI 에이전트가 오류 상황과 현재 Azure 상태를 반영해 ${actionWord} 계획을 다시 수립하고 있습니다`
+      : `AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 있습니다`;
+    const descText = isReplan
+      ? `직전 실행 오류 원인과 실시간 Azure 리소스 상태(선행 완료 리소스·충돌 여부)를 반영하여 보정된 ${actionWord} 계획과 맞춤 옵션을 재구성하고 있습니다. 잠시만 기다려 주세요.`
+      : `선택한 리소스(${targetCount}개 기준)의 백업 형상·실시간 Azure 상태·종속 관계를 분석하여 사용자 입력 옵션과 ${actionWord} 계획을 수립하고 있습니다. 완료되면 계획 및 옵션 섹션이 표시되니 잠시만 기다려 주세요.`;
     return `<section class="panel agent-preanalysis-wait" id="agent-preanalysis-wait" role="status" aria-live="polite" aria-busy="true" aria-label="AI 에이전트 ${actionWord} 사전 분석 대기 안내">
       <div class="agent-wait-head">
         <span class="spinner agent-wait-spinner" aria-hidden="true"></span>
         <div class="agent-wait-copy">
           <div class="agent-wait-title-row">
-            <h2 class="agent-wait-title">AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 있습니다</h2>
-            <span class="side-badge step-current">AI 분석 중</span>
+            <h2 class="agent-wait-title">${esc(titleText)}</h2>
+            <span class="side-badge step-current">${isReplan ? "AI 재수립 중" : "AI 분석 중"}</span>
           </div>
-          <p class="agent-wait-desc">선택한 리소스(${targetCount}개 기준)의 백업 형상·실시간 Azure 상태·종속 관계를 분석하여 사용자 입력 옵션과 ${actionWord} 계획을 수립하고 있습니다. 완료되면 계획 및 옵션 섹션이 표시되니 잠시만 기다려 주세요.</p>
+          <p class="agent-wait-desc">${esc(descText)}</p>
         </div>
       </div>
       <ol class="agent-wait-stages" aria-label="AI 에이전트 사전 분석 절차">
-        <li class="agent-wait-stage is-active"><span class="agent-step-num">1</span><span>백업 · 실시간 형상 및 API 스키마 대조</span></li>
-        <li class="agent-wait-stage"><span class="agent-step-num">2</span><span>필수 · 포털 후속 맞춤 옵션 도출</span></li>
+        <li class="agent-wait-stage is-active"><span class="agent-step-num">1</span><span>${isReplan ? "오류 원인 · 실시간 Azure 상태 추가 확인" : "백업 · 실시간 형상 및 API 스키마 대조"}</span></li>
+        <li class="agent-wait-stage"><span class="agent-step-num">2</span><span>${isReplan ? "선행 완료 리소스 보존 · 충돌 옵션 보정" : "필수 · 포털 후속 맞춤 옵션 도출"}</span></li>
         <li class="agent-wait-stage"><span class="agent-step-num">3</span><span>위상 순서 실행 계획 수립 및 검증</span></li>
       </ol>
     </section>`;
@@ -1251,12 +1282,17 @@ export class BundlePanel {
     }
 
     const actionWord = (this.intent === "clone" || this.model.mode === "clone") ? "복제" : "복원";
+    const isReplanAfterFailure = Boolean(this.forceNextReplan || this.model.failureContext);
+    const forceReplanFlag = Boolean(this.forceNextReplan);
+    this.forceNextReplan = false;
     this.preAnalyzing = true;
-    if (this.root) this.root.innerHTML = this.renderPreAnalysisWaitingHtml();
+    if (this.root) this.root.innerHTML = this.renderPreAnalysisWaitingHtml(isReplanAfterFailure);
     this.notify?.({
       key: "agent-preanalysis",
       level: "progress",
-      message: `AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 맞춤 옵션과 계획을 수립하고 있습니다. 잠시만 기다려 주세요.`,
+      message: isReplanAfterFailure
+        ? `AI 에이전트가 실행 오류와 현재 Azure 상태를 반영해 ${actionWord} 계획을 다시 수립하고 있습니다. 잠시만 기다려 주세요.`
+        : `AI 에이전트가 ${actionWord} 대상 리소스를 분석하고 맞춤 옵션과 계획을 수립하고 있습니다. 잠시만 기다려 주세요.`,
     });
 
     try {
@@ -1266,6 +1302,8 @@ export class BundlePanel {
           resourceIds: this.model.selected,
           intent: this.intent || (this.model.mode === "clone" ? "clone" : "restore"),
           clonePrefix: this.model.clonePrefix || "copy",
+          ...(this.model.failureContext ? { failureContext: this.model.failureContext } : {}),
+          ...(forceReplanFlag ? { forceReplan: true } : {}),
         });
         if (!this.alive || version !== this.generation) return;
         const graph = res?.graph;
@@ -1295,6 +1333,9 @@ export class BundlePanel {
           };
         }
         if (res.prefilled && typeof res.prefilled === "object") {
+          if (typeof res.prefilled.clonePrefix === "string" && res.prefilled.clonePrefix && this.model.mode === "clone") {
+            this.model.clonePrefix = res.prefilled.clonePrefix;
+          }
           if (res.prefilled.smartDnsLabels && typeof res.prefilled.smartDnsLabels === "object") {
             this.autoPrefilledDns ||= new Map();
             for (const [k, v] of Object.entries(res.prefilled.smartDnsLabels)) {
@@ -2153,17 +2194,36 @@ export class BundlePanel {
     }
 
     const recalled = Array.isArray(agentPlan?.recalledMemories) ? agentPlan.recalledMemories : [];
+    const learnRefs = Array.isArray(agentPlan?.learnReferences)
+      ? agentPlan.learnReferences.filter((r) => typeof r?.url === "string" && r.url.startsWith("https://learn.microsoft.com/"))
+      : [];
     const planVer = Number(agentPlan?.planVersion) || 1;
     const isFoundry = agentPlan?.engineMode === "foundry-agent" || agentPlan?.provider === "foundry";
+    const isRunbook = agentPlan?.engineMode === "procedure-runbook";
     const loopTurns = Number(agentPlan?.loopTurns) || 0;
     const harnessBadge = agentPlan?.harnessVersion
       ? `<span class="count-pill agent-harness-pill" title="모델 출력 스키마 정규화 및 ARM ID·경로 그라운딩 검증 완료">${icon("shield")}${esc(isFoundry && loopTurns > 0 ? `하네스 v${agentPlan.harnessVersion} · 검증 ${loopTurns}회` : `하네스 v${agentPlan.harnessVersion} · 스키마 검증됨`)}</span>`
       : "";
+    const learnBadge = learnRefs.length
+      ? `<span class="count-pill agent-planstore-pill is-hit" title="Microsoft Learn MCP 공식 문서를 조회하여 계획·옵션을 검증했습니다">${icon("globe")}Learn MCP 참조 ${learnRefs.length}건</span>`
+      : "";
+    const ps = agentPlan?.planStore && typeof agentPlan.planStore === "object" ? agentPlan.planStore : null;
+    const psGen = Number(ps?.blueprintGeneration) || 1;
+    const planStoreBadge = ps?.cacheHit
+      ? `<span class="count-pill agent-planstore-pill is-hit" title="Storage Account에 저장된 검증 계획을 즉시 참조했습니다">${icon("storage")}저장 계획 빠른 참조 · 세대 v${psGen}</span>`
+      : (ps?.blueprintMaturity === "battle-hardened" || ps?.blueprintMaturity === "verified" || psGen > 1)
+        ? `<span class="count-pill agent-planstore-pill is-evolved" title="Storage Account에 축적된 진화 계획 청사진을 반영했습니다">${icon("storage")}진화 계획 세대 v${psGen}</span>`
+        : ps?.stored
+          ? `<span class="count-pill agent-planstore-pill" title="수립된 계획을 다음번 빠른 참조를 위해 Storage Account에 저장했습니다">${icon("storage")}Storage 계획 저장됨</span>`
+          : "";
+    const engineLabel = isFoundry
+      ? `Foundry Agent${agentPlan.model ? ` · ${agentPlan.model}` : ""}`
+      : (isRunbook ? "절차 Runbook · LLM 미사용" : "적응형 제어 평면 에이전트");
     const engineBadge = agentPlan
-      ? `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(isFoundry ? `Foundry Agent${agentPlan.model ? ` · ${agentPlan.model}` : ""}` : "적응형 제어 평면 에이전트")}</span><span class="count-pill">계획 v${planVer}</span>${harnessBadge}`
+      ? `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon(isRunbook ? "logs" : "spark")}${esc(engineLabel)}</span><span class="count-pill">계획 v${planVer}</span>${harnessBadge}${planStoreBadge}${learnBadge}`
       : "";
     const memoryBtn = agentPlan
-      ? `<button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리${recalled.length ? ` (${recalled.length})` : ""}</button>`
+      ? `<a class="button small ghost" href="#admin">${icon("sliders")}절차 Runbook</a><button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리${recalled.length ? ` (${recalled.length})` : ""}</button>`
       : "";
     const skippedChip = skippedSharedNames.length
       ? `<span class="count-pill" title="분기에 따라 새 리소스 생성 단계를 생략하고 원본 리소스를 공유 참조합니다">원본 공유 유지: ${esc(skippedSharedNames.join(", "))}</span>`
@@ -2182,6 +2242,18 @@ export class BundlePanel {
               <span class="relation-label placeholder">${esc(mem.kind || "")}</span>
               <strong>${esc(mem.resourceType || "")}</strong>
               <small>${esc(mem.summary || mem.reason || mem.apiVersion || mem.fieldPath || "")}</small>
+            </li>`).join("")}
+          </ul>
+        </details>`
+      : "";
+
+    const learnDrawerHtml = learnRefs.length
+      ? `<details class="agent-memory-drawer agent-learn-drawer">
+          <summary>${icon("globe")}Microsoft Learn 공식 문서 ${learnRefs.length}건을 MCP로 조회해 계획에 반영했습니다</summary>
+          <ul class="agent-memory-list">
+            ${learnRefs.map((ref) => `<li>
+              <a class="agent-learn-link" href="${esc(ref.url)}" target="_blank" rel="noopener noreferrer">${icon("external")}${esc(ref.title || ref.url)}</a>
+              ${ref.snippet ? `<small>${esc(ref.snippet)}</small>` : ""}
             </li>`).join("")}
           </ul>
         </details>`
@@ -2243,6 +2315,7 @@ export class BundlePanel {
       ${showDest ? `<p class="clone-destination">${icon("arrow")}확정 대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}
       ${strategyHtml}
       ${fallbackHtml}
+      ${learnDrawerHtml}
       ${recalledHtml}
       ${ledgerHtml}
       <div id="unified-adjustments-zone" class="unified-adjustments-zone">${adjustmentsMarkup}</div>
@@ -2288,6 +2361,37 @@ export class BundlePanel {
         <small class="field-hint" data-gate="review" role="status"></small>
       </div>
     </div>`;
+  }
+
+  failureReplanSectionHtml(locked) {
+    const fail = this.model?.failedExecution;
+    if (!fail || typeof fail !== "object") return "";
+    const isClone = this.model?.mode === "clone";
+    const appliedCount = Array.isArray(fail.alreadyAppliedResourceIds) ? fail.alreadyAppliedResourceIds.length : 0;
+    const stepLabel = fail.failedStep?.name
+      ? `단계 ${esc(fail.failedStep.step || 1)} (${esc(fail.failedStep.name)})`
+      : "실행 단계";
+    const learnLinks = Array.isArray(fail.learnReferences)
+      ? fail.learnReferences.filter((r) => typeof r?.url === "string" && r.url.startsWith("https://learn.microsoft.com/"))
+      : [];
+    const learnRowHtml = learnLinks.length
+      ? `<div class="agent-replan-learn"><span>${icon("globe")}Microsoft Learn 공식 문서:</span>${learnLinks.map((ref) => `<a class="agent-learn-link" href="${esc(ref.url)}" target="_blank" rel="noopener noreferrer">${icon("external")}${esc(ref.title || ref.url)}</a>`).join("")}</div>`
+      : "";
+    return `<section class="agent-replan-recovery" data-persist role="region" aria-label="실행 오류 진단 및 계획 재수립">
+      <div class="agent-replan-head">
+        <div class="plan-subsection-title-group">
+          <h3 class="plan-subsection-title">${icon("alert")}실행 중단 · 오류 및 현재 Azure 상태 진단</h3>
+          ${fail.errorCode ? `<span class="side-badge status-critical">${esc(fail.errorCode)}</span>` : ""}
+          ${fail.safetyRunId ? `<span class="count-pill">안전 백업 보존됨 · ${esc(fail.safetyRunId)}</span>` : ""}
+          ${appliedCount ? `<span class="side-badge verified">선행 완료 ${appliedCount}개 재사용 가능</span>` : ""}
+        </div>
+        <button type="button" class="button primary small" data-bundle="replan-from-failure" ${locked}>${icon("refresh")}오류 · 현재 상태 반영하여 계획 다시 수립</button>
+      </div>
+      <p class="agent-replan-error"><strong>${stepLabel}:</strong> ${esc(fail.errorMessage || "")}</p>
+      ${fail.liveSummary ? `<p class="agent-replan-live">${icon("pulse")}<span><strong>현재 Azure 상태 확인:</strong> ${esc(fail.liveSummary)}</span></p>` : ""}
+      <p class="agent-replan-guidance">${esc(fail.operatorGuidance || "")}${isClone && fail.suggestedClonePrefix ? ` (추천 접두사: <code>${esc(fail.suggestedClonePrefix)}</code>)` : ""}</p>
+      ${learnRowHtml}
+    </section>`;
   }
 
   renderEmbedded() {
@@ -2346,6 +2450,7 @@ export class BundlePanel {
           </div>`
         : "";
       innerBodyHtml = `<div class="panel-body restore-plan-body"><div class="bundle-review unified-plan-workbench">
+        ${this.failureReplanSectionHtml(locked)}
         ${this.branchingSectionHtml(locked)}
         <div id="unified-plan-zone" class="unified-plan-zone">${this.unifiedPlanZoneHtml(locked, orderedSteps, optionNotesBySource, optionsByStepNum)}</div>
         ${orphanSectionHtml}
@@ -4284,6 +4389,29 @@ export class BundlePanel {
       return;
     }
     if (action === "agent-memory") { await this.openAgentMemoryModal(); return; }
+    if (action === "replan-from-failure") {
+      const fail = this.model.failedExecution;
+      if (fail && typeof fail === "object") {
+        this.model.failureContext = {
+          ...(fail.failedJobId ? { failedJobId: fail.failedJobId } : {}),
+          ...(fail.errorCode ? { errorCode: fail.errorCode } : {}),
+          ...(fail.errorMessage ? { errorMessage: fail.errorMessage } : {}),
+          ...(fail.liveSummary ? { liveSummary: fail.liveSummary } : {}),
+          ...(fail.operatorGuidance ? { operatorGuidance: fail.operatorGuidance } : {}),
+          ...(fail.suggestedClonePrefix ? { suggestedClonePrefix: fail.suggestedClonePrefix } : {}),
+        };
+        if (this.model.mode === "clone" && fail.suggestedClonePrefix && this.model.cloneNameMode === "prefix") {
+          this.model.clonePrefix = fail.suggestedClonePrefix;
+        }
+      }
+      this.model.failedExecution = null;
+      this.model.error = "";
+      this.autoReviewDoneForKey = "";
+      this.forceNextReplan = true;
+      this.invalidate();
+      await this.load();
+      return;
+    }
     if (action === "reload") { this.model.error = ""; this.invalidate(); await this.load(); return; }
     if (action === "retarget") { if (this.targets) this.targets.error = ""; this.render(); return; }
     if (action === "clear") { this.model.selected = []; this.invalidate(); this.render(); return; }

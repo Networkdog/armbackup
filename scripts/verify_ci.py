@@ -57,7 +57,7 @@ def _targeted_pytest_files(staged: list[str]) -> list[str]:
             if stem in {"bundle_console", "resource_bundles", "azure_semantics", "resource_profiles"}:
                 if "test_resource_bundles.py" in all_tests:
                     chosen.add(all_tests["test_resource_bundles.py"])
-            if stem in {"foundry_agent", "resource_profiles"} and "test_foundry_agent_and_resources.py" in all_tests:
+            if stem in {"foundry_agent", "agent_harness", "plan_store", "learn_mcp", "procedure_store", "feedback_store", "resource_profiles"} and "test_foundry_agent_and_resources.py" in all_tests:
                 chosen.add(all_tests["test_foundry_agent_and_resources.py"])
             if stem in {"pack_format", "catalog", "storage_manager"}:
                 if "test_storage_pack_and_manager.py" in all_tests:

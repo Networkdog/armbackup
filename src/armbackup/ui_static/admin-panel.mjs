@@ -1,4 +1,5 @@
 import { formatBytes } from "./storage-explorer.mjs";
+import { renderProcedureAdminSection } from "./procedure-admin.mjs";
 
 export const TODAY_LABELS = {
   disabled: "예약 꺼짐", waiting: "실행 전", due: "실행 대기", running: "실행 중", retrying: "재시도 대기",
@@ -276,6 +277,7 @@ export function adminHtml(admin, form, { esc, icon, date, timezone, busy, loadin
         <p class="small-text muted">저장한 백업 대상 정책으로 백업합니다. 실패하면 ${schedule.retryMinutes}분 뒤 다시 시도하며 하루 최대 ${schedule.maxAttempts}회입니다. 앱이 꺼져 있다가 시각 이후 ${schedule.catchUpHours}시간 안에 켜지면 바로 실행하고, 그보다 늦으면 다음 날 실행합니다. 실행은 웹 앱 프로세스가 담당합니다.</p>
       </div>
     </section>
+    ${renderProcedureAdminSection(admin.proceduresState, admin.proceduresSummary, { esc, icon, date, timezone, busy })}
     ${storageManagementHtml(admin, form, { esc, icon, date, timezone, busy, isLocal })}
     <section class="panel admin-panel danger-zone" aria-labelledby="admin-purge-title">
       <div class="panel-header"><h2 class="panel-title" id="admin-purge-title">백업 전체 삭제</h2><span class="panel-header-note">되돌릴 수 없음</span></div>

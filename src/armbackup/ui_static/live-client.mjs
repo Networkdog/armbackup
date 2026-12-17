@@ -518,6 +518,14 @@ export class LiveClient {
     return this.request(`/api/restore-targets${params.length ? `?${params.join("&")}` : ""}`);
   }
   async admin() { return this.request("/api/admin"); }
+  async proceduresOverview() { return this.request("/api/procedures"); }
+  async procedureDetail(slug) { return this.request(`/api/procedures/detail?slug=${encodeURIComponent(slug)}`); }
+  async validateProcedure(markdown) { return this.request("/api/admin/procedures/validate", { markdown }); }
+  async saveProcedure(slug, markdown, summary = "") { return this.request("/api/admin/procedures/save", { slug, markdown, summary }); }
+  async rollbackProcedure(slug, { historyBlob = "", resetToSeed = false } = {}) {
+    return this.request("/api/admin/procedures/rollback", { slug, historyBlob, resetToSeed });
+  }
+  async feedbackExecution(jobId) { return this.request(`/api/feedback/execution?jobId=${encodeURIComponent(jobId)}`); }
   async agentStatus() { return this.request("/api/agent"); }
   async storage(prefix = "") {
     return this.request(prefix ? `/api/storage?prefix=${encodeURIComponent(prefix)}` : "/api/storage");

@@ -15,6 +15,10 @@ import {
   purgeReady, retentionDirty, validRetentionForm,
 } from "./admin-panel.mjs";
 import {
+  createProcedureAdminState,
+  renderFeedbackDetailDialogHtml,
+} from "./procedure-admin.mjs";
+import {
   createStorageState, buildStorageIndex, defaultCollapsedDirs, defaultExpandedTableDirs, defaultInitialScope,
   buildStoragePaneNodes, storageTopbarHtml, storageBreadcrumbHtml, storageTableHtml,
   storageShellHtml, storageFooterText, blobDetailDialogHtml, selectStorageDirectory,
@@ -88,7 +92,11 @@ const ui = {
   scopesInitialized: false,
   restore: null, restoreTarget: "", restoreQuery: "", restoreStepOverrides: {}, logs: null, logFilters: { days: 7, level: "", search: "" },
   logTab: "analytics", timezone: "Asia/Seoul",
-  admin: { data: null, loading: false, loadedAt: 0, error: "", form: { time: "02:00", enabled: true, confirmGroup: "", confirmPhrase: "" } },
+  admin: {
+    data: null, loading: false, loadedAt: 0, error: "",
+    form: { time: "02:00", enabled: true, confirmGroup: "", confirmPhrase: "" },
+    procedures: createProcedureAdminState(),
+  },
   storage: createStorageState(),
   activePane() { return this.page === "storage" ? this.storage.pane : this.pane; },
 };
@@ -1035,6 +1043,35 @@ async function operation(action, payload) {
   } finally { if (ui.storage) ui.storage.loadedAt = 0; ui.busy = false; render(); }
 }
 
+async function loadAdminProcedures(preferredSlug = "") {
+  const proc = ui.admin.procedures;
+  if (proc.loading) return;
+  proc.loading = true;
+  try {
+    const overview = await api.proceduresOverview();
+    proc.overview = overview;
+    const list = Array.isArray(overview.procedures) ? overview.procedures : [];
+    const targetSlug = preferredSlug
+      || (list.some((p) => p.slug === proc.selectedSlug) ? proc.selectedSlug : "")
+      || (list.find((p) => p.slug !== "_defaults")?.slug || list[0]?.slug || "");
+    if (targetSlug) {
+      const detail = await api.procedureDetail(targetSlug);
+      proc.selectedSlug = detail.slug;
+      proc.detail = detail;
+      proc.draftMarkdown = detail.markdown || "";
+      proc.summary = "";
+      proc.dirty = false;
+      const nonCurrent = (detail.history || []).filter((h) => !h.isCurrent);
+      proc.selectedHistoryBlob = nonCurrent[0]?.blobName || "";
+    }
+  } catch (error) {
+    showError(error);
+  } finally {
+    proc.loading = false;
+    if (ui.page === "admin") renderAdmin();
+  }
+}
+
 async function loadAdmin() {
   const admin = ui.admin;
   if (admin.loading) return;
@@ -1053,6 +1090,9 @@ async function loadAdmin() {
       };
       admin.retentionInitialized = true;
     }
+    if (!admin.procedures.overview && !admin.procedures.loading) {
+      loadAdminProcedures();
+    }
   } catch (error) {
     admin.error = failure(error);
   } finally {
@@ -1062,7 +1102,8 @@ async function loadAdmin() {
 }
 function renderAdmin() {
   const admin = ui.admin;
-  $("#page-content").innerHTML = adminHtml(admin.data, admin.form, {
+  const enrichedData = admin.data ? { ...admin.data, proceduresState: admin.procedures } : null;
+  $("#page-content").innerHTML = adminHtml(enrichedData, admin.form, {
     esc, icon, date, timezone: timezone(), busy: ui.busy, loading: admin.loading, error: admin.error,
   });
   if (!admin.loading && !admin.error && (!admin.data || Date.now() - admin.loadedAt > 30_000)) loadAdmin();
@@ -1775,6 +1816,71 @@ async function action(name, target) {
     return;
   }
   if (name === "admin-reload") { ui.admin.error = ""; renderAdmin(); return; }
+  if (name === "admin-proc-reload") {
+    await loadAdminProcedures(ui.admin.procedures.selectedSlug);
+    toast("절차 Runbook 및 실행 피드백 목록을 새로 불러왔습니다.");
+    return;
+  }
+  if (name === "admin-proc-validate") {
+    const res = await api.validateProcedure(ui.admin.procedures.draftMarkdown);
+    toast(`검증 통과: ${res.title} (API ${res.preferredApiVersion || "기본"} · 복구 규칙 ${res.remediationCount}개 · 제외 경로 ${res.stripPathCount}개)`);
+    return;
+  }
+  if (name === "admin-proc-save") {
+    const proc = ui.admin.procedures;
+    if (!proc.selectedSlug) return;
+    proc.saving = true;
+    try {
+      const saved = await api.saveProcedure(proc.selectedSlug, proc.draftMarkdown, proc.summary);
+      proc.detail = saved;
+      proc.draftMarkdown = saved.markdown || "";
+      proc.summary = "";
+      proc.dirty = false;
+      proc.overview = await api.proceduresOverview();
+      const nonCurrent = (saved.history || []).filter((h) => !h.isCurrent);
+      proc.selectedHistoryBlob = nonCurrent[0]?.blobName || "";
+      toast(`${saved.title} 절차 Runbook v${saved.revision}을 저장했습니다. 코드 배포 없이 다음 복원·복제부터 즉시 반영됩니다.`);
+    } finally {
+      proc.saving = false;
+      renderAdmin();
+    }
+    return;
+  }
+  if (name === "admin-proc-rollback" || name === "admin-proc-reset-seed") {
+    const proc = ui.admin.procedures;
+    if (!proc.selectedSlug) return;
+    const resetToSeed = name === "admin-proc-reset-seed";
+    if (!resetToSeed && !proc.selectedHistoryBlob) {
+      throw new ConsoleError("롤백할 이전 버전을 선택해 주세요.");
+    }
+    proc.saving = true;
+    try {
+      const restored = await api.rollbackProcedure(proc.selectedSlug, {
+        historyBlob: resetToSeed ? "" : proc.selectedHistoryBlob,
+        resetToSeed,
+      });
+      proc.detail = restored;
+      proc.draftMarkdown = restored.markdown || "";
+      proc.summary = "";
+      proc.dirty = false;
+      proc.overview = await api.proceduresOverview();
+      const nonCurrent = (restored.history || []).filter((h) => !h.isCurrent);
+      proc.selectedHistoryBlob = nonCurrent[0]?.blobName || "";
+      toast(resetToSeed ? `${restored.title} 절차를 초기 Seed 기준으로 복원했습니다 (v${restored.revision}).` : `${restored.title} 절차를 선택한 이전 버전으로 롤백했습니다 (v${restored.revision}).`);
+    } finally {
+      proc.saving = false;
+      renderAdmin();
+    }
+    return;
+  }
+  if (name === "admin-view-feedback") {
+    dialogTrigger = target;
+    const jobOrBlob = target.dataset.feedbackBlob || "";
+    const detail = await api.feedbackExecution(jobOrBlob);
+    dialog("복원·복제 실행 원장 및 ARM API Flight Recorder", renderFeedbackDetailDialogHtml(detail, { esc, date, timezone: timezone() }));
+    $("#dialog-actions [data-action='close-dialog']")?.focus({ preventScroll: true });
+    return;
+  }
   if (name === "admin-save-schedule") {
     const { time, enabled } = ui.admin.form;
     ui.admin.data = await api.saveSchedule({ time, enabled });
@@ -2074,9 +2180,27 @@ $("#main").addEventListener("input", (event) => {
     "admin-cool-days": "coolTierAfterDays",
   };
   if (adminFields[target.id] && ui.admin.data) { ui.admin.form[adminFields[target.id]] = target.value; updateAdminGate(); }
+  if (target.id === "admin-proc-markdown") {
+    const proc = ui.admin.procedures;
+    proc.draftMarkdown = target.value;
+    proc.dirty = proc.draftMarkdown !== (proc.detail?.markdown || "");
+    const saveBtn = $('[data-action="admin-proc-save"]');
+    if (saveBtn) saveBtn.disabled = ui.busy || proc.saving || !proc.dirty;
+  }
+  if (target.id === "admin-proc-summary") {
+    ui.admin.procedures.summary = target.value;
+  }
 });
 $("#main").addEventListener("change", (event) => {
   const target = event.target;
+  if (target.id === "admin-proc-select") {
+    loadAdminProcedures(target.value);
+    return;
+  }
+  if (target.id === "admin-proc-history-select") {
+    ui.admin.procedures.selectedHistoryBlob = target.value;
+    return;
+  }
   if (target.id === "group-view") {
     ui.grouping = target.value;
     if (ui.grouping === "type" && !ui.typeGroupsInitialized) {

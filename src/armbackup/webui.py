@@ -51,6 +51,7 @@ ASSETS = {
     "/live-app.mjs": ("live-app.mjs", "text/javascript; charset=utf-8"),
     "/live-client.mjs": ("live-client.mjs", "text/javascript; charset=utf-8"),
     "/admin-panel.mjs": ("admin-panel.mjs", "text/javascript; charset=utf-8"),
+    "/procedure-admin.mjs": ("procedure-admin.mjs", "text/javascript; charset=utf-8"),
     "/storage-explorer.mjs": ("storage-explorer.mjs", "text/javascript; charset=utf-8"),
     "/notifications.mjs": ("notifications.mjs", "text/javascript; charset=utf-8"),
     "/issue-diagnostics.mjs": ("issue-diagnostics.mjs", "text/javascript; charset=utf-8"),
@@ -360,6 +361,12 @@ class ConsoleHandler(PreviewHandler):
                     ))
                 elif url.path == "/api/admin":
                     self._json(console.admin_status())
+                elif url.path == "/api/procedures":
+                    self._json(console.procedures_overview())
+                elif url.path == "/api/procedures/detail":
+                    self._json(console.procedure_detail(parameters.get("slug", [""])[0]))
+                elif url.path == "/api/feedback/execution":
+                    self._json(console.feedback_execution_detail(parameters.get("jobId", [""])[0]))
                 elif url.path == "/api/agent":
                     self._json(console.agent_status())
                 elif url.path == "/api/storage":
@@ -458,9 +465,11 @@ class ConsoleHandler(PreviewHandler):
             if "Transfer-Encoding" in self.headers or len(self.headers.get_all("Content-Length", [])) > 1:
                 self._json({"error": "Unsupported request framing"}, 400)
                 return
+            req_path_early = urlsplit(self.path).path
+            max_body_bytes = 131072 if req_path_early in {"/api/admin/procedures/save", "/api/admin/procedures/validate"} else 32768
             size = self.headers.get("Content-Length", "")
-            if not size.isdecimal() or not 1 <= int(size) <= 32768:
-                self._json({"error": "JSON request must be 1..32768 bytes"}, 413)
+            if not size.isdecimal() or not 1 <= int(size) <= max_body_bytes:
+                self._json({"error": f"JSON request must be 1..{max_body_bytes} bytes"}, 413)
                 return
             if self.headers.get("Content-Type", "").split(";", 1)[0] != "application/json":
                 self._json({"error": "Only application/json is supported"}, 415)
@@ -506,6 +515,12 @@ class ConsoleHandler(PreviewHandler):
                 self._json(console.preview_migration(payload))
             elif path == "/api/admin/pin":
                 self._json(console.set_backup_pin(payload))
+            elif path == "/api/admin/procedures/validate":
+                self._json(console.validate_procedure_markdown(payload))
+            elif path == "/api/admin/procedures/save":
+                self._json(console.save_procedure_markdown(payload))
+            elif path == "/api/admin/procedures/rollback":
+                self._json(console.rollback_procedure_markdown(payload))
             elif path in {
                 "/api/backup", "/api/policy", "/api/restore",
                 "/api/bundle-backup", "/api/bundle-restore",

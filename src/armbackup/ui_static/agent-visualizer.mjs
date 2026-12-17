@@ -4,7 +4,9 @@ const REVISION_KIND_LABELS = {
   "api-version-upgrade": "API 버전 자동 업그레이드",
   "drop-readonly-field": "미지원·읽기전용 속성 제외",
   "keep-immutable-field": "불변 속성 현재 값 유지",
-  "stabilize-retry": "선행 전이 안정화 재시도",
+  "resolve-ip-conflict": "실시간 서브넷 사설 IP 충돌 해소",
+  "resolve-dns-conflict": "공용 IP DNS 도메인 레이블 중복 해소",
+  "stabilize-retry": "실시간 상태 확인 및 안정화 재시도",
 };
 
 const MEMORY_KIND_LABELS = {
@@ -26,14 +28,15 @@ const STEP_STATE_META = {
 
 function engineBadgeHtml(agent, { esc, icon }) {
   const isFoundry = agent?.engineMode === "foundry-agent";
+  const isRunbook = agent?.engineMode === "procedure-runbook";
   const label = isFoundry
     ? `Foundry Agent · ${agent.model || "gpt-4.1"}`
-    : "적응형 제어 평면 에이전트";
+    : (isRunbook ? "절차 Runbook · LLM 미사용" : "적응형 제어 평면 에이전트");
   const loopTurns = Number(agent?.loopTurns) || 0;
   const harnessBadge = agent?.harnessVersion
     ? `<span class="count-pill agent-harness-pill">${icon("shield")}${esc(isFoundry && loopTurns > 0 ? `하네스 v${agent.harnessVersion} · 검증 ${loopTurns}회` : `하네스 v${agent.harnessVersion} · 스키마 검증됨`)}</span>`
     : "";
-  return `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon("spark")}${esc(label)}</span>${harnessBadge}`;
+  return `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon(isRunbook ? "logs" : "spark")}${esc(label)}</span>${harnessBadge}`;
 }
 
 export function renderAgentPlanCard(agentPlan, {
@@ -228,7 +231,29 @@ export function renderAgentResultSummary(agent, { esc, icon }) {
   const steps = Array.isArray(agent.steps) ? agent.steps : [];
   const revisions = Array.isArray(agent.revisions) ? agent.revisions : [];
   const newMemories = Array.isArray(agent.newMemories) ? agent.newMemories : [];
+  const promotedProcs = Array.isArray(agent.promotedProcedures) ? agent.promotedProcedures : [];
+  const evolvedBp = agent.evolvedBlueprint && typeof agent.evolvedBlueprint === "object" ? agent.evolvedBlueprint : null;
   const version = Number(agent.planVersion) || 1;
+
+  const promotedHtml = promotedProcs.length
+    ? `<div class="agent-evolved-box">
+        <strong>${icon("logs")}검증 통과 후 절차 Runbook ${promotedProcs.length}건이 다음 리비전으로 자동 승격되었습니다</strong>
+        <ul class="agent-memory-list">
+          ${promotedProcs.map((p) => `<li>
+            <span class="side-badge verified">v${esc(String(p.fromRevision))} → v${esc(String(p.toRevision))}</span>
+            <strong>${esc(p.resourceType || "")}</strong>
+            <small>${esc((p.changes || []).join(", "))}</small>
+          </li>`).join("")}
+        </ul>
+      </div>`
+    : "";
+
+  const blueprintHtml = evolvedBp
+    ? `<div class="agent-evolved-box">
+        <strong>${icon("storage")}Storage Account 저장 계획 세대 v${esc(evolvedBp.generation)} 갱신 완료 (${esc(evolvedBp.maturity === "battle-hardened" ? "실전 보정 검증됨" : "검증 완료")})</strong>
+        <small>${esc(evolvedBp.summary || "다음번 복원·복제 시 Storage Account에서 진화된 계획을 빠르게 참조합니다.")}</small>
+      </div>`
+    : "";
 
   const memoriesHtml = newMemories.length
     ? `<div class="agent-evolved-box">
@@ -263,6 +288,8 @@ export function renderAgentResultSummary(agent, { esc, icon }) {
       <button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리 열람</button>
     </div>
     ${revisionsSummaryHtml}
+    ${promotedHtml}
+    ${blueprintHtml}
     ${memoriesHtml}
   </div>`;
 }
@@ -273,9 +300,29 @@ export function renderAgentMemoryDialogBody(status, { esc, icon, formatTime }) {
   }
   const recent = Array.isArray(status.recentMemories) ? status.recentMemories : [];
   const apiEntries = Object.entries(status.learnedApiVersions || {});
+  const planStore = status.planStore && typeof status.planStore === "object" ? status.planStore : null;
+  const learnMcp = status.learnMcp && typeof status.learnMcp === "object" ? status.learnMcp : null;
+  const procs = status.procedures && typeof status.procedures === "object" ? status.procedures : null;
+  const recentBlueprints = Array.isArray(planStore?.recentBlueprints) ? planStore.recentBlueprints : [];
   const connBadge = status.foundryConfigured
-    ? `<span class="side-badge verified">Microsoft Foundry 연결됨 · ${esc(status.modelDeployment || "gpt-4.1")}</span>`
-    : `<span class="side-badge unverified">적응형 로컬 모드 (ARMBACKUP_FOUNDRY_PROJECT_ENDPOINT 미설정)</span>`;
+    ? `<span class="side-badge verified">절차 Runbook 기본 (LLM 0회) + Foundry 진화 대기 · ${esc(status.modelDeployment || "gpt-4.1")}</span>`
+    : `<span class="side-badge unverified">절차 Runbook 단독 모드 (ARMBACKUP_FOUNDRY_PROJECT_ENDPOINT 미설정)</span>`;
+  const learnMcpBadge = learnMcp?.enabled
+    ? `<span class="side-badge verified">활성 · ${esc(learnMcp.endpoint || "https://learn.microsoft.com/api/mcp")}${learnMcp.queryCount ? ` (조회 ${Number(learnMcp.queryCount)}회)` : ""}</span>`
+    : `<span class="side-badge unverified">비활성 (ARMBACKUP_LEARN_MCP_ENABLED=false)</span>`;
+
+  const planStoreSection = planStore && (planStore.blueprintCount || planStore.cachedPlanCount)
+    ? `<div class="agent-modal-section">
+        <h3>Storage Account 저장 계획 및 진화 청사진 (빠른 참조 캐시 ${Number(planStore.cachedPlanCount) || 0}건 · 청사진 ${Number(planStore.blueprintCount) || 0}종 · Blob <code>console/agent-plans/</code>)</h3>
+        ${recentBlueprints.length ? `<ul class="agent-memory-list">
+          ${recentBlueprints.map((bp) => `<li>
+            <span class="relation-label placeholder">세대 v${esc(bp.generation)} · ${esc(bp.maturity === "battle-hardened" ? "실전 보정됨" : bp.maturity === "verified" ? "검증됨" : "초안")}</span>
+            <strong>${esc(bp.slug || bp.blueprintKey)}</strong>
+            <small>${esc(bp.latestSummary || "")} · 성공 ${Number(bp.executionSuccessCount) || 0}회${bp.inFlightReplanCount ? ` · 실시간 보정 ${bp.inFlightReplanCount}건` : ""}${bp.updatedAt && formatTime ? ` · ${esc(formatTime(bp.updatedAt))}` : ""}</small>
+          </li>`).join("")}
+        </ul>` : ""}
+      </div>`
+    : "";
 
   const apiSection = apiEntries.length
     ? `<div class="agent-modal-section">
@@ -302,9 +349,11 @@ export function renderAgentMemoryDialogBody(status, { esc, icon, formatTime }) {
   return `<div class="agent-memory-modal">
     <div class="agent-modal-status">
       <div><strong>에이전트 엔진</strong><div>${connBadge}</div></div>
+      <div><strong>Microsoft Learn MCP</strong><div>${learnMcpBadge}</div></div>
       <div><strong>에이전트 식별자</strong><code>${esc(status.agentName || "armbackup-restore-agent")}</code></div>
-      <div><strong>누적 학습 규칙</strong><span>API 버전 ${Number(status.learnedApiVersionCount) || 0}건 · 속성 규칙 ${Number(status.learnedFieldRuleCount) || 0}건</span></div>
+      <div><strong>절차 Runbook · 누적 학습</strong><span>절차 ${Number(procs?.totalCount || 0)}종(수정·진화 ${Number(procs?.customizedCount || 0)}종) · API 버전 ${Number(status.learnedApiVersionCount) || 0}건 · 속성 규칙 ${Number(status.learnedFieldRuleCount) || 0}건</span></div>
     </div>
+    ${planStoreSection}
     ${apiSection}
     ${recentSection}
   </div>`;

@@ -1182,6 +1182,387 @@ test("co-executed backup resource scope excludes the primary target resource and
   assert.match(panel.extraBundleBranchHtml(""), /추가로 선택된 다른 리소스 없음/);
 });
 
+test("execution failure renders live Azure diagnosis card and 1-click AI replan with Storage Account evolution badges", async () => {
+  const kvId = "/subscriptions/s1/resourceGroups/rg-src/providers/Microsoft.KeyVault/vaults/kv-prod-01";
+  const graph = {
+    nodes: [{
+      id: kvId,
+      name: "kv-prod-01",
+      label: "Key Vault",
+      icon: "shield",
+      resourceType: "microsoft.keyvault/vaults",
+      location: "koreacentral",
+      restoreSupported: true,
+      parentId: null,
+      excluded: [],
+      tags: {},
+      cloneHints: {},
+    }],
+    edges: [],
+    addresses: [],
+  };
+
+  const analyzePayloads = [];
+  const root = { innerHTML: "", addEventListener: () => {}, querySelector: () => null, querySelectorAll: () => [] };
+  const panel = Object.create(BundlePanel.prototype);
+  Object.assign(panel, {
+    alive: true,
+    embedded: true,
+    intent: "clone",
+    timezone: "Asia/Seoul",
+    generation: 1,
+    preAnalyzing: false,
+    root,
+    graph,
+    state: {
+      workspace: { subscription: "s1", subscriptionName: "Sub-Prod" },
+      current: { [kvId.toLowerCase()]: { status: "present" } },
+      scopes: [],
+      resources: [],
+      runs: [{ id: "run-kv", status: "Captured", capturedAt: "2026-12-07T02:00:00Z", snapshots: [] }],
+    },
+    targets: { enabled: true, loaded: true, currentSubscription: "s1", subscriptions: [{ subscriptionId: "s1", name: "Sub-Prod" }], groups: { s1: [] }, networks: {} },
+    model: {
+      runId: "run-kv",
+      primaryResourceIds: [kvId],
+      selected: [kvId],
+      includeRelated: true,
+      excludedRelated: [],
+      mode: "clone",
+      cloneNameMode: "prefix",
+      clonePrefix: "copy",
+      plan: null,
+      result: null,
+      error: "",
+      busy: false,
+    },
+    api: {
+      bundleAnalyze: async (input) => {
+        analyzePayloads.push(input);
+        return {
+          runId: "run-kv",
+          intent: "clone",
+          resolvedMode: "clone",
+          includeRelated: true,
+          excludedRelated: [],
+          graph,
+          targets: { enabled: true, currentSubscription: "s1", subscriptions: [{ subscriptionId: "s1", name: "Sub-Prod" }], resourceGroups: [], virtualNetworks: [] },
+          prefilled: { clonePrefix: input.clonePrefix || "copy2" },
+          analysis: {
+            planVersion: 2,
+            harnessVersion: "2.0",
+            engineMode: "foundry-agent",
+            provider: "foundry",
+            model: "gpt-4.1",
+            loopTurns: 1,
+            strategy: "[오류·현재 상태 반영 재수립] VaultAlreadyExists 충돌 회피 접두사(copy2)로 복제 계획을 재수립했습니다.",
+            planStore: {
+              stored: true,
+              cacheHit: false,
+              blueprintGeneration: 2,
+              blueprintMaturity: "battle-hardened",
+            },
+            steps: [{
+              step: 1,
+              resourceId: "/subscriptions/s1/resourceGroups/rg-src/providers/Microsoft.KeyVault/vaults/copy2-kv-prod-01",
+              sourceResourceId: kvId,
+              name: "copy2-kv-prod-01",
+              label: "Key Vault",
+              operation: "clone",
+              apiVersion: "2024-11-01",
+              rationale: "이름 중복을 해소한 독립 Key Vault 생성",
+              risk: "low",
+            }],
+            discoveredOptions: [],
+            recalledMemories: [],
+          },
+          initialPlan: {
+            id: "plan-kv-replan-2",
+            mode: "clone",
+            expiresAt: "2026-12-07T10:00:00Z",
+            actions: [{
+              step: 1,
+              resourceId: "/subscriptions/s1/resourceGroups/rg-src/providers/Microsoft.KeyVault/vaults/copy2-kv-prod-01",
+              sourceResourceId: kvId,
+              name: "copy2-kv-prod-01",
+              resourceType: "microsoft.keyvault/vaults",
+              apiVersion: "2024-11-01",
+              wasPresent: false,
+            }],
+            adjustments: [],
+          },
+        };
+      },
+    },
+  });
+
+  // Simulate failed clone job outcome with live Azure probe & replanProposal
+  panel.setJobOutcome({
+    id: "11111111-aaaa-bbbb-cccc-222222222222",
+    action: "bundle-restore",
+    status: "Failed",
+    safetyRunId: "20261207T080000Z-123456abcdef",
+    error: "ARM HTTP 409: VaultAlreadyExists",
+    errorCode: "ArmHttpError",
+    replanProposal: {
+      failedJobId: "11111111-aaaa-bbbb-cccc-222222222222",
+      failedStep: { step: 1, name: "copy-kv-prod-01", resourceId: kvId, resourceType: "microsoft.keyvault/vaults" },
+      errorCode: "VaultAlreadyExists",
+      httpStatus: 409,
+      errorMessage: "ARM HTTP 409: VaultAlreadyExists",
+      liveSummary: "대상 미생성(타 테넌트 전역 이름 점유 확인) · 선행 완료 1개",
+      alreadyAppliedResourceIds: ["/subscriptions/s1/resourceGroups/rg-src/providers/Microsoft.Network/publicIPAddresses/copy-pip-01"],
+      suggestedClonePrefix: "copy2",
+      operatorGuidance: "전역 고유 Key Vault 이름 중복이 확인되었습니다. 추천 접두사를 반영해 계획을 다시 수립하세요.",
+    },
+  });
+
+  assert.match(root.innerHTML, /실행 중단 · 오류 및 현재 Azure 상태 진단/);
+  assert.match(root.innerHTML, /VaultAlreadyExists/);
+  assert.match(root.innerHTML, /선행 완료 1개 재사용 가능/);
+  assert.match(root.innerHTML, /data-bundle="replan-from-failure"/);
+  assert.match(root.innerHTML, /오류 · 현재 상태 반영하여 계획 다시 수립/);
+
+  // Click [오류 · 현재 상태 반영하여 계획 다시 수립]
+  await panel.click({
+    target: {
+      closest: (sel) => (sel === "[data-bundle]" ? { dataset: { bundle: "replan-from-failure" }, disabled: false } : null),
+    },
+  });
+
+  assert.equal(analyzePayloads.length, 1);
+  assert.equal(analyzePayloads[0].clonePrefix, "copy2");
+  assert.equal(analyzePayloads[0].forceReplan, true);
+  assert.equal(analyzePayloads[0].failureContext.failedJobId, "11111111-aaaa-bbbb-cccc-222222222222");
+  assert.doesNotMatch(root.innerHTML, /data-bundle="replan-from-failure"/);
+  assert.match(root.innerHTML, /copy2-kv-prod-01/);
+  assert.match(root.innerHTML, /진화 계획 세대 v2/);
+  // Subsequent review payload also preserves failureContext so owned resources remain reusable
+  const nextReviewPayload = bundleReviewInput(panel.model, graph);
+  assert.equal(nextReviewPayload.failureContext?.failedJobId, "11111111-aaaa-bbbb-cccc-222222222222");
+});
+
+test("Microsoft Learn MCP official doc references and status render in plan drawer, failure diagnosis, and memory modal", async () => {
+  const { renderAgentMemoryDialogBody } = await import("../src/armbackup/ui_static/agent-visualizer.mjs");
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const icon = (name) => `<svg class="icon"><use href="#i-${name}"/></svg>`;
+
+  const modalHtml = renderAgentMemoryDialogBody({
+    foundryConfigured: true,
+    agentName: "armbackup-restore-agent",
+    modelDeployment: "gpt-4.1",
+    learnedApiVersionCount: 2,
+    learnedFieldRuleCount: 3,
+    learnMcp: {
+      enabled: true,
+      endpoint: "https://learn.microsoft.com/api/mcp",
+      clientActive: true,
+      queryCount: 4,
+    },
+    planStore: { blueprintCount: 1, cachedPlanCount: 2, recentBlueprints: [] },
+    recentMemories: [],
+  }, { esc, icon, formatTime: (t) => t });
+  assert.match(modalHtml, /Microsoft Learn MCP/);
+  assert.match(modalHtml, /https:\/\/learn\.microsoft\.com\/api\/mcp/);
+  assert.match(modalHtml, /조회 4회/);
+
+  const stId = "/subscriptions/s1/resourceGroups/rg-src/providers/Microsoft.Storage/storageAccounts/stprod01";
+  const stGraph = {
+    nodes: [{
+      id: stId,
+      name: "stprod01",
+      label: "Storage Account",
+      icon: "storage",
+      resourceType: "microsoft.storage/storageaccounts",
+      location: "koreacentral",
+      restoreSupported: true,
+      parentId: null,
+      excluded: [],
+      tags: {},
+      cloneHints: {},
+    }],
+    edges: [],
+    addresses: [],
+  };
+  const root = { innerHTML: "", addEventListener: () => {}, querySelector: () => null, querySelectorAll: () => [] };
+  const panel = Object.create(BundlePanel.prototype);
+  Object.assign(panel, {
+    alive: true,
+    embedded: true,
+    intent: "clone",
+    timezone: "Asia/Seoul",
+    generation: 1,
+    preAnalyzing: false,
+    root,
+    graph: stGraph,
+    state: {
+      workspace: { subscription: "s1", subscriptionName: "Sub-Prod" },
+      current: { [stId.toLowerCase()]: { status: "present" } },
+      scopes: [],
+      resources: [],
+      runs: [{ id: "run-st", status: "Captured", capturedAt: "2026-12-07T02:00:00Z", snapshots: [] }],
+    },
+    targets: { enabled: true, loaded: true, currentSubscription: "s1", subscriptions: [{ subscriptionId: "s1", name: "Sub-Prod" }], groups: { s1: [] }, networks: {} },
+    agentAnalysis: {
+      planVersion: 1,
+      harnessVersion: "2.0",
+      engineMode: "foundry-agent",
+      provider: "foundry",
+      model: "gpt-4.1",
+      loopTurns: 2,
+      strategy: "Microsoft Learn 공식 문서를 참조해 전역 고유 이름 제약을 확인했습니다.",
+      steps: [],
+      discoveredOptions: [],
+      recalledMemories: [],
+      learnReferences: [
+        {
+          title: "Storage account naming rules",
+          url: "https://learn.microsoft.com/en-us/azure/storage/common/storage-account-overview",
+          snippet: "Storage account names must be 3-24 lowercase letters and numbers.",
+        },
+        {
+          title: "Untrusted domain must never render",
+          url: "https://malicious.example.com/fake-doc",
+          snippet: "Blocked",
+        },
+      ],
+    },
+    model: {
+      runId: "run-st",
+      primaryResourceIds: [stId],
+      selected: [stId],
+      includeRelated: true,
+      excludedRelated: [],
+      mode: "clone",
+      cloneNameMode: "prefix",
+      clonePrefix: "dr",
+      plan: null,
+      result: null,
+      error: "",
+      busy: false,
+    },
+  });
+
+  panel.render();
+  assert.match(root.innerHTML, /Learn MCP 참조 1건/);
+  assert.match(root.innerHTML, /Storage account naming rules/);
+  assert.match(root.innerHTML, /https:\/\/learn\.microsoft\.com\/en-us\/azure\/storage\/common\/storage-account-overview/);
+  assert.doesNotMatch(root.innerHTML, /malicious\.example\.com/);
+
+  // Failure diagnosis card also renders verified Learn MCP troubleshooting links
+  panel.setJobOutcome({
+    id: "22222222-aaaa-bbbb-cccc-333333333333",
+    action: "bundle-restore",
+    status: "Failed",
+    error: "ARM HTTP 409: StorageAccountAlreadyTaken",
+    replanProposal: {
+      failedJobId: "22222222-aaaa-bbbb-cccc-333333333333",
+      failedStep: { step: 1, name: "drstprod01", resourceId: stId, resourceType: "microsoft.storage/storageaccounts" },
+      errorCode: "StorageAccountAlreadyTaken",
+      httpStatus: 409,
+      errorMessage: "ARM HTTP 409: StorageAccountAlreadyTaken",
+      liveSummary: "타 구독 전역 이름 점유 확인",
+      suggestedClonePrefix: "dr2",
+      operatorGuidance: "전역 고유 스토리지 계정 이름을 변경해 다시 계획을 수립하세요.",
+      learnReferences: [
+        {
+          title: "Resolve storage account name errors",
+          url: "https://learn.microsoft.com/en-us/azure/azure-resource-manager/troubleshooting/error-storage-account-name",
+        },
+      ],
+    },
+  });
+  assert.match(root.innerHTML, /Microsoft Learn 공식 문서:/);
+  assert.match(root.innerHTML, /Resolve storage account name errors/);
+});
+
+test("Procedure Runbook admin editor, rollback controls, and Flight Recorder API call trace modal render cleanly", async () => {
+  const { createProcedureAdminState, renderProcedureAdminSection, renderFeedbackDetailDialogHtml } = await import("../src/armbackup/ui_static/procedure-admin.mjs");
+  const { renderAgentResultSummary } = await import("../src/armbackup/ui_static/agent-visualizer.mjs");
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const icon = (name) => `<svg class="icon"><use href="#i-${name}"/></svg>`;
+
+  const procState = {
+    ...createProcedureAdminState(),
+    selectedSlug: "microsoft.storage__storageaccounts",
+    draftMarkdown: "# Storage Runbook\n```json armbackup-procedure\n{\"resourceType\":\"microsoft.storage/storageaccounts\"}\n```",
+    dirty: true,
+    overview: {
+      procedures: [
+        { slug: "microsoft.storage__storageaccounts", resourceType: "microsoft.storage/storageaccounts", title: "Storage Account 절차", revision: 2, source: "ai-evolved", preferredApiVersion: "2025-08-01", customized: true },
+      ],
+      recentExecutions: [
+        {
+          manifestBlob: "console/feedback/executions/2026/12/job-1/manifest.json",
+          jobId: "33333333-4444-5555-6666-777777777777",
+          mode: "clone",
+          status: "Succeeded",
+          startedAt: "2026-12-16T04:00:00Z",
+          apiCallCount: 6,
+          putCallCount: 2,
+          errorCallCount: 1,
+          llmInvoked: false,
+          promotedProcedures: [{ resourceType: "microsoft.storage/storageaccounts", fromRevision: 1, toRevision: 2 }],
+        },
+      ],
+    },
+    detail: {
+      slug: "microsoft.storage__storageaccounts",
+      resourceType: "microsoft.storage/storageaccounts",
+      title: "Storage Account 절차",
+      revision: 2,
+      source: "ai-evolved",
+      hasSeed: true,
+      spec: { apiPolicy: { preferredApiVersion: "2025-08-01" }, knownRemediations: [{ id: "r1" }] },
+      history: [
+        { blobName: "console/procedures/revisions/microsoft.storage__storageaccounts/r0001-seed.md", versionLabel: "r0001", actor: "seed", isCurrent: false },
+      ],
+    },
+  };
+
+  const sectionHtml = renderProcedureAdminSection(procState, null, { esc, icon, date: (t) => t, timezone: "KST", busy: false });
+  assert.match(sectionHtml, /복원·복제 절차 Runbook 및 진화 피드백/);
+  assert.match(sectionHtml, /AI 자동 진화 · v2 \(편집 중\)/);
+  assert.match(sectionHtml, /data-action="admin-proc-save"/);
+  assert.match(sectionHtml, /data-action="admin-proc-rollback"/);
+  assert.match(sectionHtml, /data-action="admin-proc-reset-seed"/);
+  assert.match(sectionHtml, /절차 Runbook \(LLM 미사용\)/);
+  assert.doesNotMatch(sectionHtml, /style="/);
+
+  const traceHtml = renderFeedbackDetailDialogHtml({
+    manifest: {
+      jobId: "33333333-4444-5555-6666-777777777777",
+      mode: "clone",
+      llmInvoked: true,
+      llmTriggerReasons: ["unhandled-error:FuturePropertyRejected"],
+      putCallCount: 2,
+      errorCallCount: 1,
+      promotedProcedures: [{ resourceType: "microsoft.storage/storageaccounts", fromRevision: 1, toRevision: 2, changes: ["stripPaths 추가"] }],
+    },
+    apiCalls: [
+      { seq: 1, phase: "apply", step: 1, method: "PUT", path: "/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1", apiVersion: "2025-08-01", httpStatus: 400, durationMs: 120, armError: { code: "FuturePropertyRejected", target: "properties.oldFlag", message: "Unsupported field" } },
+      { seq: 2, phase: "apply", step: 1, method: "PUT", path: "/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/st1", apiVersion: "2025-08-01", httpStatus: 200, durationMs: 210, provisioningState: "Succeeded", correlationId: "corr-abcdef123456" },
+    ],
+  }, { esc, date: (t) => t, timezone: "KST" });
+  assert.match(traceHtml, /검증 완료 후 자동 승격된 절차 Runbook/);
+  assert.match(traceHtml, /FuturePropertyRejected/);
+  assert.match(traceHtml, /corr=corr-abcdef1/);
+  assert.doesNotMatch(traceHtml, /style="/);
+
+  const summaryHtml = renderAgentResultSummary({
+    engineMode: "procedure-runbook",
+    planVersion: 2,
+    steps: [{ step: 1 }],
+    revisions: [],
+    promotedProcedures: [{ resourceType: "microsoft.storage/storageaccounts", fromRevision: 1, toRevision: 2, changes: ["preferredApiVersion 전환"] }],
+  }, { esc, icon });
+  assert.match(summaryHtml, /절차 Runbook · LLM 미사용/);
+  assert.match(summaryHtml, /절차 Runbook 1건이 다음 리비전으로 자동 승격/);
+});
+
+
+
+
 
 
 

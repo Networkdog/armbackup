@@ -46,7 +46,9 @@ from armbackup.contracts import (
     object_value,
     utc_now,
 )
+from armbackup.feedback_store import ArmFlightRecorder, instrument_console_arm
 from armbackup.pack_format import build_pack
+from armbackup.plan_store import compute_blueprint_key
 from armbackup.resource_bundles import bundle_definition, clone_targets, dependency_owner, topology
 from armbackup.resource_profiles import (
     AGW,
@@ -663,14 +665,197 @@ class BundleConsole:
                         f"{action['name']}: 복제본의 위치({here})와 참조하는 자원({reference['id'].rsplit('/', 1)[-1]}, {there})가 "
                         "달라 연결할 수 없습니다. 참조 자원도 같은 위치로 함께 복제하세요.")
 
+    def _load_failure_context(self, raw_ctx: object) -> tuple[JsonObject | None, set[str]]:
+        """Validate optional failureContext and recover owned target IDs from a failed job in this scope."""
+        if raw_ctx is None:
+            return None, set()
+        if not isinstance(raw_ctx, dict):
+            raise BackupError("failureContext must be an object when provided")
+        owned_targets: set[str] = set()
+        normalized: JsonObject = {}
+        failed_job_id = str(raw_ctx.get("failedJobId") or "").strip()
+        if failed_job_id:
+            if not UUID.fullmatch(failed_job_id):
+                raise BackupError("Invalid failedJobId in failureContext")
+            normalized["failedJobId"] = failed_job_id
+            job_doc: JsonObject | None = None
+            with self.console.jobs_lock:
+                in_mem = self.console.jobs.get(failed_job_id)
+                if isinstance(in_mem, dict):
+                    job_doc = deepcopy(in_mem)
+            if job_doc is None:
+                try:
+                    job_doc = json_document(self.console.archive.get(f"console/jobs/{failedJobId_clean}/finished.json")) if (failedJobId_clean := failed_job_id) else None
+                except Exception:
+                    job_doc = None
+            if isinstance(job_doc, dict) and job_doc.get("scope") == self.config.scope:
+                for rid in job_doc.get("appliedResources") or []:
+                    if isinstance(rid, str) and rid:
+                        owned_targets.add(rid.lower())
+                proposal = job_doc.get("replanProposal")
+                if isinstance(proposal, dict):
+                    for rid in proposal.get("alreadyAppliedResourceIds") or []:
+                        if isinstance(rid, str) and rid:
+                            owned_targets.add(rid.lower())
+                    if proposal.get("failedTargetCreatedInAzure"):
+                        f_rid = str((proposal.get("failedStep") or {}).get("resourceId") or "")
+                        if f_rid:
+                            owned_targets.add(f_rid.lower())
+                    for k in ("errorCode", "httpStatus", "errorMessage", "liveSummary", "operatorGuidance", "suggestedClonePrefix", "failedStep"):
+                        if k in proposal and proposal[k]:
+                            normalized.setdefault(k, proposal[k])
+                if job_doc.get("error"):
+                    normalized.setdefault("errorMessage", str(job_doc["error"])[:300])
+                if job_doc.get("errorCode"):
+                    normalized.setdefault("errorCode", str(job_doc["errorCode"]))
+        for k in ("errorCode", "errorMessage", "liveSummary", "operatorGuidance", "suggestedClonePrefix"):
+            val = raw_ctx.get(k)
+            if isinstance(val, str) and val.strip():
+                normalized[k] = val.strip()[:300]
+        return (normalized if normalized else None), owned_targets
+
+    def _probe_live_situation(
+        self,
+        *,
+        action: JsonObject,
+        target_scope: str | None,
+        applied_ids: list[str],
+        shared_dependencies: list[JsonObject],
+    ) -> JsonObject:
+        """Actively inspect live Azure target and referenced dependencies when an execution error occurs."""
+        res_id = str(action["resourceId"])
+        api_ver = str(action["apiVersion"])
+        resource = self.config.resource(res_id, target_scope)
+        target_status = "unknown"
+        prov_state = ""
+        op_state = ""
+        err_summary = ""
+        sub_errors: list[JsonObject] = []
+        target_live_body: JsonObject | None = None
+
+        try:
+            obs = self.console.observe(resource, api_ver, target_scope=target_scope)
+            target_status = str(obs.get("status") or "unknown")
+            if target_status == "present" and isinstance(obs.get("raw"), dict):
+                raw_doc = obs["raw"]
+                target_live_body = restore_body(raw_doc, resource.type)
+                props = raw_doc.get("properties") if isinstance(raw_doc.get("properties"), dict) else {}
+                prov_state = str(props.get("provisioningState") or "Succeeded")
+                op_state = str(props.get("operationalState") or "")
+                err_obj = props.get("error")
+                if isinstance(err_obj, dict):
+                    err_summary = f"{err_obj.get('code', '')}: {err_obj.get('message', '')}".strip(": ")[:240]
+                for pk, pv in props.items():
+                    if isinstance(pv, list):
+                        for child_item in pv[:20]:
+                            if isinstance(child_item, dict) and isinstance(child_item.get("properties"), dict):
+                                c_prov = str(child_item["properties"].get("provisioningState") or "")
+                                if c_prov in {"Failed", "Canceled"}:
+                                    cname = str(child_item.get("name") or "")
+                                    sub_errors.append({
+                                        "target": f"properties.{pk}[name={cname}]" if cname else f"properties.{pk}",
+                                        "provisioningState": c_prov,
+                                    })
+        except Exception as probe_exc:
+            target_status = "probe-error"
+            err_summary = str(probe_exc)[:160]
+
+        subnet_cidrs: list[str] = []
+        occupied_ips: set[str] = set()
+        for ext in shared_dependencies:
+            if isinstance(ext, dict) and isinstance(ext.get("addressPrefixes"), list):
+                subnet_cidrs.extend(str(p) for p in ext["addressPrefixes"] if isinstance(p, str))
+
+        dep_states: list[JsonObject] = []
+        dep_in_progress = False
+        seen_refs: set[str] = set()
+        body = action.get("body") if isinstance(action.get("body"), dict) else {}
+        for ref_entry in references(body):
+            ref_id = str(ref_entry.get("id") or "")
+            ref_low = ref_id.lower()
+            if not ref_id or ref_low == res_id.lower() or ref_low.startswith(res_id.lower() + "/") or ref_low in seen_refs:
+                continue
+            seen_refs.add(ref_low)
+            if len(dep_states) >= 6:
+                break
+            ref_type, _, _ = arm_identity(ref_id)
+            base_type = ref_type.rsplit("/", 1)[0] if ref_type == "microsoft.network/virtualnetworks/subnets" else ref_type
+            if base_type not in PROFILE_APIS:
+                continue
+            try:
+                ref_raw = self.console.arm.request("GET", ref_id, self.console._effective_api(base_type))
+                raw_rprops = ref_raw.get("properties")
+                rprops: JsonObject = raw_rprops if isinstance(raw_rprops, dict) else {}
+                rprov = str(rprops.get("provisioningState") or "Succeeded")
+                if is_in_progress_provisioning(rprov):
+                    dep_in_progress = True
+                if ref_type == "microsoft.network/virtualnetworks/subnets":
+                    if isinstance(rprops.get("addressPrefix"), str):
+                        subnet_cidrs.append(rprops["addressPrefix"])
+                    elif isinstance(rprops.get("addressPrefixes"), list):
+                        subnet_cidrs.extend(str(p) for p in rprops["addressPrefixes"] if isinstance(p, str))
+                    for ip_cfg in rprops.get("ipConfigurations") or []:
+                        if isinstance(ip_cfg, dict) and isinstance(ip_cfg.get("properties"), dict):
+                            occ_ip = ip_cfg["properties"].get("privateIPAddress")
+                            if isinstance(occ_ip, str) and occ_ip:
+                                occupied_ips.add(occ_ip)
+                dep_states.append({
+                    "name": ref_id.rsplit("/", 1)[-1],
+                    "resourceType": ref_type,
+                    "status": "present",
+                    "provisioningState": rprov,
+                })
+            except ArmHttpError as r_exc:
+                dep_states.append({
+                    "name": ref_id.rsplit("/", 1)[-1],
+                    "resourceType": ref_type,
+                    "status": "missing" if r_exc.status == 404 else f"http-{r_exc.status}",
+                })
+            except Exception:
+                continue
+
+        target_desc = (
+            f"대상 존재(provisioningState={prov_state}{f', operationalState={op_state}' if op_state else ''})"
+            if target_status == "present"
+            else ("대상 미생성(부재 확인)" if target_status == "missing" else f"대상 조회 상태={target_status}")
+        )
+        summary_parts = [
+            target_desc,
+            f"선행 완료 {len(applied_ids)}개",
+        ]
+        if dep_states:
+            dep_brief = ", ".join(f"{d['name']}({d.get('provisioningState') or d['status']})" for d in dep_states[:3])
+            summary_parts.append(f"참조 상태: {dep_brief}")
+        if err_summary:
+            summary_parts.append(f"세부 상태: {err_summary}")
+
+        return {
+            "probedAt": utc_now(),
+            "targetResourceId": res_id,
+            "targetStatus": target_status,
+            "provisioningState": prov_state,
+            "operationalState": op_state,
+            "errorSummary": err_summary,
+            "subresourceErrors": sub_errors,
+            "dependencyStates": dep_states,
+            "dependencyInProgress": dep_in_progress,
+            "subnetCidrs": list(dict.fromkeys(subnet_cidrs)),
+            "occupiedIps": sorted(occupied_ips),
+            "appliedCount": len(applied_ids),
+            "summary": " · ".join(summary_parts),
+            **({"targetLiveBody": target_live_body} if target_live_body is not None else {}),
+        }
+
     def analyze(self, payload: JsonObject) -> JsonObject:
         """Pre-UI AI Agent resource analysis, option synthesis, and initial plan generation."""
-        keys(payload, {"runId", "resourceIds", "intent", "clonePrefix"}, "bundle analyze")
+        keys(payload, {"runId", "resourceIds", "intent", "clonePrefix", "failureContext", "forceReplan"}, "bundle analyze")
         self.console.guard_scope()
         run_id = payload.get("runId")
         resources = payload.get("resourceIds")
         intent = payload.get("intent", "restore")
         raw_prefix = payload.get("clonePrefix", "copy")
+        force_replan = bool(payload.get("forceReplan", False))
+        failure_ctx, owned_recovery_targets = self._load_failure_context(payload.get("failureContext"))
         if (
             not isinstance(run_id, str)
             or not run_id
@@ -701,9 +886,33 @@ class BundleConsole:
         }
 
         is_clone = intent == "clone"
+        if is_clone and failure_ctx and isinstance(failure_ctx.get("suggestedClonePrefix"), str) and not payload.get("clonePrefix"):
+            raw_prefix = str(failure_ctx["suggestedClonePrefix"])
         clone_prefix = (raw_prefix or "copy").strip().lower() if is_clone else ""
         if is_clone and not re.fullmatch(r"[a-z][a-z0-9-]{1,19}", clone_prefix):
             clone_prefix = "copy"
+        if is_clone:
+            # Proactively probe live Azure so default clone prefix never collides with an unrelated existing resource
+            for attempt_idx in range(5):
+                cand_prefix = clone_prefix if attempt_idx == 0 else f"{clone_prefix[:17]}{attempt_idx + 1}"
+                collision = False
+                for root_rid in resources:
+                    r_obj = self.config.read_resource(root_rid)
+                    cand_name = f"{cand_prefix}-{r_obj.id.rsplit('/', 1)[-1]}"[:63]
+                    cand_id = f"{r_obj.id.rsplit('/', 1)[0]}/{cand_name}"
+                    if cand_id.lower() in owned_recovery_targets:
+                        continue
+                    try:
+                        cand_res = self.config.resource(cand_id)
+                        cand_obs = self.console.observe(cand_res, self.console._effective_api(cand_res.type))
+                        if cand_obs.get("status") == "present":
+                            collision = True
+                            break
+                    except Exception:
+                        continue
+                if not collision:
+                    clone_prefix = cand_prefix
+                    break
 
         targets_data: JsonObject | None = None
         subnet_cidrs_by_id: dict[str, list[str]] = {}
@@ -823,6 +1032,8 @@ class BundleConsole:
                 "deferredPortal": auto_deferred,
                 **({"clonePrefix": clone_prefix, "backendPoolMode": "placeholder"} if is_clone else {}),
                 **({"immutableConflict": "keep-current"} if resolved_mode == "update" else {}),
+                **({"failureContext": payload["failureContext"]} if payload.get("failureContext") else {}),
+                **({"forceReplan": True} if force_replan else {}),
             }
             try:
                 initial_plan = self.prepare(review_payload, _task_name="analyze_target_and_plan")
@@ -856,6 +1067,8 @@ class BundleConsole:
                 external_references=list(definition.get("externalReferences") or []),
                 task_name="analyze_target_and_plan",
                 bodies_by_source=bodies_by_source,
+                failure_context=failure_ctx,
+                force_replan=force_replan,
             )
 
         return {
@@ -881,11 +1094,13 @@ class BundleConsole:
                        "acknowledgeExternal", "clonePrefix", "targetSubscriptionId", "targetResourceGroup",
                        "excludedRelated", "overrides", "immutableConflict",
                        "referenceBindings", "targetLocation", "backendPoolMode", "placeholderIps",
-                       "deferredPortal"},
+                       "deferredPortal", "failureContext", "forceReplan"},
              "bundle review")
         self.console.guard_scope()
         if not self.config.restore_enabled:
             raise BackupError("Restore is disabled")
+        failure_ctx, owned_recovery_targets = self._load_failure_context(payload.get("failureContext"))
+        force_replan = bool(payload.get("forceReplan", False))
         run_id = payload.get("runId")
         resources = payload.get("resourceIds")
         mode = payload.get("mode")
@@ -1056,14 +1271,30 @@ class BundleConsole:
                 raise BackupError(f"{node['name']}: bundle source lacks approved LAB workload ownership")
             learned_apis = active_learned_api_versions()
             configured_api = self.config.api_version(resource.type)
-            api = str(node["captureApiVersion"] or "")
-            if resource.type in learned_apis and api != configured_api:
+            capture_api = str(node["captureApiVersion"] or "")
+            proc_engine = self.console.agent_orchestrator.procedure_engine
+            resolved_proc_api, proc_api_adjs = proc_engine.resolve_api_version(
+                resource_type=resource.type,
+                capture_api=capture_api,
+                configured_api=configured_api,
+                explicit_api_configured=resource.type in self.config.capture.api_versions,
+                api_resolver=self.console.api_resolver,
+                subscription_id=resource.subscription,
+            )
+            procedure_api_override = ""
+            api = capture_api
+            if proc_api_adjs and resolved_proc_api != capture_api:
+                adjustments.extend(proc_api_adjs)
+                api = resolved_proc_api
+                procedure_api_override = resolved_proc_api
+            elif resource.type in learned_apis and api != configured_api:
                 adjustments.append({
                     "path": "apiVersion",
                     "change": "overridden",
-                    "reason": f"에이전트 진화 메모리에 따라 API 버전을 {api} → {configured_api}(으)로 자동 업그레이드합니다.",
+                    "reason": f"진화 절차·메모리에 따라 API 버전을 {api} → {configured_api}(으)로 자동 전환합니다.",
                 })
                 api = configured_api
+                procedure_api_override = configured_api
             elif api != configured_api:
                 if (
                     resource.type in self.config.capture.api_versions
@@ -1076,17 +1307,28 @@ class BundleConsole:
                     and observed["metadataTags"].get("armbackupWorkload") != "true"):
                 raise BackupError("Current bundle target is no longer an approved workload")
             is_root = resource_id.lower() in root_ids
+            resumed_clone_target = False
             if mode == "clone":
-                if observed["status"] != "missing":
+                if observed["status"] == "present" and resource.id.lower() in owned_recovery_targets:
+                    resumed_clone_target = True
+                    adjustments.append({
+                        "path": "id",
+                        "change": "kept-current",
+                        "reason": "직전 복제 실행에서 이미 생성된 리소스 상태를 실시간 확인하여 재생성 충돌 없이 이어서 보정·검증합니다.",
+                    })
+                elif observed["status"] != "missing":
                     raise BackupError(f"{node['name']}: create-only target exists or is unconfirmed")
             elif is_root:
-                if mode == "create" and observed["status"] != "missing":
+                if mode == "create" and observed["status"] != "missing" and resource.id.lower() not in owned_recovery_targets:
                     raise BackupError(f"{node['name']}: create-only target exists or is unconfirmed")
                 if mode == "update" and observed["status"] != "present":
                     raise BackupError(f"{node['name']}: update-only target is missing or unconfirmed")
             elif observed["status"] not in {"present", "missing"}:
                 raise BackupError(f"{node['name']}: companion target state is unconfirmed")
-            action_mode = "clone" if mode == "clone" else ("update" if observed["status"] == "present" else "create")
+            action_mode = (
+                "update" if resumed_clone_target
+                else ("clone" if mode == "clone" else ("update" if observed["status"] == "present" else "create"))
+            )
             if mode != "clone" and action_mode == "create" and isinstance(body, dict):
                 if resource.type == PIP and any(d["kind"] == "dns-label" for d in owner_deferred):
                     dns_cfg = body.get("properties", {}).get("dnsSettings")
@@ -1364,17 +1606,64 @@ class BundleConsole:
                     raise BackupError(f"{node['name']}: {destructive_message(resource.type, lost)}")
                 if lost:
                     adjustments += preserve_in_use_children(resource.type, body, live, lost)
-            actions.append({"resourceId": resource.id, "sourceResourceId": resource_id, "resourceType": resource.type,
-                            "apiVersion": api, "sourceCaptureApiVersion": node["captureApiVersion"],
-                            "name": resource.id.rsplit("/", 1)[1], "body": body,
-                            "adjustments": adjustments, "warnings": warnings,
-                            "expectedFingerprint": observed.get("fingerprint"),
-                            "expectedConfigurationFingerprint": (
-                                digest(encode_json(configuration_body(observed["raw"], resource.type)))
-                                if observed["status"] == "present" else None),
-                            "wasPresent": observed["status"] == "present",
-                            "snapshotSha256": digest(encode_json(next(item for item in source["envelopes"]
-                                                                     if item["resourceId"].lower() == resource_id.lower())))})
+
+            # Apply declarative Markdown Runbook options, schema migrations, stripPaths, customOverrides & immutablePaths
+            proc_spec = self.console.procedure_store.get_procedure(resource.type)
+            live_projected = restore_body(observed["raw"], resource.type) if observed["status"] == "present" else None
+            if isinstance(body, dict):
+                deferred_dyn_targets = {
+                    str(d.get("target") or "").lower()
+                    for d in owner_deferred
+                    if d.get("kind") == "dynamic-option" and d.get("target")
+                }
+                if deferred_dyn_targets:
+                    adjustments.extend(
+                        proc_engine.apply_deferred_runbook_options(
+                            resource_type=resource.type,
+                            body=body,
+                            mode=action_mode,
+                            live_body=live_projected,
+                            deferred_targets=deferred_dyn_targets,
+                        )
+                    )
+                user_ov_paths = {
+                    str(c.get("path") or "")
+                    for c in (changes.get(resource_id.lower()) or [])
+                    if isinstance(c, dict) and c.get("path")
+                }
+                proc_adjs, proc_warns = proc_engine.apply_projection_and_migrations(
+                    resource_type=resource.type,
+                    body=body,
+                    mode=action_mode,
+                    capture_api=capture_api,
+                    target_api=api,
+                    live_body=live_projected,
+                    immutable_policy=policy,
+                    user_overridden_paths=user_ov_paths,
+                )
+                adjustments.extend(proc_adjs)
+                warnings.extend(proc_warns)
+
+            proc_stab = float(proc_spec.get("execution", {}).get("stabilizationDelaySeconds") or 0)
+            action_entry: JsonObject = {
+                "resourceId": resource.id, "sourceResourceId": resource_id, "resourceType": resource.type,
+                "apiVersion": api, "sourceCaptureApiVersion": node["captureApiVersion"],
+                "procedureRevision": int(proc_spec.get("revision") or 1),
+                "name": resource.id.rsplit("/", 1)[1], "body": body,
+                "adjustments": adjustments, "warnings": warnings,
+                "expectedFingerprint": observed.get("fingerprint"),
+                "expectedConfigurationFingerprint": (
+                    digest(encode_json(configuration_body(observed["raw"], resource.type)))
+                    if observed["status"] == "present" else None),
+                "wasPresent": observed["status"] == "present",
+                "snapshotSha256": digest(encode_json(next(item for item in source["envelopes"]
+                                                         if item["resourceId"].lower() == resource_id.lower()))),
+            }
+            if procedure_api_override:
+                action_entry["procedureApiOverride"] = procedure_api_override
+            if proc_stab > 0:
+                action_entry["stabilizationDelaySeconds"] = proc_stab
+            actions.append(action_entry)
         allowed_sub = target["subscriptionId"] if target else None
         if mode == "clone":
             external_edges = clone_external_edges
@@ -1474,7 +1763,22 @@ class BundleConsole:
             raise BackupError("Explicitly acknowledge shared/address dependencies; they are not restored")
         all_warnings = [w for act in actions for w in act.get("warnings", [])]
         for act in actions:
-            act["operation"] = "clone" if mode == "clone" else ("update" if act.get("wasPresent") else "create")
+            act["operation"] = "clone" if (mode == "clone" and not act.get("wasPresent")) else ("update" if act.get("wasPresent") else "create")
+        cross_boundary = bool(
+            (target and target["subscriptionId"].lower() != self.config.subscription.lower())
+            or (isinstance(target_location, str) and target_location.strip())
+        )
+        bp_key, _ = compute_blueprint_key(
+            mode=mode,
+            resource_types=[str(a.get("resourceType") or "") for a in actions],
+            cross_boundary=cross_boundary,
+        )
+        stored_bp, _ = self.console.agent_orchestrator.plan_store.load_blueprint(bp_key)
+        bp_applied = self.console.agent_orchestrator.plan_store.apply_blueprint_to_actions(stored_bp, actions)
+        if bp_applied:
+            for act in actions:
+                if any(a.get("path") == "apiVersion" for a in (act.get("adjustments") or [])):
+                    act["blueprintApiOverride"] = act["apiVersion"]
         bodies_by_source = {
             str(act.get("sourceResourceId") or act["resourceId"]).lower(): act["body"]
             for act in actions
@@ -1487,6 +1791,10 @@ class BundleConsole:
             external_references=external,
             task_name=_task_name,
             bodies_by_source=bodies_by_source,
+            target_scope=target_scope or self.config.scope,
+            cross_boundary=cross_boundary,
+            failure_context=failure_ctx,
+            force_replan=force_replan,
         )
         identifier = str(uuid.uuid4())
         plan: JsonObject = {
@@ -1638,7 +1946,14 @@ class BundleConsole:
             )
         )
         pending_memories: list[JsonObject] = []
+        pending_procedure_patches: list[JsonObject] = []
         dynamic_omitted_or_kept: list[JsonObject] = []
+        job_started_at = utc_now()
+        flight_recorder = ArmFlightRecorder(
+            job_id=str(job.get("id") or identifier),
+            plan_id=identifier,
+            mode=op_mode,
+        )
         steps: list[JsonObject] = [
             {
                 "resourceId": action["resourceId"],
@@ -1658,7 +1973,7 @@ class BundleConsole:
                     "agent": deepcopy(agent_state),
                 })
 
-        with self.console.archive.guard("capture"):
+        with self.console.archive.guard("capture"), instrument_console_arm(self.console, flight_recorder):
             self.console.guard_scope()
             if target_scope:
                 target = plan["target"]
@@ -1669,12 +1984,17 @@ class BundleConsole:
                     str(action["resourceType"]),
                     str(action.get("sourceCaptureApiVersion") or ""),
                 )
-                if action["apiVersion"] != expected_api:
+                if (
+                    action["apiVersion"] != expected_api
+                    and action.get("blueprintApiOverride") != action["apiVersion"]
+                    and action.get("procedureApiOverride") != action["apiVersion"]
+                ):
                     raise BackupError("Bundle API configuration changed after review")
             claim = f"console/bundle-claims/{identifier}.json"
             if self.console.archive.names(claim):
                 raise BackupError("This bundle plan was already submitted; inspect its result")
             self.console.archive.put(claim, encode_json({"operationId": job["id"], "claimedAt": utc_now()}))
+            flight_recorder.set_context(phase="safety-backup", step=0)
             _sync_agent_job(
                 phase="safety-backup",
                 operationMode=op_mode,
@@ -1723,8 +2043,15 @@ class BundleConsole:
                     return None
                 return restore_body(obs["raw"], res_obj.type)
 
+            current_step_idx = 0
+            current_action: JsonObject | None = None
+            last_live_sit: JsonObject | None = None
             try:
                 for idx, action in enumerate(plan["actions"]):
+                    current_step_idx = idx + 1
+                    current_action = action
+                    last_live_sit = None
+                    flight_recorder.set_context(phase="preflight", step=idx + 1)
                     self.console.guard_scope()
                     self.console.archive.assert_lock()
                     if deadline <= datetime.now(UTC):
@@ -1733,11 +2060,10 @@ class BundleConsole:
                     observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
                     parent = arm_identity(resource.id)[2]
                     parent_applied = parent is not None and parent.lower() in {item_id.lower() for item_id in applied}
-                    expect_present = plan.get("operationMode") != "clone" and bool(action.get("wasPresent"))
+                    expect_present = bool(action.get("wasPresent"))
                     if not expect_present and observed["status"] != "missing":
                         expected = created_by_parent.get(resource.id.lower())
-                        if (resource.type != LB_POOL or not parent_applied or expected is None
-                                or observed.get("fingerprint") != expected):
+                        if not parent_applied or expected is None or observed.get("fingerprint") != expected:
                             raise BackupError("A create-only bundle target appeared before write")
                     if expect_present:
                         if observed["status"] != "present":
@@ -1756,7 +2082,7 @@ class BundleConsole:
                                         status="Succeeded", planId=identifier, safetyRunId=safety_id)
                             events.flush()
 
-                    action_exec_mode = "clone" if op_mode == "clone" else ("update" if expect_present else "create")
+                    action_exec_mode = "clone" if (op_mode == "clone" and not expect_present) else ("update" if expect_present else "create")
                     agent_steps = agent_state.get("steps") or []
                     agent_step = agent_steps[idx] if idx < len(agent_steps) and isinstance(agent_steps[idx], dict) else None
                     step_started = time.monotonic()
@@ -1776,32 +2102,64 @@ class BundleConsole:
                                 planId=identifier, safetyRunId=safety_id)
                     events.flush()
 
+                    step_proc_exec = self.console.procedure_store.get_procedure(resource.type).get("execution", {})
+                    poll_max = int(step_proc_exec.get("pollMaxAttempts") or 480)
+                    poll_interval = float(step_proc_exec.get("pollIntervalSeconds") or 5.0)
+                    stab_delay = action.get("stabilizationDelaySeconds", step_proc_exec.get("stabilizationDelaySeconds", 0))
+                    if isinstance(stab_delay, (int, float)) and stab_delay > 0:
+                        time.sleep(min(float(stab_delay), 1.0))
+
                     attempt = 0
                     while True:
                         if agent_step is not None:
                             agent_step["attempts"] = attempt + 1
+                        from_async_prov_failure = False
                         try:
+                            flight_recorder.set_context(phase="apply", step=idx + 1)
                             body = restore_body(action["body"], resource.type)
                             self.console.arm.request("PUT", resource.id, action["apiVersion"], body)
+                            flight_recorder.set_context(phase="lro-poll", step=idx + 1)
                             current = None
-                            for _ in range(480):
+                            for _ in range(poll_max):
                                 observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
                                 if observed["status"] == "missing":
-                                    time.sleep(5)
+                                    time.sleep(poll_interval)
                                     continue
                                 if observed["status"] != "present":
                                     raise BackupError("Applied bundle state is unconfirmed; inspect current state")
                                 current = observed["raw"]
                                 state = current.get("properties", {}).get("provisioningState", "Succeeded")
                                 if state in {"Failed", "Canceled"}:
-                                    raise BackupError("Bundle resource provisioning failed; no rollback assumed")
+                                    from_async_prov_failure = True
+                                    err_obj = current.get("properties", {}).get("error") if isinstance(current.get("properties"), dict) else None
+                                    p_code = str(err_obj.get("code") or f"Provisioning{state}") if isinstance(err_obj, dict) else f"Provisioning{state}"
+                                    p_target = str(err_obj.get("target") or "") if isinstance(err_obj, dict) else ""
+                                    p_msg = str(err_obj.get("message") or "") if isinstance(err_obj, dict) else ""
+                                    raise ArmHttpError(
+                                        409 if state == "Canceled" else 400,
+                                        p_code,
+                                        target=p_target,
+                                        method="PUT",
+                                        error_message=p_msg,
+                                        api_version=str(action["apiVersion"]),
+                                        request_path=resource.id,
+                                    )
                                 if state == "Succeeded":
                                     break
-                                time.sleep(5)
+                                time.sleep(poll_interval)
                             else:
                                 raise BackupError("Bundle resource provisioning timeout; inspect actual state")
                             break
                         except ArmHttpError as exc:
+                            flight_recorder.set_context(phase="live-probe", step=idx + 1)
+                            last_live_sit = self._probe_live_situation(
+                                action=action,
+                                target_scope=target_scope,
+                                applied_ids=applied,
+                                shared_dependencies=list(plan.get("sharedDependencies") or []),
+                            )
+                            compact_sit = {k: v for k, v in last_live_sit.items() if k != "targetLiveBody"}
+                            _sync_agent_job(liveSituation=compact_sit)
                             revised = orchestrator.adapt_step_on_error(
                                 agent_state=agent_state,
                                 step_index=idx + 1,
@@ -1812,11 +2170,19 @@ class BundleConsole:
                                 subscription_id=resource.subscription,
                                 mode=action_exec_mode,
                                 live_body_fn=_live_body_lookup,
+                                live_situation=last_live_sit,
                                 omitted_or_kept=dynamic_omitted_or_kept,
                                 pending_memories=pending_memories,
+                                pending_procedure_patches=pending_procedure_patches,
+                                flight_recorder=flight_recorder,
+                                job_id=str(job.get("id") or ""),
                             )
                             if revised:
                                 attempt += 1
+                                if last_live_sit.get("targetStatus") == "present":
+                                    expect_present = True
+                                    if op_mode != "clone":
+                                        action_exec_mode = "update"
                                 steps[idx]["revised"] = True
                                 _sync_agent_job(phase="adapting-plan")
                                 events.emit(
@@ -1834,6 +2200,8 @@ class BundleConsole:
                                 agent_step["status"] = "failed"
                                 agent_step["durationMs"] = int((time.monotonic() - step_started) * 1000)
                             _sync_agent_job()
+                            if from_async_prov_failure:
+                                raise BackupError("Bundle resource provisioning failed; no rollback assumed") from exc
                             raise
                         except Exception:
                             steps[idx]["status"] = "failed"
@@ -1862,8 +2230,8 @@ class BundleConsole:
                     )
                     if not expect_present:
                         for child_action in plan["actions"]:
-                            if (child_action["resourceType"] == LB_POOL
-                                    and arm_identity(child_action["resourceId"])[2] == resource.id):
+                            c_parent = arm_identity(child_action["resourceId"])[2]
+                            if c_parent is not None and c_parent.lower() == resource.id.lower():
                                 child = self.console.observe(self.config.resource(child_action["resourceId"], target_scope),
                                                              child_action["apiVersion"], target_scope=target_scope)
                                 if child["status"] == "present":
@@ -1873,6 +2241,9 @@ class BundleConsole:
                     events.flush()
 
                 for idx, action in enumerate(plan["actions"]):
+                    current_step_idx = idx + 1
+                    current_action = action
+                    flight_recorder.set_context(phase="post-verify", step=idx + 1)
                     resource = self.config.resource(action["resourceId"], target_scope)
                     steps[idx]["status"] = "verifying"
                     agent_steps = agent_state.get("steps") or []
@@ -1898,6 +2269,33 @@ class BundleConsole:
                             for item in comparison["diffs"]
                         )
                     )
+                    reapply_allowed = bool(
+                        self.console.procedure_store.get_procedure(resource.type)
+                        .get("execution", {})
+                        .get("reapplyOnPostVerifyDrift", True)
+                    )
+                    if comparison["status"] != "same" and not only_newer_api_defaults and reapply_allowed:
+                        # Attempt one corrective re-apply when initial creation ignored mutable sub-properties
+                        try:
+                            re_body = restore_body(action["body"], resource.type)
+                            self.console.arm.request("PUT", resource.id, action["apiVersion"], re_body)
+                            observed_re = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
+                            comparison_re = compare(
+                                {"raw": {**action["body"], "id": resource.id}, "captureApiVersion": action["apiVersion"]},
+                                observed_re, resource.type, complete=True,
+                            )
+                            if comparison_re["status"] == "same":
+                                observed = observed_re
+                                comparison = comparison_re
+                                agent_state.setdefault("timeline", []).append({
+                                    "at": utc_now(),
+                                    "phase": "verification-repaired",
+                                    "step": idx + 1,
+                                    "title": f"사후 검증 차이 자동 재적용 완료 · {action['name']}",
+                                    "detail": "초기 생성 직후 미반영된 속성을 확인하여 추가 PUT으로 형상을 일치시켰습니다.",
+                                })
+                        except Exception:
+                            pass
                     if only_newer_api_defaults:
                         for diff_item in comparison["diffs"]:
                             dynamic_omitted_or_kept.append({
@@ -1925,15 +2323,69 @@ class BundleConsole:
                     _sync_agent_job(verifiedResources=list(verified))
                     events.emit("bundle_resource_verified", resource_id=resource.id, status="Succeeded",
                                 planId=identifier, safetyRunId=safety_id)
-            except Exception:
+            except Exception as run_exc:
+                if current_action is not None and last_live_sit is None:
+                    try:
+                        last_live_sit = self._probe_live_situation(
+                            action=current_action,
+                            target_scope=target_scope,
+                            applied_ids=applied,
+                            shared_dependencies=list(plan.get("sharedDependencies") or []),
+                        )
+                    except Exception:
+                        last_live_sit = None
+                replan_proposal = orchestrator.build_failure_recovery_proposal(
+                    agent_state=agent_state,
+                    plan=plan,
+                    failed_step_index=current_step_idx or 1,
+                    failed_action=current_action,
+                    exc=run_exc,
+                    live_situation=last_live_sit,
+                    applied_resources=applied,
+                    write_attempted=bool(job.get("writeAttempted")),
+                )
+                replan_proposal["failedJobId"] = str(job.get("id") or "")
+                failure_lesson: JsonObject = {
+                    "resourceType": str((current_action or {}).get("resourceType") or "").lower(),
+                    "errorCode": str(replan_proposal.get("errorCode") or ""),
+                    "httpStatus": int(replan_proposal.get("httpStatus") or 0),
+                    "liveSummary": str(replan_proposal.get("liveSummary") or ""),
+                    "resolution": str(replan_proposal.get("operatorGuidance") or ""),
+                }
                 orchestrator.finalize_execution(
                     agent_state=agent_state,
                     mode=op_mode,
                     run_id=safety_id,
                     succeeded=False,
                     pending_memories=pending_memories,
+                    pending_procedure_patches=pending_procedure_patches,
+                    job_id=str(job.get("id") or ""),
+                    failure_lesson=failure_lesson,
                 )
-                _sync_agent_job()
+                failed_feedback = self.console.feedback_store.persist_execution(
+                    recorder=flight_recorder,
+                    status="Failed",
+                    started_at=job_started_at,
+                    safety_run_id=safety_id,
+                    procedures_used=list(agent_state.get("proceduresUsed") or []),
+                    steps_summary=deepcopy(steps),
+                    llm_invoked=bool(agent_state.get("llmInvoked", False)),
+                    llm_trigger_reasons=list(agent_state.get("llmTriggerReasons") or []),
+                    promoted_procedures=[],
+                    final_error=str(run_exc),
+                )
+                replan_proposal["feedbackManifestBlob"] = failed_feedback["manifestBlob"]
+                replan_proposal["apiCallCount"] = failed_feedback["apiCallCount"]
+                compact_final_sit = (
+                    {k: v for k, v in last_live_sit.items() if k != "targetLiveBody"}
+                    if isinstance(last_live_sit, dict)
+                    else None
+                )
+                _sync_agent_job(
+                    replanProposal=replan_proposal,
+                    feedback=failed_feedback,
+                    **({"liveSituation": compact_final_sit} if compact_final_sit else {}),
+                )
                 raise
 
             orchestrator.finalize_execution(
@@ -1942,8 +2394,21 @@ class BundleConsole:
                 run_id=safety_id,
                 succeeded=True,
                 pending_memories=pending_memories,
+                pending_procedure_patches=pending_procedure_patches,
+                job_id=str(job.get("id") or ""),
             )
-            _sync_agent_job()
+            feedback_meta = self.console.feedback_store.persist_execution(
+                recorder=flight_recorder,
+                status="Succeeded",
+                started_at=job_started_at,
+                safety_run_id=safety_id,
+                procedures_used=list(agent_state.get("proceduresUsed") or []),
+                steps_summary=deepcopy(steps),
+                llm_invoked=bool(agent_state.get("llmInvoked", False)),
+                llm_trigger_reasons=list(agent_state.get("llmTriggerReasons") or []),
+                promoted_procedures=list(agent_state.get("promotedProcedures") or []),
+            )
+            _sync_agent_job(feedback=feedback_meta)
             events.flush()
             events.emit("bundle_restore_completed", status="Succeeded", resource_id=self.config.scope,
                         resources=len(applied), safetyRunId=safety_id, planId=identifier)
@@ -1981,6 +2446,7 @@ class BundleConsole:
                 "omittedOrKept": omitted_or_kept,
                 "portalTodos": list(plan.get("portalTodos", [])),
                 "agent": deepcopy(agent_state),
+                "feedback": feedback_meta,
                 "verifiedAt": utc_now(), "sharedResourcesWriteAttempted": False}
 
 

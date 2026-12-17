@@ -402,7 +402,7 @@ class InternalDataRetention:
             else:
                 candidates["orphanMetadata"].append(entry)
 
-        # 7. console/agent-memory/*
+        # 7. console/agent-memory/* and console/agent-plans/*
         mem_max = int(internal_policy["agentMemoryMaxCount"])
         mem_entries = [
             entry for name, entry in by_name.items()
@@ -414,6 +414,32 @@ class InternalDataRetention:
                 kept_counts["agentMemory"] += 1
             else:
                 candidates["agentMemory"].append(entry)
+
+        # Keep latest generation per blueprint + up to mem_max recent plan cache snapshots
+        plan_cache_entries = [
+            entry for name, entry in by_name.items()
+            if name.startswith("console/agent-plans/cache/") and name.endswith(".json")
+        ]
+        plan_cache_entries.sort(key=lambda item: str(item.get("lastModified") or ""), reverse=True)
+        for idx, entry in enumerate(plan_cache_entries):
+            if idx < mem_max:
+                kept_counts["agentMemory"] += 1
+            else:
+                candidates["agentMemory"].append(entry)
+
+        bp_groups: dict[str, list[JsonObject]] = {}
+        for name, entry in by_name.items():
+            if name.startswith("console/agent-plans/blueprints/") and name.endswith(".json"):
+                parts = name.split("/")
+                bkey = parts[3] if len(parts) >= 5 else name
+                bp_groups.setdefault(bkey, []).append(entry)
+        for group_items in bp_groups.values():
+            group_items.sort(key=lambda item: str(item.get("name") or ""), reverse=True)
+            for idx, entry in enumerate(group_items):
+                if idx < 5:
+                    kept_counts["agentMemory"] += 1
+                else:
+                    candidates["agentMemory"].append(entry)
 
         categories: list[JsonObject] = []
         all_to_delete: list[JsonObject] = []

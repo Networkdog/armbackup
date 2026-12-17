@@ -58,12 +58,22 @@ class ArmHttpError(BackupError):
         supported_api_versions: tuple[str, ...] = (),
         sub_codes: tuple[str, ...] = (),
         method: str = "",
+        error_message: str = "",
+        details: tuple[JsonObject, ...] = (),
+        correlation_id: str = "",
+        api_version: str = "",
+        request_path: str = "",
     ) -> None:
         self.status, self.code = status, code
         self.target = target
         self.supported_api_versions = supported_api_versions
         self.sub_codes = sub_codes
         self.method = method
+        self.error_message = error_message[:600] if isinstance(error_message, str) else ""
+        self.details = details
+        self.correlation_id = correlation_id[:128] if isinstance(correlation_id, str) else ""
+        self.api_version = api_version[:64] if isinstance(api_version, str) else ""
+        self.request_path = request_path[:512] if isinstance(request_path, str) else ""
         super().__init__(f"ARM HTTP {status}: {code}")
 
 
@@ -143,7 +153,7 @@ MANAGED_DELETE_RE = re.compile(
     r"^(?:runs/[^\0\\]+"
     r"|catalog/v2/(?:head\.json|months/\d{4}-\d{2}\.json\.gz)"
     r"|console/(?:views/(?:heads|status|objects|complete)|plans|bundle-plans|claims|bundle-claims"
-    r"|jobs|schedule-runs|policies|schedule-settings|labels|agent-memory|migrations|pins)/[^\0\\]+)$"
+    r"|jobs|schedule-runs|policies|schedule-settings|labels|agent-memory|agent-plans|feedback|migrations|pins)/[^\0\\]+)$"
 )
 
 

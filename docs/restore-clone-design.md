@@ -3,7 +3,7 @@
 > 범위: Azure 제어 평면(Control Plane) 형상 백업·복원·복제의 공통 의미 규칙, 리소스 종류별 고유 제약, Microsoft Foundry Agent 기반 적응형 실행·자가 진화 메모리 아키텍처, 오류 예방 중심 사용자 인터페이스 계약.
 > 현재 공식 지원(루트 17종 + 동반·하위 리소스): **Application Gateway**, **Load Balancer**, **Azure Firewall**, **Firewall Policy**, **Virtual Network**, **Network Security Group**, **Route Table**, **NAT Gateway**, **Private DNS Zone**, **Front Door**, **Virtual Machine**, **Virtual Machine Scale Set**, **App Service**, **Container App**, **AKS Cluster**, **Key Vault**, **Storage Account** 및 동반·하위 리소스(`Public IP`, `Backend Pool`, `WAF Policy`, `Rule Collection Group`, `Virtual Network Link`, `Network Interface`, `Managed Disk`, `VM/VMSS Extension`, `App Service Plan`, `User-Assigned Identity`, `Container Apps Environment`, `Subnet`, `AFD Endpoint/OriginGroup/Origin/Route/RuleSet/Rule/SecurityPolicy`).
 
-**한 줄 요약** — ARM 원본 응답(raw JSON)을 그대로 다시 `PUT`하지 않고, **① 리소스 종속·노출 관계 6분류**, **② 상태 의존·생성 후 불변 속성 5등급**, **③ 복제 고유 충돌·바인딩 규칙**, **④ Microsoft Foundry Agent 기반 리소스별 동적 계획·단계별 피드백 실시간 보정·Blob 자가 진화 메모리(`console/agent-memory/`)**를 결합해 리소스 상태와 향후 Azure API 업데이트에도 끊김 없이 적응한다.
+**한 줄 요약** — ARM 원본 응답(raw JSON)을 그대로 다시 `PUT`하지 않고, **① 코드와 완전히 분리된 Markdown + 구조화 블록(`armbackup-procedure`) 절차 Runbook(`src/armbackup/procedures/*.md` Seed + `console/procedures/` Storage 오버레이)**, **② 상시 API Version-Aware 범용 절차 인터프리터(평상시 LLM 호출 0회)**, **③ 전 구간 작업·ARM API 호출 트레이스를 기록하는 Flight Recorder(`console/feedback/`)**, **④ 미지의 실패·신규 API 비호환 발생 시에만 개입해 검증 후 절차 문서를 자동 진화시키는 AI 에이전트(Foundry Agent + Learn MCP)** 의 4계층 아키텍처로 리소스 상태와 향후 Azure API 업데이트에 코드 수정 없이 적응한다.
 
 ---
 
@@ -257,22 +257,34 @@ flowchart LR
 | `현재 재확인 · 계획 검토` | 버튼 클릭 | `POST /api/bundle/review` 호출 → 서버 사전 검증 및 일회성 계획·승인 SHA·`portalTodos` 생성 | 실행 중 버튼 비활성, 완료 시 적용 순서·달라지는 값(`adjustments`·`warnings`·`portalTodos`) 렌더링 | ARM 상태 충돌·중복 이름·IP 충돌 시 한국어 사유 알림 및 입력값 보존 | `Enter`/`Space` 실행 |
 | `안전 백업 후 복원` / `복제 실행` | 버튼 클릭 (복원은 구독 ID 일치 + 동의 체크 후) | `POST /api/bundle-restore`(`202 Accepted`) 제출 → 서버 백그라운드 워커가 안전 백업·순차 `PUT`·사후 검증·상태 캐시 갱신을 단독 수행 | 메뉴 이동·브라우저 재접속 시에도 `GET /api/jobs`로 단계 진행률(`steps`) 이어받기; 완료 시 **Azure 포털 새 탭 바로가기 링크** 및 **포털 직접 설정 체크리스트(`portalTodos`)** 제공 | 실패 시 안전 백업 ID·부분 적용 목록 보존, 재승인 전 재실행 차단 | `Tab` 순서 준수 |
 
-### 7.4 LLM 모델·Azure API 변화 대응 에이전트 하네스 v2.0 (`agent_harness.py` · `foundry_agent.py`)
+### 7.4 선언적 절차 Runbook 분리 · Zero-LLM 실행 · Flight Recorder · 자가 진화 아키텍처 (`procedure_store.py` · `feedback_store.py` · `foundry_agent.py`)
 
-기반 LLM 모델 교체(GPT-4.x/5.x, `o`-시리즈 추론 모델, DeepSeek, Llama, Claude 등)나 Azure ARM API 스키마 변경(버전 폐기, 신규 고유 속성 추가, 읽기 전용·불변 속성 전환)이 발생해도 중단 없이 동작하도록 다층 방어 하네스를 적용한다:
+복원·복제 대상 리소스의 조합 복잡도, 실시간 Azure 상태 의존성, 장기 보관 백업의 API 버전 폐기(Deprecation) 문제를 코드 재배포 없이 해결하기 위해 **4계층 분리 아키텍처**를 적용한다:
 
-1. **구조화된 불변 시스템 지침 (`AGENT_SYSTEM_INSTRUCTIONS` + 지문 버전 동기화):**
-   - 5대 불변 원칙(입력 컨텍스트 내 ARM ID 그라운딩, 6대 관계 계층 위상 순서, 비프리뷰 GA API 및 M0~M3 가변성 원칙, `설정 중 입력` vs `완료 후 포털 설정` 이원화 옵션, 엄격 JSON 출력 계약)을 `instruction_fingerprint(model, instructions)`로 해시 관리한다.
-   - 배포 모델이나 지침이 바뀌면 Foundry Prompt Agent 신규 버전을 자동 발행하고, `/agents` 엔드포인트 미지원 또는 모델 호환 오류 시에는 동일 시스템 지침을 포함한 직접 모델 `/openai/v1/responses` 호출로 무중단 폴백한다.
-2. **모델 무관 출력 추출기 및 스키마 정규화기 (`extract_response_text`, `parse_model_json_object`, `normalize_*`):**
-   - `output_text`, 추론 분리형 `output[].content[]`, Chat Completions 응답 구조를 모두 수용하며, `<think>...</think>` / `<reasoning>` 블록 제거, 코드 펜스 역순 탐색, 문자열 이스케이프 인식 균형 `{...}` 스캐너로 JSON 객체를 복원한다.
-   - 모델별 키 표기 차이(`snake_case` / `camelCase`, `summary`/`strategy`, `steps`/`stepNotes`, `dynamic_options`/`additionalOptions` 등)를 표준 계약으로 정규화한다.
-3. **유한 자가 보정 루프 (`Observe → Reason → Validate → Self-Repair`, `run_agent_harness_loop`):**
-   - 결정론적 검증기(`validate_analysis_response`, `validate_step_diagnosis_response`)가 단계 번호, 대상 번들 내 실제 `resourceId` 존재 여부, 투영된 ARM 본문 내 안전한 가변 경로(`safe_override_path`, `path_exists_in_body`), 비프리뷰 GA API 형식(`YYYY-MM-DD`)을 매 턴 검증한다.
-   - 환각이나 스키마 불일치가 감지되면 구체적 검증 오류(`previousTurnValidationErrors`)를 다음 턴 입력에 주입해 최대 `ARMBACKUP_FOUNDRY_MAX_TURNS`(기본 `3`회) 내에서 자가 보정하며, 한도 초과 시 결정론적 적응형 제어 평면 엔진으로 안전하게 폴백한다.
-4. **동적 ARM 스키마 스캐너 (`scan_dynamic_arm_characteristics`) 및 자가 진화 메모리 결합:**
-   - 정적 카탈로그(`clone_hints`)에 아직 등록되지 않은 차세대 Azure API 속성이라도 외부 ARM 리소스 ID 참조, 고유 도메인·호스트명·FQDN, 관리형 리소스 그룹, Key Vault Secret URI, 정적 사설 IP 패턴을 본문에서 동적으로 탐지해 `discoveredOptions`(`dynopt:*`, 즉시 입력 및 `dynamic-option` 포털 유예 모두 지원)로 승격한다.
-   - 실행 중 `InvalidApiVersionParameter`, 읽기 전용 속성 거부, 생성 후 불변 속성 충돌이 발생하면 실시간 계획 수정(`adapt_step_on_error`)으로 복구하고, 해당 단계의 `PUT` + 사후 `GET` 검증이 완전히 성공한 경우에만 `console/agent-memory/`에 불변 학습 규칙을 축적한다.
+1. **코드와 분리된 Markdown + 구조화 블록 절차 문서 (`src/armbackup/procedures/*.md` & `console/procedures/`):**
+   - 개발 시점에 작성하는 초기 절차(Seed)는 리포지토리 내 `src/armbackup/procedures/<slug>.md`로 패키징되고, 운영 시점의 수정본 및 AI 진화본은 데이터베이스 없이 Azure Storage Blob `console/procedures/active/<slug>.md`(이전 개정본은 `console/procedures/history/<slug>/v000N-*.md`)에 영속 저장된다.
+   - 각 절차 문서는 운영자가 읽고 편집하는 한국어 운영 가이드 섹션과 기계가 결정론적으로 해석하는 ```` ```json armbackup-procedure ```` 블록, 그리고 `## 진화 이력 (Evolution Changelog)`으로 구성된다.
+   - **코드 변경 없이 절차 문서 수정만으로 제어되는 항목:**
+     - `apiPolicy`: `preferredApiVersion`, `deprecatedApiVersions`, 버전 간 스키마 변환 규칙(`apiMigrations`: `dropPaths`, `renamePaths`, `defaultValues`)
+     - `relations`: `exposure`, `containedTypes`, `exclusiveTypes`, `shareableTypes`, `sharedInfraTypes`, `subresourceProcedures`
+     - `projection`: 서버 전용 제거 경로(`stripPaths`), 생성 후 불변 경로(`immutablePaths`: 등급 `M1`/`M2`, `keepCurrentOnUpdate`), 모드별 기본값·변환(`defaultValues`, `customOverrides`)
+     - `options`: 조건부 사용자 맞춤 입력 및 포털 유예(`deferredStrategy`: `drop` / `keep-current` / `placeholder`, `portalGuide`) 정의
+     - `execution` & `knownRemediations`: 안정화 대기(`stabilizationDelaySeconds`), 폴링 주기·횟수, 사후 검증 드리프트 재적용 여부, 기지 ARM 오류 코드별 결정론적 즉시 복구 액션(`upgrade-to-latest-ga-api`, `reallocate-subnet-ip`, `keep-live-or-drop-target`, `drop-paths`, `set-field-value`, `wait-and-retry`)
+   - 운영자는 Storage Blob의 `.md` 파일을 직접 교체하거나 웹 콘솔 **`관리(#admin) › 복원·복제 절차 Runbook 관리`** 에서 문법·스키마 검증, 저장(즉시 반영), 버전 롤백, Seed 초기화를 수행할 수 있다.
+
+2. **평상시 Zero-LLM 결정론적 실행 및 상시 API Version-Aware 인터프리터:**
+   - 일반적인 복원·복제 분석(`POST /api/bundle/analyze`), 계획 확정(`POST /api/bundle/review`), 백그라운드 실행(`POST /api/bundle-restore`)은 **LLM을 일절 호출하지 않고(0 LLM Calls)** 활성 절차 Runbook과 실시간 프로바이더 API 메타데이터만으로 밀리초 단위에 수행한다(`engineMode: "procedure-runbook"`).
+   - 백업 당시 `captureApiVersion`이 현재 폐기되었거나 `preferredApiVersion`보다 구버전인 경우 `apiMigrations` 규칙을 적용해 최신 정식(GA) API 스키마로 자동 변환한다.
+   - 실행 중 기지(Known) 오류가 발생하면 절차 문서의 `knownRemediations` 매칭 규칙이 LLM 없이 즉시 복구한다.
+
+3. **고해상도 피드백 시스템 및 ARM API Flight Recorder (`feedback_store.py` · `http.py` · `console/feedback/`):**
+   - 복원·복제 실행 전 구간(안전 백업, 사전 상태 조회, `ARM PUT`, 비동기 LRO 폴링, 오류 시 실시간 상태 프로브, 사후 검증 `GET`)의 작업 원장(`executions/<YYYY>/<MM>/<jobId>/manifest.json`)과 모든 ARM HTTP 호출 트레이스(`api-calls.jsonl`: 메서드, 경로, `api-version`, 정제된 본문 키·변환 경로, HTTP 상태, 소요 시간, `x-ms-correlation-request-id`, ARM `error.code`/`target`/`message`/`details`)를 비밀값 마스킹 후 기록한다.
+   - 오류 시그니처(`resourceType + mode + errorCode + target`)별 인시던트(`incidents/<key>.json`)에 과거 발생 횟수와 **성공한 패치뿐 아니라 실패했던 패치 시도 이력(`attemptedPatches`)** 까지 누적하여 AI 에이전트가 동일 오답을 반복하지 않도록 한다.
+
+4. **예외 시에만 개입하는 절차 진화 AI 에이전트 (`foundry_agent.py` · `agent_harness.py` · `learn_mcp.py`):**
+   - LLM(Foundry Agent + Microsoft Learn MCP)은 **① 절차 문서의 `knownRemediations`로 해결되지 않은 실행 오류 발생 시**, **② 절차 문서에 정의되지 않은 신규 ARM 스키마 특성·미정의 리소스 감지 시**, **③ 직전 실패 작업 컨텍스트(`failureContext`) 기반 재수립 또는 운영자의 명시적 절차 진화 요청 시**에만 호출된다.
+   - 에이전트는 `FeedbackStore`의 상세 작업·ARM API 호출 로그, 실시간 Azure 상태(`_probe_live_situation`), 과거 인시던트 이력, Microsoft Learn 공식 문서를 종합해 당해 단계 복구 액션과 **재사용 가능한 절차 패치(`procedurePatch`)** 를 도출한다(유한 자가 보정 하네스 `run_agent_harness_loop` 검증 적용).
+   - 도출된 패치로 재시도하여 **실제 Azure `PUT` 적용과 사후 `GET` 형상 검증까지 완전히 성공한 경우에만** `ProcedureStore.promote_evolved_patch()`가 활성 `.md` Runbook을 다음 개정본(`vN+1`)으로 자동 승격하고 이전 판본을 `history/`에 보존한다. 승격 직후부터 동일 유형의 작업은 다시 Zero-LLM 절차 실행으로 처리된다.
 
 ---
 

@@ -95,7 +95,14 @@ safe topological execution plan, and adapt plans when Azure APIs evolve.
    - Inspect dynamicSchemaFindings for newly added Azure API fields (new subnet/environment references, static IPs, DNS prefixes, managed resource groups, or secret URIs) and surface actionable operator options only when grounded in the resource body.
 4. Dual-Mode User Option Design:
    - Every user-facing option supports two modes: immediate input during setup ('immediate') OR safe deferral to post-deployment Azure Portal configuration ('deferred-portal').
-5. Strict JSON Output Contract:
+5. Execution Failure Replanning & Live Azure Inspection:
+   - When an execution error occurs, inspect BOTH error details AND freshly probed liveSituation (target existence, provisioningState, operationalState, subresource errors, parent/dependency state, subnet CIDRs, already-completed steps).
+   - Replan both the failing step and affected remaining steps so safe remediations (API upgrade, dropping read-only/unsupported fields, keeping immutable live fields, resolving IP/DNS conflicts, or waiting for dependency stabilization) repeat automatically, while operator-required collisions return explicit operatorGuidance.
+6. Microsoft Learn MCP Grounding (On-Demand):
+   - You may use Microsoft Learn MCP tools (`microsoft_docs_search`, `microsoft_docs_fetch`, `microsoft_code_sample_search`) whenever official, up-to-date Microsoft/Azure documentation is needed to verify unfamiliar ARM resource schemas, newly added API properties, mutability/SKU rules, or ARM deployment error codes.
+   - Never include subscription/tenant GUIDs, customer resource names, IP addresses, or secrets in documentation queries — search only generic Azure resource types, property names, API versions, and error codes.
+   - If native MCP tool-calling is unavailable on the current model and official Azure documentation is needed before answering, you may return `{"learnDocsQuery": "<concise Azure query>"}` once to receive `microsoftLearnDocs` in the next turn.
+7. Strict JSON Output Contract:
    - Output ONLY a single valid JSON object matching the requested responseSchema. Do not wrap JSON in prose."""
 
 
@@ -543,22 +550,63 @@ def normalize_step_diagnosis_response(raw_doc: JsonObject) -> JsonObject:
     norm = normalize_keys_recursive(raw_doc)
     if not isinstance(norm, dict):
         return {}
-    raw_action = str(norm.get("action") or "").strip().lower().replace("-", "_")
+    raw_action = str(norm.get("action") or norm.get("replanAction") or "").strip().lower().replace("-", "_")
     action_aliases = {
         "upgrade_api": "upgrade_api_version",
         "update_api_version": "upgrade_api_version",
         "remove_field": "drop_field",
         "omit_field": "drop_field",
+        "drop_fields": "drop_field",
         "keep_current": "keep_live_field",
         "keep_field": "keep_live_field",
+        "keep_live_fields": "keep_live_field",
+        "patch_conflict": "patch_conflict_value",
+        "resolve_conflict": "patch_conflict_value",
         "retry": "retry_transient",
+        "stabilize_and_retry": "retry_transient",
+        "wait_and_retry": "retry_transient",
+        "switch_to_update": "reapply_present_target",
     }
     action = action_aliases.get(raw_action, raw_action)
+    primary_path = str(norm.get("fieldPath") or norm.get("path") or "").strip()
+    raw_paths = norm.get("fieldPaths") or norm.get("paths") or []
+    field_paths: list[str] = []
+    if primary_path:
+        field_paths.append(primary_path)
+    if isinstance(raw_paths, list):
+        for item in raw_paths[:8]:
+            if isinstance(item, str) and item.strip() and item.strip() not in field_paths:
+                field_paths.append(item.strip())
+    if not primary_path and field_paths:
+        primary_path = field_paths[0]
+
+    raw_wait = norm.get("waitSeconds")
+    wait_seconds = 0.0
+    if isinstance(raw_wait, (int, float)) and not isinstance(raw_wait, bool):
+        wait_seconds = max(0.0, min(float(raw_wait), 5.0))
+
+    rem_notes: list[JsonObject] = []
+    raw_rem = norm.get("remainingStepNotes") or norm.get("remainingPlanUpdates") or []
+    if isinstance(raw_rem, list):
+        for item in raw_rem[:10]:
+            if not isinstance(item, dict):
+                continue
+            st_no = coerce_step_int(item.get("step"))
+            rat = str(item.get("rationale") or "").strip()
+            if st_no is not None and rat:
+                rem_notes.append({"step": st_no, "rationale": rat[:240]})
+
     return {
         "action": action,
-        "fieldPath": str(norm.get("fieldPath") or norm.get("path") or "").strip(),
+        "fieldPath": primary_path,
+        "fieldPaths": field_paths,
+        "patchValue": norm.get("patchValue"),
         "apiVersion": str(norm.get("apiVersion") or "").strip(),
-        "reason": str(norm.get("reason") or norm.get("explanation") or "").strip(),
+        "waitSeconds": wait_seconds,
+        "reason": str(norm.get("reason") or norm.get("explanation") or norm.get("replanSummary") or "").strip(),
+        "operatorGuidance": str(norm.get("operatorGuidance") or norm.get("recoveryGuidance") or "").strip()[:320],
+        "suggestedClonePrefix": str(norm.get("suggestedClonePrefix") or "").strip()[:20],
+        "remainingStepNotes": rem_notes,
     }
 
 
@@ -568,7 +616,15 @@ def validate_step_diagnosis_response(
     allow_preview: bool = False,
 ) -> tuple[JsonObject, list[str]]:
     errors: list[str] = []
-    allowed_actions = {"upgrade_api_version", "drop_field", "keep_live_field", "retry_transient", "abort"}
+    allowed_actions = {
+        "upgrade_api_version",
+        "drop_field",
+        "keep_live_field",
+        "patch_conflict_value",
+        "reapply_present_target",
+        "retry_transient",
+        "abort",
+    }
     action = str(normalized.get("action") or "")
     if action not in allowed_actions:
         errors.append(f"Invalid action '{action}'; must be one of {sorted(allowed_actions)}.")
@@ -580,9 +636,14 @@ def validate_step_diagnosis_response(
                 f"apiVersion '{api_ver}' must be a non-preview YYYY-MM-DD GA version."
             )
     fpath = str(normalized.get("fieldPath") or "")
-    if action in {"drop_field", "keep_live_field"} and fpath and not safe_override_path(fpath):
+    if action in {"drop_field", "keep_live_field", "patch_conflict_value"} and fpath and not safe_override_path(fpath):
         errors.append(f"fieldPath '{fpath}' is not a safe mutable ARM property path.")
-    return normalized, errors
+    valid_paths = [
+        p for p in (normalized.get("fieldPaths") or [])
+        if isinstance(p, str) and safe_override_path(p)
+    ]
+    cleaned = {**normalized, "fieldPaths": valid_paths}
+    return cleaned, errors
 
 
 def run_agent_harness_loop(
@@ -594,19 +655,26 @@ def run_agent_harness_loop(
     validate_fn: Callable[[JsonObject], tuple[JsonObject, list[str]]],
     initial_previous_response_id: str = "",
     max_turns: int = MAX_HARNESS_TURNS,
+    learn_lookup_fn: Callable[[str], list[JsonObject]] | None = None,
 ) -> JsonObject:
-    """Bounded Observe -> Reason -> Validate -> Self-Repair loop across heterogeneous LLMs."""
+    """Bounded Observe -> Reason -> (Optional Learn MCP Grounding) -> Validate -> Self-Repair loop."""
     prev_resp_id = initial_previous_response_id
     validation_errors: list[str] = []
     turn_log: list[JsonObject] = []
     last_error = ""
+    active_payload: JsonObject = dict(payload)
+    learn_refs: list[JsonObject] = []
+    learn_used = False
 
-    for turn in range(1, max(1, max_turns) + 1):
+    turn = 0
+    budget = max(1, max_turns)
+    while turn < budget:
+        turn += 1
         envelope = build_task_envelope(
             task,
-            payload,
+            active_payload,
             turn=turn,
-            validation_errors=validation_errors if turn > 1 else None,
+            validation_errors=validation_errors if validation_errors else None,
         )
         try:
             raw_doc, next_resp_id = invoke_fn(task, envelope, prev_resp_id)
@@ -626,6 +694,33 @@ def run_agent_harness_loop(
             prev_resp_id = ""
             continue
 
+        if isinstance(raw_doc, dict) and not learn_used and learn_lookup_fn is not None:
+            probe_doc = normalize_keys_recursive(raw_doc)
+            req_query = str(
+                probe_doc.get("learnDocsQuery") or probe_doc.get("docSearchQuery") or ""
+            ).strip()
+            has_final_keys = bool(
+                probe_doc.get("strategy")
+                or probe_doc.get("summary")
+                or probe_doc.get("action")
+                or probe_doc.get("replanAction")
+            )
+            if req_query and not has_final_keys:
+                learn_used = True
+                budget += 1
+                fetched_refs = learn_lookup_fn(req_query)
+                learn_refs.extend(fetched_refs)
+                active_payload["microsoftLearnDocs"] = fetched_refs
+                validation_errors = []
+                turn_log.append({
+                    "turn": turn,
+                    "at": utc_now(),
+                    "status": "learn_mcp_lookup",
+                    "query": req_query[:120],
+                    "referenceCount": len(fetched_refs),
+                })
+                continue
+
         normalized = normalize_fn(raw_doc)
         cleaned, critiques = validate_fn(normalized)
         if not critiques:
@@ -642,6 +737,7 @@ def run_agent_harness_loop(
                 "responseId": prev_resp_id,
                 "data": cleaned,
                 "turnLog": turn_log,
+                "learnReferences": learn_refs,
                 "fallbackReason": "",
             }
 
@@ -664,6 +760,7 @@ def run_agent_harness_loop(
         "responseId": prev_resp_id,
         "data": {},
         "turnLog": turn_log,
+        "learnReferences": learn_refs,
         "fallbackReason": last_error,
     }
 
