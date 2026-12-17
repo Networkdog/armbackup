@@ -97,7 +97,7 @@ def install_hooks() -> int:
         print(res.stderr.strip() or "Failed to set git config core.hooksPath", file=sys.stderr)
         return res.returncode
     print("Configured Git hooks: core.hooksPath = .githooks")
-    print("  - pre-commit : ruff + mypy + node UI tests + staged pytest")
+    print("  - pre-commit : ruff + mypy + node UI tests (fast check)")
     print("  - pre-push   : full GitHub Actions suite (ruff + mypy + node UI + full pytest)")
     return 0
 
@@ -107,7 +107,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--quick",
         action="store_true",
-        help="Fast pre-commit mode: ruff + mypy + node UI tests + staged Python tests only",
+        help="Fast pre-commit mode: ruff + mypy + node UI tests only (completes in a few seconds)",
+    )
+    parser.add_argument(
+        "--with-pytest",
+        action="store_true",
+        help="When used with --quick, also run targeted pytest files for staged changes",
     )
     parser.add_argument(
         "--install-hooks",
@@ -129,10 +134,11 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     if args.quick:
-        staged = _staged_files()
-        targeted = _targeted_pytest_files(staged)
-        if targeted:
-            steps.append((f"Pytest targeted ({', '.join(targeted)})", [sys.executable, "-m", "pytest", "-q", *targeted]))
+        if args.with_pytest:
+            staged = _staged_files()
+            targeted = _targeted_pytest_files(staged)
+            if targeted:
+                steps.append((f"Pytest targeted ({', '.join(targeted)})", [sys.executable, "-m", "pytest", "-q", *targeted]))
     else:
         steps.append(("Pytest full suite", [sys.executable, "-m", "pytest", "-q"]))
 

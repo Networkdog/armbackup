@@ -147,7 +147,7 @@ Linux `manylinux` 의존성 wheel과 사전 컴파일된 `azuredeploy.json`, 무
 ```
 
 `--install-hooks`를 한 번 실행해 두면 `git config core.hooksPath .githooks`가 설정되어 VS Code 소스 제어 UI나 터미널에서 Commit/Push할 때 자동으로 사전 검증이 수행된다:
-- **pre-commit (`--quick`)**: `ruff` + `mypy` + `node --test` + 변경된 파일 관련 `pytest` (수 초 내 완료)
+- **pre-commit (`--quick`)**: `ruff` + `mypy` + `node --test` (수 초 내 완료; 필요 시 `--with-pytest`로 변경 파일 관련 `pytest` 추가 실행 가능)
 - **pre-push**: `ruff` + `mypy` + `node --test` + 전체 `pytest -q` (GitHub Actions와 동일, 실패 시 Push 차단)
 
 개별 실행 명령은 아래와 같다.
