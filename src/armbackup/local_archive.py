@@ -209,21 +209,50 @@ class LocalArchive:
             raise BackupError(f"Local backup purge failed: {type(exc).__name__}") from exc
         return deleted
 
+    def _iter_matching_files(self, prefix: str) -> Iterator[tuple[Path, str]]:
+        if prefix == "":
+            for path in self.root.rglob("*"):
+                if path.name.startswith(".writing-") or not path.is_file():
+                    continue
+                rel_name = path.relative_to(self.root).as_posix()
+                self._path(rel_name)
+                yield path, rel_name
+            return
+
+        target = self._path(prefix)
+        scan_parent = target.parent
+        if not scan_parent.is_dir():
+            return
+        leaf_prefix = target.name
+        for entry in scan_parent.iterdir():
+            if not entry.name.startswith(leaf_prefix) or entry.name.startswith(".writing-"):
+                continue
+            if entry.is_file():
+                rel_name = entry.relative_to(self.root).as_posix()
+                if rel_name.startswith(prefix):
+                    self._path(rel_name)
+                    yield entry, rel_name
+            elif entry.is_dir() and not entry.is_symlink():
+                for sub in entry.rglob("*"):
+                    if sub.name.startswith(".writing-") or not sub.is_file():
+                        continue
+                    rel_name = sub.relative_to(self.root).as_posix()
+                    if rel_name.startswith(prefix):
+                        self._path(rel_name)
+                        yield sub, rel_name
+            elif entry.is_symlink():
+                self._path(entry.relative_to(self.root).as_posix())
+
     def names(self, prefix: str, *, limit: int = 1000) -> list[str]:
         if not 1 <= limit <= 10000:
             raise BackupError("Local archive listing limit must be in 1..10000")
         self._path(prefix)
         try:
-            result = []
-            for path in self.root.rglob("*"):
-                if path.name.startswith(".writing-"):
-                    continue
-                name = path.relative_to(self.root).as_posix()
-                if path.is_file() and name.startswith(prefix):
-                    self._path(name)
-                    result.append(name)
-                    if len(result) > limit:
-                        raise BackupError("Local archive listing exceeds limit; narrow its prefix")
+            result: list[str] = []
+            for _, name in self._iter_matching_files(prefix):
+                result.append(name)
+                if len(result) > limit:
+                    raise BackupError("Local archive listing exceeds limit; narrow its prefix")
             return sorted(result)
         except OSError as exc:
             raise BackupError(f"Local archive listing failed: {type(exc).__name__}") from exc
@@ -235,13 +264,7 @@ class LocalArchive:
             self._path(prefix)
         try:
             items: list[JsonObject] = []
-            for path in self.root.rglob("*"):
-                if not path.is_file() or path.name.startswith(".writing-"):
-                    continue
-                rel_name = path.relative_to(self.root).as_posix()
-                if prefix and not rel_name.startswith(prefix):
-                    continue
-                self._path(rel_name)
+            for path, rel_name in self._iter_matching_files(prefix):
                 try:
                     stat = path.stat()
                 except FileNotFoundError:

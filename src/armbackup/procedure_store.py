@@ -22,6 +22,9 @@ import json
 import re
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from importlib.resources import files
 from typing import Any
@@ -587,72 +590,142 @@ def delete_path_value(body: JsonObject, path: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+_PROCEDURE_SCOPE_CACHE: ContextVar[dict[int, dict[str, list[str]]] | None] = ContextVar(
+    "armbackup_procedure_scope_cache",
+    default=None,
+)
+_BUNDLED_SEEDS_LOCK = threading.Lock()
+_BUNDLED_SEEDS_CACHE: dict[str, tuple[str, JsonObject]] | None = None
+_BUNDLED_MERGED_SEEDS_CACHE: dict[str, JsonObject] = {}
+
+
+def _load_bundled_seeds() -> dict[str, tuple[str, JsonObject]]:
+    global _BUNDLED_SEEDS_CACHE
+    with _BUNDLED_SEEDS_LOCK:
+        if _BUNDLED_SEEDS_CACHE is not None:
+            return _BUNDLED_SEEDS_CACHE
+        loaded: dict[str, tuple[str, JsonObject]] = {}
+        pkg = files("armbackup.procedures")
+        for entry in pkg.iterdir():
+            name = entry.name
+            if not name.endswith(".md"):
+                continue
+            slug = name[:-3].lower()
+            md_text = entry.read_text(encoding="utf-8")
+            spec = parse_procedure_markdown(md_text)
+            loaded[slug] = (md_text, spec)
+        _BUNDLED_SEEDS_CACHE = loaded
+        return loaded
+
+
 class ProcedureStore:
     """Manages Markdown + structured Runbook procedures across bundled seeds and Blob archive."""
 
     def __init__(self, archive: BrowseArchive) -> None:
         self.archive = archive
         self._lock = threading.Lock()
-        self._seeds_cache: dict[str, tuple[str, JsonObject]] | None = None
         self._active_blob_cache: dict[str, tuple[str, str, JsonObject]] = {}
 
+    @contextmanager
+    def read_scope(self) -> Iterator[None]:
+        """Cache procedure blob listing across a bounded operation scope."""
+        current = _PROCEDURE_SCOPE_CACHE.get()
+        if current is not None:
+            yield
+            return
+        token = _PROCEDURE_SCOPE_CACHE.set({})
+        try:
+            yield
+        finally:
+            _PROCEDURE_SCOPE_CACHE.reset(token)
+
+    def _invalidate_scope_cache(self) -> None:
+        scope_map = _PROCEDURE_SCOPE_CACHE.get()
+        if scope_map is not None:
+            scope_map.pop(id(self), None)
+
+    def _scan_procedure_blobs(self) -> dict[str, list[str]]:
+        """List all procedure blobs once and map each slug to [latest_rev_blob, direct_blob]."""
+        scope_map = _PROCEDURE_SCOPE_CACHE.get()
+        store_key = id(self)
+        if scope_map is not None and store_key in scope_map:
+            return scope_map[store_key]
+
+        rev_by_slug: dict[str, list[str]] = {}
+        direct_by_slug: dict[str, str] = {}
+        active_prefix = PROCEDURES_ACTIVE_PREFIX + "/"
+        revisions_prefix = PROCEDURES_REVISIONS_PREFIX + "/"
+        try:
+            all_blobs = self.archive.names(PROCEDURES_PREFIX, limit=1000)
+        except Exception:
+            all_blobs = []
+
+        for bname in all_blobs:
+            if not bname.endswith(".md"):
+                continue
+            if bname.startswith(active_prefix):
+                slug_key = bname.rsplit("/", 1)[-1][:-3].lower()
+                direct_by_slug[slug_key] = bname
+            elif bname.startswith(revisions_prefix):
+                parts = bname[len(revisions_prefix) :].split("/", 1)
+                if len(parts) == 2 and "/" not in parts[1]:
+                    slug_key = parts[0].lower()
+                    rev_by_slug.setdefault(slug_key, []).append(bname)
+
+        candidates_by_slug: dict[str, list[str]] = {}
+        for slug_key in set(rev_by_slug) | set(direct_by_slug):
+            revs = sorted(rev_by_slug.get(slug_key) or ())
+            latest_rev = revs[-1] if revs else ""
+            direct = direct_by_slug.get(slug_key, "")
+            cands = [b for b in (latest_rev, direct) if b]
+            if cands:
+                candidates_by_slug[slug_key] = cands
+
+        if scope_map is not None:
+            scope_map[store_key] = candidates_by_slug
+        return candidates_by_slug
+
     def _load_seeds(self) -> dict[str, tuple[str, JsonObject]]:
-        with self._lock:
-            if self._seeds_cache is not None:
-                return self._seeds_cache
-            loaded: dict[str, tuple[str, JsonObject]] = {}
-            pkg = files("armbackup.procedures")
-            for entry in pkg.iterdir():
-                name = entry.name
-                if not name.endswith(".md"):
-                    continue
-                slug = name[:-3].lower()
-                md_text = entry.read_text(encoding="utf-8")
-                spec = parse_procedure_markdown(md_text)
-                loaded[slug] = (md_text, spec)
-            self._seeds_cache = loaded
-            return loaded
+        return _load_bundled_seeds()
 
-    def _read_active_blob(self, slug: str) -> tuple[str, JsonObject, str] | None:
-        rev_prefix = f"{PROCEDURES_REVISIONS_PREFIX}/{slug}"
-        direct_blob = f"{PROCEDURES_ACTIVE_PREFIX}/{slug}.md"
-        latest_rev_blob = ""
-        try:
-            rev_names = sorted(
-                n for n in self.archive.names(rev_prefix, limit=200)
-                if n.endswith(".md")
-            )
-            if rev_names:
-                latest_rev_blob = rev_names[-1]
-        except Exception:
-            latest_rev_blob = ""
-
-        has_direct = False
-        try:
-            has_direct = direct_blob in self.archive.names(direct_blob, limit=2)
-        except Exception:
-            has_direct = False
-
-        candidates = [b for b in (latest_rev_blob, direct_blob if has_direct else "") if b]
+    def _read_active_blob(
+        self,
+        slug: str,
+        *,
+        candidates_map: dict[str, list[str]] | None = None,
+    ) -> tuple[str, JsonObject, str] | None:
+        resolved_map = self._scan_procedure_blobs() if candidates_map is None else candidates_map
+        candidates = resolved_map.get(slug) or []
         if not candidates:
-            with self._lock:
-                self._active_blob_cache.pop(slug, None)
             return None
 
+        revisions_prefix = PROCEDURES_REVISIONS_PREFIX + "/"
         best: tuple[int, str, JsonObject, str, str] | None = None
         for cand_blob in candidates:
+            cache_key = f"{slug}::{cand_blob}"
+            is_immutable_rev = cand_blob.startswith(revisions_prefix)
             try:
+                if is_immutable_rev:
+                    with self._lock:
+                        imm_cached = self._active_blob_cache.get(cache_key)
+                    if imm_cached is not None:
+                        sha, md_text, cached_spec = imm_cached
+                        spec = deepcopy(cached_spec)
+                        cand_rev = int(spec.get("revision") or 1)
+                        if best is None or cand_rev > best[0]:
+                            best = (cand_rev, md_text, spec, cand_blob, sha)
+                        continue
                 raw_bytes = self.archive.get(cand_blob)
                 sha = hashlib.sha256(raw_bytes).hexdigest()[:24]
                 with self._lock:
-                    cached = self._active_blob_cache.get(f"{slug}::{cand_blob}")
+                    cached = self._active_blob_cache.get(cache_key)
                 if cached is not None and cached[0] == sha:
                     md_text, spec = cached[1], deepcopy(cached[2])
                 else:
                     md_text = raw_bytes.decode("utf-8")
                     spec = parse_procedure_markdown(md_text)
                     with self._lock:
-                        self._active_blob_cache[f"{slug}::{cand_blob}"] = (sha, md_text, deepcopy(spec))
+                        self._active_blob_cache[cache_key] = (sha, md_text, deepcopy(spec))
                 cand_rev = int(spec.get("revision") or 1)
                 if best is None or cand_rev > best[0]:
                     best = (cand_rev, md_text, spec, cand_blob, sha)
@@ -664,23 +737,28 @@ class ProcedureStore:
         _, md_text, spec, chosen_blob, _ = best
         return md_text, spec, chosen_blob
 
-    def _defaults_spec(self) -> JsonObject | None:
-        active = self._read_active_blob(DEFAULTS_SLUG)
+    def _defaults_spec(
+        self,
+        *,
+        candidates_map: dict[str, list[str]] | None = None,
+    ) -> tuple[JsonObject | None, bool]:
+        active = self._read_active_blob(DEFAULTS_SLUG, candidates_map=candidates_map)
         if active is not None:
-            return active[1]
+            return active[1], True
         seeds = self._load_seeds()
         if DEFAULTS_SLUG in seeds:
-            return seeds[DEFAULTS_SLUG][1]
-        return None
+            return seeds[DEFAULTS_SLUG][1], False
+        return None, False
 
     def get_procedure(self, resource_type: str) -> JsonObject:
         """Resolve effective merged ProcedureSpec for any Azure resourceType."""
         rtype = resource_type.strip().lower()
-        defaults = self._defaults_spec()
+        candidates_map = self._scan_procedure_blobs()
+        defaults, defaults_customized = self._defaults_spec(candidates_map=candidates_map)
         slug = resource_type_to_slug(rtype)
         seeds = self._load_seeds()
 
-        active = self._read_active_blob(slug)
+        active = self._read_active_blob(slug, candidates_map=candidates_map)
         if active is not None:
             _, active_spec, _ = active
             seed_pair = seeds.get(slug)
@@ -689,6 +767,15 @@ class ProcedureStore:
             return _merge_with_defaults(defaults, active_spec)
 
         if slug in seeds:
+            if not defaults_customized:
+                with _BUNDLED_SEEDS_LOCK:
+                    cached_seed = _BUNDLED_MERGED_SEEDS_CACHE.get(slug)
+                if cached_seed is not None:
+                    return deepcopy(cached_seed)
+                merged_seed = _merge_with_defaults(defaults, seeds[slug][1])
+                with _BUNDLED_SEEDS_LOCK:
+                    _BUNDLED_MERGED_SEEDS_CACHE[slug] = deepcopy(merged_seed)
+                return merged_seed
             return _merge_with_defaults(defaults, seeds[slug][1])
 
         # Check parent runbook's subresourceProcedures for contained child types
@@ -697,7 +784,7 @@ class ProcedureStore:
             if len(parts) >= 3:
                 parent_type = f"{parts[0]}/{parts[1]}"
                 parent_slug = resource_type_to_slug(parent_type)
-                parent_active = self._read_active_blob(parent_slug)
+                parent_active = self._read_active_blob(parent_slug, candidates_map=candidates_map)
                 parent_spec = parent_active[1] if parent_active is not None else (seeds.get(parent_slug, ("", {}))[1])
                 sub_map = parent_spec.get("subresourceProcedures") if isinstance(parent_spec, dict) else None
                 if isinstance(sub_map, dict) and rtype in sub_map:
@@ -723,12 +810,15 @@ class ProcedureStore:
         rtype = resource_type.strip().lower()
         slug = resource_type_to_slug(rtype)
         seeds = self._load_seeds()
-        if slug in seeds or self._read_active_blob(slug) is not None:
+        if slug in seeds:
+            return True
+        candidates_map = self._scan_procedure_blobs()
+        if self._read_active_blob(slug, candidates_map=candidates_map) is not None:
             return True
         parts = rtype.split("/")
         if len(parts) >= 3:
             parent_slug = resource_type_to_slug(f"{parts[0]}/{parts[1]}")
-            parent_active = self._read_active_blob(parent_slug)
+            parent_active = self._read_active_blob(parent_slug, candidates_map=candidates_map)
             parent_spec = parent_active[1] if parent_active is not None else (seeds.get(parent_slug, ("", {}))[1])
             sub_map = parent_spec.get("subresourceProcedures") if isinstance(parent_spec, dict) else None
             if isinstance(sub_map, dict) and rtype in sub_map:
@@ -759,25 +849,25 @@ class ProcedureStore:
 
     def compiled_active_rules(self) -> JsonObject:
         """Compile active procedure overrides (API versions & strip paths) for global projection context."""
+        candidates_map = self._scan_procedure_blobs()
+        if not candidates_map:
+            return {"apiVersions": {}, "dropPaths": {}}
         seeds = self._load_seeds()
-        all_slugs = set(seeds.keys())
-        try:
-            for blob_name in self.archive.names(PROCEDURES_PREFIX, limit=500):
-                if blob_name.startswith(PROCEDURES_ACTIVE_PREFIX + "/") and blob_name.endswith(".md"):
-                    all_slugs.add(blob_name.rsplit("/", 1)[-1][:-3].lower())
-                elif blob_name.startswith(PROCEDURES_REVISIONS_PREFIX + "/") and blob_name.endswith(".md"):
-                    parts = blob_name[len(PROCEDURES_REVISIONS_PREFIX) + 1 :].split("/", 1)
-                    if len(parts) == 2:
-                        all_slugs.add(parts[0].lower())
-        except Exception:
-            pass
+        defaults, _ = self._defaults_spec(candidates_map=candidates_map)
         api_versions: dict[str, str] = {}
         drop_paths: dict[str, dict[str, str]] = {}
-        for slug in sorted(all_slugs):
+        for slug in sorted(candidates_map):
             if slug == DEFAULTS_SLUG:
                 continue
             rtype = slug_to_resource_type(slug)
-            spec = self.get_procedure(rtype)
+            active = self._read_active_blob(slug, candidates_map=candidates_map)
+            if active is None:
+                continue
+            _, active_spec, _ = active
+            seed_pair = seeds.get(slug)
+            if seed_pair is not None:
+                active_spec = self._merge_seed_updates(seed_pair[1], active_spec)
+            spec = _merge_with_defaults(defaults, active_spec)
             is_customized = str(spec.get("updatedBy") or "seed") != "seed"
             pref_api = str(spec.get("apiPolicy", {}).get("preferredApiVersion") or "")
             if pref_api and is_customized:
@@ -804,18 +894,30 @@ class ProcedureStore:
         seeds = self._load_seeds()
         active_slugs: set[str] = set()
         history_counts: dict[str, int] = {}
+        candidates_map: dict[str, list[str]] = {}
+        rev_by_slug: dict[str, list[str]] = {}
+        direct_by_slug: dict[str, str] = {}
         try:
-            for bname in self.archive.names(PROCEDURES_PREFIX, limit=800):
+            for bname in self.archive.names(PROCEDURES_PREFIX, limit=1000):
                 if bname.startswith(PROCEDURES_ACTIVE_PREFIX + "/") and bname.endswith(".md"):
-                    active_slugs.add(bname.rsplit("/", 1)[-1][:-3].lower())
+                    s_key = bname.rsplit("/", 1)[-1][:-3].lower()
+                    active_slugs.add(s_key)
+                    direct_by_slug[s_key] = bname
                 elif bname.startswith(PROCEDURES_REVISIONS_PREFIX + "/") and bname.endswith(".md"):
                     parts = bname[len(PROCEDURES_REVISIONS_PREFIX) + 1 :].split("/", 1)
-                    if len(parts) == 2:
+                    if len(parts) == 2 and "/" not in parts[1]:
                         s_key = parts[0].lower()
                         active_slugs.add(s_key)
+                        rev_by_slug.setdefault(s_key, []).append(bname)
                         history_counts[s_key] = history_counts.get(s_key, 0) + 1
         except Exception:
             pass
+
+        for s_key in active_slugs:
+            revs = sorted(rev_by_slug.get(s_key) or ())
+            cands = [b for b in (revs[-1] if revs else "", direct_by_slug.get(s_key, "")) if b]
+            if cands:
+                candidates_map[s_key] = cands
 
         all_slugs = sorted(
             set(seeds.keys()) | active_slugs,
@@ -823,7 +925,7 @@ class ProcedureStore:
         )
         items: list[JsonObject] = []
         for slug in all_slugs:
-            active_info = self._read_active_blob(slug) if slug in active_slugs else None
+            active_info = self._read_active_blob(slug, candidates_map=candidates_map) if slug in active_slugs else None
             if active_info is not None:
                 _, spec, _ = active_info
                 upd_by = str(spec.get("updatedBy") or "")
@@ -872,7 +974,8 @@ class ProcedureStore:
             upd_by = str(spec.get("updatedBy") or "")
             source = "seed" if upd_by == "seed" else ("ai-evolved" if upd_by == "ai-agent" else "operator")
         else:
-            md_text, spec = seeds[slug]
+            md_text = seeds[slug][0]
+            spec = deepcopy(seeds[slug][1])
             blob_name = ""
             source = "seed"
 
@@ -956,6 +1059,7 @@ class ProcedureStore:
         sha = hashlib.sha256(raw_bytes).hexdigest()[:24]
         with self._lock:
             self._active_blob_cache[f"{slug}::{rev_blob}"] = (sha, markdown_text, deepcopy(spec))
+        self._invalidate_scope_cache()
         return rev_blob
 
     def save_operator_markdown(

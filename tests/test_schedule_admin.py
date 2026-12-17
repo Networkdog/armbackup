@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -40,7 +41,7 @@ def save_policy(console):
 
 def scheduler_at(console, moment):
     scheduler = BackupScheduler(console, clock=lambda: moment[0])
-    scheduler.stop.wait = lambda _timeout=None: False
+    scheduler.stop.wait = lambda _timeout=None: bool(time.sleep(0.005))
     return scheduler
 
 

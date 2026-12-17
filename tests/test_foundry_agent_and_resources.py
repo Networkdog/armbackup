@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 from dataclasses import replace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from conftest import SID, MemoryEvents
@@ -1949,6 +1949,28 @@ def test_procedure_runbook_markdown_edit_and_rollback_alters_restore_clone_witho
     assert reset_detail["spec"]["apiPolicy"]["preferredApiVersion"] == "2025-08-01"
     assert len(reset_detail["history"]) >= 2
     _ = json.dumps(reset_detail["spec"])
+
+    # Verify evolution_scope performs a single procedure prefix listing and invalidates on write
+    proc_list_calls: list[str] = []
+    orig_names = console.archive.names
+
+    def counting_names(prefix: str, *, limit: int = 1000) -> list[str]:
+        if prefix.startswith("console/procedures"):
+            proc_list_calls.append(prefix)
+        return orig_names(prefix, limit=limit)
+
+    with patch.object(console.archive, "names", side_effect=counting_names):
+        with console.agent_memory.evolution_scope():
+            for rtype in (STORAGE_ACCOUNT, NIC, VNET, KEY_VAULT):
+                _ = console.procedure_store.get_procedure(rtype)
+            assert len(proc_list_calls) == 1
+            console.save_procedure_markdown({
+                "slug": sa_detail["slug"],
+                "markdown": edited_md,
+                "summary": "스코프 내 즉시 무효화 검증",
+            })
+            updated_spec = console.procedure_store.get_procedure(STORAGE_ACCOUNT)
+            assert updated_spec["apiPolicy"]["preferredApiVersion"] == "2026-01-01"
 
 
 def test_flight_recorder_records_failed_patch_and_prevents_repeating_broken_fix(

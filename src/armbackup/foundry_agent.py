@@ -8,10 +8,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -336,6 +337,8 @@ class AgentMemoryStore:
     def __init__(self, archive: BrowseArchive, *, procedure_store: ProcedureStore | None = None) -> None:
         self.archive = archive
         self.procedure_store = procedure_store
+        self._lock = threading.Lock()
+        self._entry_cache: dict[str, JsonObject] = {}
 
     def list_entries(self, *, limit: int = 200) -> list[JsonObject]:
         try:
@@ -346,11 +349,18 @@ class AgentMemoryStore:
         for name in names[-limit:]:
             if not name.endswith(".json"):
                 continue
+            with self._lock:
+                cached = self._entry_cache.get(name)
+            if cached is not None:
+                entries.append(deepcopy(cached))
+                continue
             try:
                 raw = json.loads(self.archive.get(name).decode("utf-8"))
             except Exception:
                 continue
             if isinstance(raw, dict) and isinstance(raw.get("kind"), str):
+                with self._lock:
+                    self._entry_cache[name] = deepcopy(raw)
                 entries.append(raw)
         return entries
 
@@ -391,19 +401,22 @@ class AgentMemoryStore:
 
     @contextmanager
     def evolution_scope(self) -> Iterator[JsonObject]:
-        compiled = self.compiled_rules()
-        merged_apis = dict(compiled["apiVersions"])
-        merged_drops = {k: dict(v) for k, v in compiled["dropPaths"].items()}
-        if self.procedure_store is not None:
-            proc_rules = self.procedure_store.compiled_active_rules()
-            merged_apis.update(proc_rules["apiVersions"])
-            for rt, paths in proc_rules["dropPaths"].items():
-                merged_drops.setdefault(rt, {}).update(paths)
-        with learned_evolution_scope(
-            api_versions=merged_apis,
-            drop_paths=merged_drops,
-        ):
-            yield {**compiled, "apiVersions": merged_apis, "dropPaths": merged_drops}
+        with ExitStack() as stack:
+            if self.procedure_store is not None:
+                stack.enter_context(self.procedure_store.read_scope())
+            compiled = self.compiled_rules()
+            merged_apis = dict(compiled["apiVersions"])
+            merged_drops = {k: dict(v) for k, v in compiled["dropPaths"].items()}
+            if self.procedure_store is not None:
+                proc_rules = self.procedure_store.compiled_active_rules()
+                merged_apis.update(proc_rules["apiVersions"])
+                for rt, paths in proc_rules["dropPaths"].items():
+                    merged_drops.setdefault(rt, {}).update(paths)
+            with learned_evolution_scope(
+                api_versions=merged_apis,
+                drop_paths=merged_drops,
+            ):
+                yield {**compiled, "apiVersions": merged_apis, "dropPaths": merged_drops}
 
     def recall_for_types(self, resource_types: set[str] | list[str]) -> list[JsonObject]:
         targets = {t.lower() for t in resource_types if isinstance(t, str)}

@@ -1406,7 +1406,16 @@ def test_local_archive_atomic_no_overwrite_paths_lock_and_persistence(tmp_path):
     with pytest.raises(BackupError, match="write failed"):
         archive.put("runs/test/value.json", b"second")
     assert archive.get("runs/test/value.json") == b"first"
-    assert archive.names("runs") == ["runs/test/value.json"]
+    archive.put("runs/test-extra/second.json", b"extra")
+    archive.put("console/jobs/job-1/requested.json", b"{}")
+    assert archive.names("runs") == ["runs/test-extra/second.json", "runs/test/value.json"]
+    assert archive.names("runs/test") == [
+        "runs/test-extra/second.json",
+        "runs/test/value.json",
+    ]
+    assert archive.names("console/jobs/job-1") == ["console/jobs/job-1/requested.json"]
+    assert archive.names("console/missing-prefix") == []
+    assert [item["name"] for item in archive.list_entries("console/jobs")] == ["console/jobs/job-1/requested.json"]
     for path in ["../escape", "/absolute", "a\\b", "a//b"]:
         with pytest.raises(BackupError):
             archive.put(path, b"x")
