@@ -2,7 +2,7 @@ param location string
 param appServicePlanName string
 param tags object
 
-resource appServicePlan 'Microsoft.Web/serverFarms@2026-08-01' = {
+resource appServicePlan 'Microsoft.Web/serverFarms@2024-11-01' = {
   name: appServicePlanName
   location: location
   kind: 'linux'

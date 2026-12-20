@@ -11,7 +11,7 @@ resource storageAccount 'Microsoft.Storage/storageAccounts@2026-09-01' existing 
   scope: resourceGroup(storageResourceGroupName)
 }
 
-resource privateEndpoint 'Microsoft.Network/privateEndpoints@2026-07-01' = {
+resource privateEndpoint 'Microsoft.Network/privateEndpoints@2024-05-01' = {
   name: privateEndpointName
   location: location
   tags: tags
@@ -34,7 +34,7 @@ resource privateEndpoint 'Microsoft.Network/privateEndpoints@2026-07-01' = {
   }
 }
 
-resource privateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2026-07-01' = {
+resource privateDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-05-01' = {
   parent: privateEndpoint
   name: 'default'
   properties: {

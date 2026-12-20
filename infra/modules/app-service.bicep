@@ -66,7 +66,7 @@ var baseSettings = [
   }
 ]
 
-resource appService 'Microsoft.Web/sites@2026-08-01' = {
+resource appService 'Microsoft.Web/sites@2024-11-01' = {
   name: appServiceName
   location: location
   kind: 'app,linux'
@@ -76,20 +76,22 @@ resource appService 'Microsoft.Web/sites@2026-08-01' = {
   }
   properties: {
     serverFarmId: appServicePlanId
+    publicNetworkAccess: 'Enabled'
     httpsOnly: true
     siteConfig: {
       linuxFxVersion: 'PYTHON|3.12'
       alwaysOn: true
       minTlsVersion: '1.2'
+      scmMinTlsVersion: '1.2'
       ftpsState: 'Disabled'
       healthCheckPath: '/health'
-      appCommandLine: 'PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" python -m armbackup.webui --hosted --port 8000 --live-config "$PWD/hosted/console.json"'
+      appCommandLine: '''PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}" python -m armbackup.webui --hosted --port 8000 --live-config "$PWD/hosted/console.json"'''
       appSettings: concat(baseSettings, authMode == 'entra' ? entraSettings : passwordSettings)
     }
   }
 }
 
-resource scmAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2026-08-01' = {
+resource scmAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-11-01' = {
   parent: appService
   name: 'scm'
   properties: {
@@ -97,7 +99,7 @@ resource scmAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2026-08
   }
 }
 
-resource ftpAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2026-08-01' = {
+resource ftpAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2024-11-01' = {
   parent: appService
   name: 'ftp'
   properties: {
@@ -105,7 +107,7 @@ resource ftpAuth 'Microsoft.Web/sites/basicPublishingCredentialsPolicies@2026-08
   }
 }
 
-resource vnetConnection 'Microsoft.Web/sites/networkConfig@2026-08-01' = {
+resource vnetConnection 'Microsoft.Web/sites/networkConfig@2024-11-01' = {
   parent: appService
   name: 'virtualNetwork'
   properties: {

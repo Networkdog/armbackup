@@ -1,10 +1,41 @@
-# App Service 콘솔·WebJob 배포
+# App Service 콘솔 배포
 
 > 범위: 운영자가 준비할 Azure 리소스·Private Endpoint·기존 Workspace 연결과 배포 절차. 이 문서의 설정은 자동 적용되지 않는다.
 
-**한 줄 요약** — Python App Service에 VNet Integration·Always On을 설정하고, Blob PE와 DCR/DCE 경로를 확인한 뒤 의존성을 포함한 WebJob ZIP을 배포한다.
+**한 줄 요약** — Python App Service와 사설 Blob 연결을 준비하고 GitHub Actions의 OIDC 인증으로 콘솔 ZIP을 배포한다. 예약 작업은 웹 프로세스 내부에서 실행한다.
 
-## 승인된 테스트 구독 콘솔 호스팅
+## 새 구독의 공용 호스팅 재구성
+
+현재 [인프라](../infra/main.bicep)는 삭제된 이전 LAB 대신 배포 대상 구독의 공용 기반을 참조한다.
+[파라미터](../infra/main.parameters.json)의 기본 리전은 Korea Central이다. 2026-12-20(UTC) 증분 인프라 배포 `armbackup-hosting-af0c`가 성공했으며 기존 공용 기반과 삭제 방지 잠금을 보존했다.
+앱 주소는 **https://app-armbackup-krc-af0c.azurewebsites.net/**이다. 코드 배포와 검증 결과는 [GitHub Actions](https://github.com/Networkdog/armbackup/actions/workflows/appservice.yml)에서 확인한다.
+
+- `rg-copilot-shared-krc`의 기존 `vnet-copilot-shared-krc`, `law-copilot-shared-krc`, `appi-copilot-shared-krc`와 `protect-shared-foundation` 잠금은 보존한다. VNet·Workspace를 전체 재배포하거나 잠금을 해제하지 않는다.
+- `rg-copilot-hosting-krc`에 공용 Linux B1 Plan `asp-copilot-hosting-krc`와 Blob Private DNS zone을 만든다. 앱 전용 `rg-armbackup-krc-af0c`에는 `app-armbackup-krc-af0c`, 전용 Storage, Blob Private Endpoint, 로그 수집 DCR, Actions 전용 관리 ID를 둔다.
+- 공용 VNet에는 `snet-appservice-hosting=10.240.2.0/24`만 추가하여 App Service에 위임한다. 기존 서브넷과 주소 공간은 바꾸지 않는다. Blob PE는 기존 `snet-private-endpoints`를 사용한다.
+- Storage는 `publicNetworkAccess=Disabled`, `allowSharedKeyAccess=false`를 유지한다. 런타임 관리 ID에는 앱 전용 container의 Blob 권한과 DCR·Workspace 권한을 부여한다. 기존 구독 전체 조회·복원 동작을 위해 런타임 ID의 Reader·Contributor 권한은 유지한다.
+- Actions는 런타임 ID와 별개인 user-assigned managed identity를 사용한다. 이 ID에는 **해당 Web App의 Website Contributor만** 부여한다. GitHub의 실제 immutable subject `repo:Networkdog@35480494/armbackup@1440352226:ref:refs/heads/main`에만 federation을 연결한다. Entra 앱 등록 권한이나 장기 배포 비밀은 필요하지 않다. [공식 OIDC 관리 ID 안내](https://learn.microsoft.com/azure/developer/github/connect-from-azure-openid-connect).
+- SCM·FTP 기본 인증은 계속 비활성화한다. 웹 콘솔은 기존 비밀번호 인증을 사용하며, 사용자명과 salted scrypt hash는 App Service 설정에만 전달한다. 비밀번호와 hash를 저장소·GitHub 변수·공개 배포 출력에 넣지 않는다.
+- 공용 기반과 상시 운영 호스팅에는 만료 태그를 붙이지 않으며 자동 삭제하지 않는다. 별도 임시 실험 환경의 보존 정책과 구분한다.
+
+배포 전에 `Microsoft.Web` 등록, Korea Central B1 할당량, 신규 서브넷의 미사용 상태, 기존 Workspace 연결을 검증한다. 이번 배포에서는 등록 후 B1 사용량 `0/10`을 확인했고, ARM what-if에서 삭제와 기존 공용 기반 변경이 없음을 확인했다.
+구독 범위 증분 배포에 [파라미터](../infra/main.parameters.json)를 사용하되 `localAuthPasswordHash`는 별도의 안전한 입력으로 전달해야 한다.
+인프라 출력의 `deployConfig`를 `ARMBACKUP_DEPLOY_CONFIG` repository variable로 저장하고,
+`deploymentClientId`와 실제 앱 이름·RG·구독·테넌트를 각각 `AZURE_CLIENT_ID`, `AZURE_WEBAPP_NAME`, `AZURE_RESOURCE_GROUP`, `AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`에 설정한다.
+이 출력에는 비밀번호나 hash가 포함되지 않는다.
+
+[워크플로](../.github/workflows/appservice.yml)는 기존 [호스팅 패키저](../scripts/package_appservice.py)를 사용한다.
+패키지에 `hosted/console.json`, `hosted/capture.json`, 배포 커밋 marker를 포함하며, main에서만 배포한다.
+배포 후 해당 커밋의 `/health`, 실제 Azure 연결, 동시 요청, 익명 API 차단, SCM·FTP 기본 인증 비활성화를 확인한다.
+`restore_enabled=true`, `inventory_scope=subscription`, 웹 프로세스 내부 예약 작업을 유지한다.
+
+2026-12-20 조회 기준 고정비 추정은 Linux B1 `USD 0.018/시간`과 Standard Private Endpoint `USD 0.01/시간`의 합계로
+730시간에 **약 USD 20.44/월**이다. Storage·DNS·로그·PE 데이터 처리·전송·Actions·세금은 별도이며,
+크레딧 잔액과 실제 B1 할당량을 보장하지 않는다. [공식 Retail Prices API](https://prices.azure.com/api/retail/prices).
+
+## 이전 테스트 환경의 검증 기록
+
+아래는 삭제된 이전 구독·LAB에서의 기록이다. 이전 리소스 이름, 신원, URL을 현재 배포에 사용하지 않는다.
 
 - Korea Central의 `rg-armbackup-dev-f4bc`: Linux B1 `asp-armbackup-dev-f4bc`, 앱 `app-armbackup-dev-f4bc`. 접속: **https://app-armbackup-dev-f4bc.azurewebsites.net/**.
 - `infra/main.bicep`는 신규 호스팅 RG/VNet·Blob Private Endpoint·사설 DNS를 만들고 기존 LAB Storage·Workspace·DCR을 재사용한다. Storage의 public network/shared key 차단을 유지한다. 데이터베이스는 없다.

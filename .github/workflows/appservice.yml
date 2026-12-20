@@ -38,7 +38,8 @@ jobs:
       - name: Package application without local state or credentials
         env:
           GITHUB_SHA: ${{ github.sha }}
-        run: bash infra/appservice/build-package.sh --output deploy.zip --python-version 3.12
+          ARMBACKUP_DEPLOY_CONFIG: ${{ vars.ARMBACKUP_DEPLOY_CONFIG }}
+        run: python scripts/package_appservice.py --output deploy.zip
       - uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}

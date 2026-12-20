@@ -3,22 +3,22 @@
   "contentVersion": "1.0.0.0",
   "parameters": {
     "environmentName": {
-      "value": "armbackup-dev-f4bc"
+      "value": "armbackup-krc-af0c"
     },
     "location": {
       "value": "koreacentral"
     },
     "sessionId": {
-      "value": "f4bc9aee-f5b8-4714-9f93-37d1cb0e6fac"
+      "value": "af0c6764-f4a8-48e7-ace3-b3ae1de293ef"
     },
     "deployedBy": {
-      "value": "Networkdog"
+      "value": "sp-vscode-copilot-local-jilee"
     },
-    "createdAt": {
-      "value": "2026-11-02T08:57:47.2956052+09:00"
+    "subscriptionName": {
+      "value": "ME-MngEnvMCAP550036-jilee-3"
     },
-    "deployerObjectId": {
-      "value": "af5c22a6-47b2-4ab5-add4-df042063208d"
+    "localAuthUsername": {
+      "value": "admin"
     }
   }
 }
