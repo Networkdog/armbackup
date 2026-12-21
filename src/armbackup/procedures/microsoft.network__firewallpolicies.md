@@ -46,6 +46,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "policy-template", "title": "규칙 템플릿만 복제", "description": "정책과 백업된 규칙 컬렉션 그룹을 복제합니다. Firewall 연결은 변경하지 않습니다.", "effects": {"includeRelated": false}, "portalTodos": ["규칙의 IP·FQDN·IP Group 및 대상 Firewall 연결을 검토하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

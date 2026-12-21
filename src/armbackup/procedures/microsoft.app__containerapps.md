@@ -55,6 +55,10 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "container-shared-env", "title": "기존 Environment 재사용", "description": "지원되는 경계에서 기존 Environment를 재사용합니다. 이미지와 비밀값의 실제 사용 가능 여부는 별도 검증합니다.", "effects": {"includeRelated": false}, "portalTodos": ["이미지 접근·비밀값·Identity 권한·ingress·서비스 상태를 검증하세요."]},
+    {"id": "container-new-env", "title": "Environment와 동반 복제", "description": "백업된 지원 Environment와 앱을 함께 생성합니다. 대상 네트워크·로그 연결은 옵션에서 매핑합니다.", "effects": {"includeRelated": true}, "portalTodos": ["Environment 네트워크·로그·이미지 접근·비밀값 및 앱 상태를 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

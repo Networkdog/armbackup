@@ -60,6 +60,10 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "web-shared-plan", "title": "기존 App Service Plan 재사용", "description": "지원되는 경계에서 기존 Plan을 사용하고 웹 앱·백업된 설정을 생성합니다. 앱 코드는 별도 배포합니다.", "effects": {"includeRelated": false}, "portalTodos": ["앱 코드·비밀값·Identity 권한·도메인·네트워크 및 HTTP 건강 상태를 검증하세요."]},
+    {"id": "web-new-plan", "title": "App Service Plan과 동반 복제", "description": "새 Plan과 웹 앱을 생성합니다. 새 Plan의 비용과 용량을 검토하세요.", "effects": {"includeRelated": true}, "portalTodos": ["앱 코드·비밀값·권한·도메인을 배포하고 서비스 상태를 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

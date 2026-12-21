@@ -143,11 +143,15 @@ test("4-step restore stepper collapses completed steps with accurate summaries a
   assert.match(collapsedStep1, /data-restore-step="1"[^>]*data-step-state="completed"/);
   assert.match(collapsedStep1, /aria-expanded="false"/);
   assert.match(collapsedStep1, /id="restore-step-body-1" hidden/);
+  assert.doesNotMatch(collapsedStep1, /선택 완료/);
+  assert.match(collapsedStep1, /data-i="check"/);
+  assert.match(collapsedStep1, /class="sr-only">완료/);
   assert.match(collapsedStep1, /alpha.*NSG.*Prod Subscription \/ rg-network.*백업 2회 · 현재 있음/);
   assert.match(collapsedStep1, /class="restore-step-actions"[^>]*><button[^>]*data-action="open-resource-picker"[^>]*>대상 변경<\/button>/);
 
   const reopenedStep1 = restoreTargetStepHtml(state, "/a", { ...stepHelpers, expanded: true });
   assert.match(reopenedStep1, /aria-expanded="true"/);
+  assert.match(reopenedStep1, /data-i="check"/);
   assert.doesNotMatch(reopenedStep1, /id="restore-step-body-1" hidden/);
   assert.doesNotMatch(reopenedStep1, /class="restore-step-actions"/);
 
@@ -160,6 +164,7 @@ test("4-step restore stepper collapses completed steps with accurate summaries a
   assert.match(completedStep2, /data-restore-step="2"[^>]*data-step-state="completed"/);
   assert.match(completedStep2, /aria-expanded="false"/);
   assert.match(completedStep2, /id="restore-step-body-2" hidden/);
+  assert.doesNotMatch(completedStep2, /선택 완료/);
   assert.match(completedStep2, /복제.*2026\.11\.02 09:00:00 KST/);
 
   // 4) Unified Step 03 renders a single upcoming placeholder ("복원·복제 계획 및 옵션") before backup selection

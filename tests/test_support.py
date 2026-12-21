@@ -3,7 +3,7 @@ import copy
 import pytest
 
 from armbackup.contracts import BackupError
-from armbackup.resource_profiles import AGW, LB, LB_POOL, PIP, WAF
+from armbackup.resource_profiles import AFD, AGW, LB, LB_POOL, NSG, PIP, ROUTES, WAF
 from armbackup.support import (
     CATALOG,
     OFFICIAL_TYPES,
@@ -33,7 +33,7 @@ def balancer():
 def test_official_roots_are_fixed_prioritized_and_do_not_include_dependency_types():
     catalog_types = [entry["type"] for entry in CATALOG["resources"]]
     assert catalog_types[:2] == [AGW, LB]
-    assert len(catalog_types) >= 15
+    assert set(catalog_types) == {AGW, LB, AFD, ROUTES, NSG}
     assert OFFICIAL_TYPES == set(catalog_types)
     assert not {WAF, PIP, LB_POOL} & OFFICIAL_TYPES
     verify_official_configuration(gateway())
@@ -145,37 +145,48 @@ def test_official_backup_rejects_in_progress_roots(kind):
 
 @pytest.mark.parametrize("terminal_state", ["Failed", "Canceled", "Cancelled", "Deallocated", None])
 def test_official_backup_captures_settled_failed_or_canceled_roots_and_dependencies(terminal_state):
-    fwp = {
-        "type": "microsoft.network/firewallpolicies",
-        "properties": {"sku": {"tier": "Premium"}, "threatIntelMode": "Alert"},
+    nsg = {
+        "type": NSG,
+        "properties": {"securityRules": []},
     }
     if terminal_state is not None:
-        fwp["properties"]["provisioningState"] = terminal_state
-    verify_backup_source(fwp)
+        nsg["properties"]["provisioningState"] = terminal_state
+    verify_backup_source(nsg)
     verify_official_capture(
         {
-            "resourceType": "microsoft.network/firewallpolicies",
-            "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Network/firewallPolicies/fwp-1",
-            "captureApiVersion": "2024-07-01",
-            "raw": fwp,
+            "resourceType": NSG,
+            "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Network/networkSecurityGroups/nsg-1",
+            "captureApiVersion": "2024-05-01",
+            "raw": nsg,
         },
-        {"/subscriptions/11111111-1111-1111-1111-111111111111/resourcegroups/rg/providers/microsoft.network/firewallpolicies/fwp-1"},
+        {"/subscriptions/11111111-1111-1111-1111-111111111111/resourcegroups/rg/providers/microsoft.network/networksecuritygroups/nsg-1"},
     )
-    vm_ext = {
-        "type": "microsoft.compute/virtualmachines/extensions",
-        "properties": {"publisher": "Microsoft.EnterpriseCloud.Monitoring", "type": "OmsAgentForLinux"},
+    pip = {
+        "type": PIP,
+        "properties": {"publicIPAllocationMethod": "Static"},
     }
     if terminal_state is not None:
-        vm_ext["properties"]["provisioningState"] = terminal_state
+        pip["properties"]["provisioningState"] = terminal_state
     verify_official_capture(
         {
-            "resourceType": "microsoft.compute/virtualmachines/extensions",
-            "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-1/extensions/OmsAgentForLinux",
-            "captureApiVersion": "2024-11-01",
-            "raw": vm_ext,
+            "resourceType": PIP,
+            "resourceId": "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/pip-1",
+            "captureApiVersion": "2024-05-01",
+            "raw": pip,
         },
         set(),
     )
+
+@pytest.mark.parametrize("kind", [
+    "microsoft.network/virtualnetworks",
+    "microsoft.network/azurefirewalls",
+    "microsoft.compute/virtualmachines",
+    "microsoft.storage/storageaccounts",
+])
+def test_legacy_roots_are_not_new_backup_or_restore_targets(kind):
+    with pytest.raises(BackupError, match="official"):
+        verify_backup_source({"type": kind, "properties": {}})
+    assert "조회·비교만" in restore_profile_reason({"type": kind, "properties": {}})
 
 
 def test_all_official_and_contained_profiles_have_aligned_non_preview_ga_api_versions():

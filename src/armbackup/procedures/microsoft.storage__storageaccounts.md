@@ -61,6 +61,10 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "storage-config", "title": "계정·서비스 설정 복제", "description": "계정과 백업된 하위 서비스 설정을 복제합니다. Blob·File·Queue·Table 데이터는 이관하지 않습니다.", "effects": {"includeRelated": false}, "portalTodos": ["필요한 업무 데이터를 별도 이관하고 접근 권한·애플리케이션 연결을 검증하세요."]},
+    {"id": "storage-private", "title": "공개 접근을 차단한 계정 생성", "description": "Public Network Access를 Disabled로 생성합니다. Private Endpoint를 자동 생성하지 않으므로 데이터 접근 경로는 후속 설정이 필요합니다.", "effects": {"includeRelated": false, "overrides": [{"path": "properties.publicNetworkAccess", "value": "Disabled"}]}, "portalTodos": ["Private Endpoint·Private DNS와 데이터 접근 권한을 준비한 뒤 업무 데이터를 별도 이관하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

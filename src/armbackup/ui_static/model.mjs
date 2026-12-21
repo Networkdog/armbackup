@@ -232,6 +232,9 @@ export function prepareRestore(state, input) {
   const { resourceId: sourceId, runId, mode } = input;
   if (!["create", "update"].includes(mode)) throw new DemoError("신규 생성 또는 기존 업데이트를 선택해 주세요.");
   const resource = state.resources.find((item) => key(item.id) === key(sourceId));
+  if (resource && !officialPolicyTypes([resource.type]).length) {
+    throw new DemoError("1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다.");
+  }
   const run = state.runs.find((item) => item.id === runId);
   const snapshot = run?.snapshots.find((item) => key(item.resourceId) === key(sourceId));
   if (!resource || run?.status !== "Captured" || !snapshot?.complete || !snapshot.raw || snapshot.redacted) {
@@ -307,6 +310,9 @@ export function executeDemoResourceBackup(store, sourceId, now = new Date()) {
   store.assertFresh();
   const resource = store.state.resources.find((item) => key(item.id) === key(sourceId));
   if (!resource) throw new DemoError("선택한 예시 리소스를 찾을 수 없습니다.");
+  if (!officialPolicyTypes([resource.type]).length) {
+    throw new DemoError("1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다.");
+  }
   const observed = store.state.current[key(sourceId)];
   if (observed?.status === "missing") {
     throw new DemoError("현재 존재하지 않는 예시 리소스는 즉시 백업할 수 없습니다.");

@@ -25,7 +25,9 @@
 | 화면 데이터 수집 | 호스팅 웹 프로세스의 수집 스레드가 시작 시·5분마다·작업 종료 시 Blob에 화면 저장본·수집 상태 게시. UI는 저장본만 조회하고 상대 수집 시각 표시. 실패/15분 초과는 마지막 정상 데이터의 읽기 전용 화면 유지. 공개 `/health`의 `collector`로 상태 확인. [배포·운영](docs/operations.md) |
 | 복원 | **설정한 단일 구독의 검토된 단일·묶음 형상.** NSG/Route Table, HTTP Application Gateway+WAF, Standard Load Balancer+독립 Pool, Front Door Standard의 포함 설정. LAB 소유 태그 불필요, 구독 확인·의존 순서·전체 안전 백업·일회 승인·사후 비교 유지. [정확한 계약·제한](docs/restore.md) |
 
-**현재 공식 선택 항목은 Application Gateway(WAF_v2·HTTP)와 Load Balancer(Standard·공용 TCP/IP Pool) 두 종류다.** 인벤토리에서 발견한 종류나 이전 검토 프로필 전체를 공식 지원으로 취급하지 않는다. WAF Policy·Public IP·독립 Pool은 주 대상과 함께 수집한다. [지원 프로필·제외·검증 기준](docs/target-selection.md)을 확인한다.
+**1차 공식 선택 항목은 Application Gateway, Load Balancer, Front Door(Standard/Premium), Route Table, Network Security Group의 5종이다.** 인벤토리에서 발견한 종류나 이전 검토 프로필 전체를 공식 지원으로 취급하지 않는다. WAF Policy·Public IP·독립 Pool·Front Door 하위 설정은 주 대상과 함께 수집한다. 범위 밖의 기존 백업은 조회·비교할 수 있지만 공식 콘솔에서 새 백업·복원·복제 대상으로 실행하지 않는다. [지원 프로필·제외·검증 기준](docs/target-selection.md)을 확인한다.
+
+2027년 1월 중순 1차 완료를 목표로 품질을 검증한다. 지원 목록 정리와 로컬 회귀 통과만으로 실제 Azure 복구·연결·트래픽 검증이나 1차 완료를 선언하지 않는다. [실제 검증 범위와 남은 항목](docs/validation.md)을 구분한다.
 
 **중요:** Discovery 전체는 “현재 신원에 보이는 구독 범위와 지원 ARG 테이블”을 뜻한다. 테넌트 전체 권한·Entra 객체·관리그룹·데이터·모든 관리 설정의 완전성을 뜻하지 않는다. 리소스 GET에서 빠지는 설정은 유형별 보완 프로필을 추가해야 한다. [범위와 복원 한계](docs/architecture.md), [설정 계약](docs/configuration.md).
 

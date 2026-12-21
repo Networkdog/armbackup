@@ -51,6 +51,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "vault-config", "title": "Vault 구성만 복제", "description": "Vault 설정을 복제합니다. 비밀·키·인증서 값과 RBAC 역할 할당은 복제하지 않습니다.", "effects": {"includeRelated": false}, "portalTodos": ["대상 주체의 권한·네트워크를 설정하고 비밀·키·인증서를 별도 공급·검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

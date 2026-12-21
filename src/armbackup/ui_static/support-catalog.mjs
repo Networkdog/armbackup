@@ -1,4 +1,5 @@
 import catalog from "./resource-support.json" with { type: "json" };
+import { helpTipHtml } from "./action-tooltip.mjs";
 
 export const SUPPORTED_RESOURCES = catalog.resources;
 export const COMPANION_RESOURCES = catalog.companions || [];
@@ -26,6 +27,12 @@ export function resourceBackupCompanions(entry) {
     relatedText: related.length ? related.join(" · ") : "없음",
     dependentText: [...contained, ...inline].join(" · ") || "없음",
   };
+}
+
+export function resourceTypeOptionHtml(entry, checked, { esc, icon }, count = null) {
+  const { relatedText, dependentText } = resourceBackupCompanions(entry);
+  const description = `${entry.scope}\n연관 리소스: ${relatedText}\n종속 리소스: ${dependentText}\n${entry.excluded}`;
+  return `<div class="type-option ${checked ? "checked" : ""}"><label class="type-option-select"><input type="checkbox" data-type="${esc(entry.type)}" ${checked ? "checked" : ""}>${icon(entry.icon)}<strong>${esc(entry.label)}</strong>${count === null ? "" : `<span class="type-option-count">${esc(count)}</span>`}</label>${helpTipHtml(entry.label, description)}</div>`;
 }
 
 export function relatedPolicyResources(resources, current, roots) {

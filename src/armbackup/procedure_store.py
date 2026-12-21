@@ -30,6 +30,7 @@ from importlib.resources import files
 from typing import Any
 
 from armbackup.agent_harness import DATE_GA_API_RE, safe_override_path
+from armbackup.clone_scenarios import validate_clone_scenarios
 from armbackup.contracts import ArmHttpError, BackupError, BrowseArchive, JsonObject, utc_now
 
 PROCEDURES_PREFIX = "console/procedures"
@@ -367,6 +368,7 @@ def validate_procedure_spec(raw: Any) -> JsonObject:
             "customOverrides": custom_overrides,
         },
         "options": options_list,
+        "cloneScenarios": validate_clone_scenarios(raw.get("cloneScenarios", [])),
         "execution": execution,
         "knownRemediations": remediations,
         **({"subresourceProcedures": sub_procs} if sub_procs else {}),
@@ -422,6 +424,11 @@ def _merge_with_defaults(defaults_spec: JsonObject | None, specific_spec: JsonOb
     if not defaults_spec or specific_spec.get("resourceType") == DEFAULTS_SLUG:
         return deepcopy(specific_spec)
     merged = deepcopy(specific_spec)
+    own_scenarios = {item["id"] for item in merged.get("cloneScenarios", [])}
+    merged["cloneScenarios"] = [
+        *[deepcopy(item) for item in defaults_spec.get("cloneScenarios", []) if item["id"] not in own_scenarios],
+        *merged.get("cloneScenarios", []),
+    ]
     def_strips = defaults_spec.get("projection", {}).get("stripPaths") or []
     own_strips = merged["projection"]["stripPaths"]
     merged["projection"]["stripPaths"] = list(dict.fromkeys([*def_strips, *own_strips]))

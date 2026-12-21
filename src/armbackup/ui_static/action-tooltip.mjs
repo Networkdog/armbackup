@@ -9,6 +9,12 @@ let hideTimer = 0;
 let pointerInAnchor = false;
 let pointerInTooltip = false;
 
+export function helpTipHtml(label, text) {
+  const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+  return `<button type="button" class="help-tip" data-help-tip data-tooltip="${escape(text)}" aria-label="${escape(label)} 도움말">?</button>`;
+}
+
 function clearHideTimer() {
   if (hideTimer) {
     globalThis.clearTimeout(hideTimer);
@@ -196,6 +202,12 @@ export function initActionTooltips(doc = globalThis.document) {
   }, true);
 
   doc.addEventListener("click", (event) => {
+    const help = event.target?.closest?.("[data-help-tip]");
+    if (help) {
+      event.preventDefault();
+      showTooltipFor(help);
+      return;
+    }
     const disabledControl = event.target?.closest?.('[aria-disabled="true"]');
     if (disabledControl) {
       event.preventDefault();

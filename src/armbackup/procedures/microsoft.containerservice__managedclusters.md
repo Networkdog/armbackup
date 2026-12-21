@@ -61,6 +61,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "aks-config", "title": "클러스터 구성 재생성", "description": "클러스터 제어 평면 구성을 재생성합니다. Kubernetes 워크로드·볼륨 데이터는 별도 복구 대상입니다.", "effects": {"includeRelated": true}, "portalTodos": ["지원 Kubernetes 버전·Identity 권한·네트워크·이미지 접근을 확인하고 워크로드·볼륨을 별도 복구하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

@@ -141,12 +141,18 @@ test("a full resource ID selects only that resource, not its siblings or all of 
 test("new targets and update targets have opposite existence requirements", () => {
   const { state } = setup();
   assert.throws(() => createPlan(state, "nsg-prod-web", "nsg-prod-web"), /이미 있거나/);
-  assert.throws(() => updatePlan(state, "pip-prod-legacy"), /존재하지/);
-  assert.throws(() => updatePlan(state, "sql-prod-primary"), /현재 상태/);
-  assert.throws(() => createPlan(state, "sql-prod-primary"), /현재 상태/);
+  assert.throws(() => updatePlan(state, "pip-prod-legacy"), /1차 지원 범위 밖/);
+  assert.throws(() => updatePlan(state, "sql-prod-primary"), /1차 지원 범위 밖/);
+  assert.throws(() => createPlan(state, "sql-prod-primary"), /1차 지원 범위 밖/);
   assert.throws(() => makeTargetId(state, resource(state, "nsg-prod-web"), "rg-network", "../escape"), DemoError);
   assert.throws(() => prepareRestore(state, { resourceId: resource(state, "nsg-prod-web").id, runId: state.runs[0].id, mode: "upsert" }), DemoError);
-  assert.equal(createPlan(state, "pip-prod-legacy", "pip-prod-legacy").mode, "create");
+  const id = resource(state, "nsg-prod-web").id.toLowerCase();
+  state.current[id] = { status: "error", code: "AuthorizationFailed" };
+  assert.throws(() => updatePlan(state), /현재 상태/);
+  assert.throws(() => createPlan(state), /현재 상태/);
+  state.current[id] = { status: "missing", confirmed: true };
+  assert.throws(() => updatePlan(state), /존재하지/);
+  assert.equal(createPlan(state, "nsg-prod-web", "nsg-prod-web").mode, "create");
 });
 
 test("update stores an exact current safety snapshot BEFORE applying the selected backup", async () => {
@@ -207,7 +213,9 @@ test("new creation preserves source and records target absence before adding the
 
 test("creation of a deleted resource records absence without inventing a current configuration", async () => {
   const { store } = setup();
-  const plan = createPlan(store.state, "pip-prod-legacy", "pip-prod-legacy");
+  const source = resource(store.state, "nsg-prod-web");
+  store.state.current[source.id.toLowerCase()] = { status: "missing", confirmed: true };
+  const plan = createPlan(store.state, source.name, source.name);
   await executeRestore(store, plan, undefined, NOW);
   assert.equal(store.state.runs[0].snapshots.length, 0);
   assert.equal(store.state.runs[0].absences.length, 1);

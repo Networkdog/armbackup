@@ -1,4 +1,5 @@
 import { backupHealth, relativeTime } from "./backup-view.mjs";
+import { helpTipHtml } from "./action-tooltip.mjs";
 import {
   renderAgentExecutionPipeline,
   renderAgentMemoryDialogBody,
@@ -671,6 +672,21 @@ function collectActionInputs(model, graph, selected, subnetLookup = null) {
   return { overrides, referenceBindings, hasBackendPools, activeLbPools, placeholderIps, deferredPortal };
 }
 
+export function cloneScenarioInput(model) {
+  if (model.mode !== "clone" || !model.cloneScenarioId) return null;
+  const id = model.cloneScenarioId;
+  if (id === "custom") {
+    const prompt = String(model.cloneScenarioPrompt || "").trim();
+    if (prompt.length < 10 || prompt.length > 4000) throw new Error("사용자 정의 복제 프롬프트를 10~4000자로 입력하세요.");
+    return { id, prompt };
+  }
+  const inputs = model.cloneScenarioInputs || {};
+  const readdress = (model.cloneScenarioCatalogs?.[0]?.scenarios || [])
+    .find((scenario) => scenario.id === id)?.effects?.readdressVnet;
+  if (readdress && !String(inputs.addressPrefix || "").trim()) throw new Error("VNet 복제에 사용할 새 CIDR 주소 대역을 입력하세요.");
+  return { id, ...(readdress ? { inputs: { addressPrefix: String(inputs.addressPrefix).trim() } } : {}) };
+}
+
 export function bundleReviewInput(model, graph, subnetLookup = null) {
   if (!model.runId || model.runId === "current") throw new Error("복원 기준 백업을 먼저 선택하세요.");
   const selected = bundleSelection(graph, model.selected, model.includeRelated, model.excludedRelated);
@@ -695,6 +711,7 @@ export function bundleReviewInput(model, graph, subnetLookup = null) {
     }
   }
   const clone = model.mode === "clone";
+  const scenario = cloneScenarioInput(model);
   const rawTicket = String(model.ticket ?? "").trim();
   const rawReason = String(model.reason ?? "").trim();
   if (rawTicket && (rawTicket.length < 3 || String(model.ticket).length > 80)) {
@@ -727,6 +744,7 @@ export function bundleReviewInput(model, graph, subnetLookup = null) {
     ...(deferredPortal.length ? { deferredPortal } : {}),
     ...(model.mode === "update" && ["keep-current", "block"].includes(model.immutableConflict) ? { immutableConflict: model.immutableConflict } : {}),
     ...(model.failureContext && typeof model.failureContext === "object" ? { failureContext: model.failureContext } : {}),
+    ...(scenario ? { cloneScenario: scenario } : {}),
     ...(clone && nameMode === "prefix" && model.clonePrefix ? { clonePrefix: model.clonePrefix } : {}),
     ...(clone && model.targetGroup ? { targetSubscriptionId: model.targetSubscription, targetResourceGroup: model.targetGroup } : {}) };
 }
@@ -880,6 +898,7 @@ export class BundlePanel {
       mode: intent === "clone" ? "clone" : "update", cloneNameMode: "prefix", clonePrefix: "copy", cloneSuffix: "copy", cloneSequence: "", targetSubscription: "", targetGroup: "",
       ticket: "", reason: "", ack: true, confirmGroup: "", approved: false,
       plan: null, result: null, error: "", busy: false,
+      cloneScenarioId: "", cloneScenarioInputs: {}, cloneScenarioPrompt: "", cloneScenarioCatalogs: [],
     };
     this.model = model || {};
     for (const [name, value] of Object.entries(defaults)) if (!Object.hasOwn(this.model, name)) this.model[name] = value;
@@ -977,6 +996,10 @@ export class BundlePanel {
     this.model.failureContext = null;
     this.model.deferredPortal = {};
     this.model.configuredCerts = {};
+    this.model.cloneScenarioId = "";
+    this.model.cloneScenarioInputs = {};
+    this.model.cloneScenarioPrompt = "";
+    this.model.cloneScenarioCatalogs = [];
     this.agentAnalysis = null;
     this.forceNextReplan = false;
     this.prefilledKeys?.clear();
@@ -1009,7 +1032,7 @@ export class BundlePanel {
       this.model.selected = [...resourceIds];
     }
     if (runId) this.model.runId = runId;
-    if (selectionChanged || modeChanged) {
+    if (runChanged || selectionChanged || modeChanged) {
       this.resetContextInputs();
     }
     if (runChanged || selectionChanged || modeChanged) {
@@ -1115,6 +1138,9 @@ export class BundlePanel {
       m.includeRelated !== false ? "1" : "0",
       (m.excludedRelated || []).map(key).sort().join(","),
       m.immutableConflict || "keep-current",
+      m.cloneScenarioId || "",
+      JSON.stringify(m.cloneScenarioInputs || {}),
+      m.cloneScenarioPrompt || "",
     ].join("|");
     return `${m.runId || ""}::${m.mode || ""}::${(m.selected || []).map(key).sort().join(",")}::${branchSig}`;
   }
@@ -1210,6 +1236,7 @@ export class BundlePanel {
     if (!this.embedded || !this.alive || !this.graph || this.preAnalyzing) return;
     const m = this.model;
     if (!m || m.plan || m.result || m.busy || this.isJobRunning() || this.autoReviewPending) return;
+    if (m.mode === "clone" && m.cloneScenarioId === "custom") return;
     if (!m.runId || m.runId === "current" || typeof this.api?.bundleReview !== "function") return;
     if (m.mode === "clone" && typeof this.api?.restoreTargets === "function") {
       const t = this.targets;
@@ -1236,9 +1263,13 @@ export class BundlePanel {
       this.model.plan = plan;
       if (plan?.agentPlan) this.applyAgentAnalysis(plan.agentPlan);
       this.render();
-    }).catch(() => {
+    }).catch((error) => {
       if (!this.alive || epoch !== this.planEpoch) return;
       this.autoReviewPending = false;
+      if (m.cloneScenarioId) {
+        this.model.error = error instanceof Error ? error.message : "복제 시나리오 계획 검증 실패";
+        this.notify?.({ key: "clone-scenario-plan", level: "error", message: this.model.error, details: error?.details || null });
+      }
       if (this.alive) this.render();
     });
   }
@@ -1304,6 +1335,7 @@ export class BundlePanel {
           clonePrefix: this.model.clonePrefix || "copy",
           ...(this.model.failureContext ? { failureContext: this.model.failureContext } : {}),
           ...(forceReplanFlag ? { forceReplan: true } : {}),
+          ...(cloneScenarioInput(this.model) ? { cloneScenario: cloneScenarioInput(this.model) } : {}),
         });
         if (!this.alive || version !== this.generation) return;
         const graph = res?.graph;
@@ -1311,6 +1343,7 @@ export class BundlePanel {
           throw new Error("사전 분석 관계 데이터 형식이 올바르지 않습니다.");
         }
         this.graph = graph;
+        this.model.cloneScenarioCatalogs = Array.isArray(res.cloneScenarioCatalogs) ? res.cloneScenarioCatalogs : [];
         this.model.selected = this.model.selected.filter((id) => graph.nodes.some((node) => key(node.id) === key(id)));
         if (["create", "update", "clone"].includes(res.resolvedMode)) {
           this.model.mode = res.resolvedMode;
@@ -2014,7 +2047,7 @@ export class BundlePanel {
           <button type="button" class="segmented-choice ${!sharedMode ? "active" : ""}" data-shareable-choice="clone" data-shareable-id="${esc(edge.to)}" aria-pressed="${!sharedMode}" ${locked}>새 리소스로 함께 복제 (+1단계 추가)</button>
           <button type="button" class="segmented-choice ${sharedMode ? "active" : ""}" data-shareable-choice="share" data-shareable-id="${esc(edge.to)}" aria-pressed="${sharedMode}" ${locked}>원본 그대로 공유 (생성 생략)</button>
         </div>
-        <small class="field-hint">${sharedMode ? "새 정책 생성 단계를 생략하고 원본 정책 공유 참조를 유지합니다." : "실행 계획 선행 단계에서 새 정책 리소스를 함께 생성한 뒤 주 리소스에 연결합니다."}</small>
+        ${helpTipHtml("연관 정책 분기", sharedMode ? "새 정책 생성 단계를 생략하고 원본 정책 공유 참조를 유지합니다." : "실행 계획 선행 단계에서 새 정책 리소스를 함께 생성한 뒤 주 리소스에 연결합니다.")}
       </div>`;
     }).join("");
   }
@@ -2036,9 +2069,10 @@ export class BundlePanel {
           <div class="plan-subsection-title-group">
             <h3 class="plan-subsection-title">계획 분기 및 대상 환경</h3>
             ${boundaryBadge}
-            <span class="plan-subsection-caption">배포 경계·이름 규칙·공유 여부에 따라 아래 실행 계획과 단계별 맞춤 옵션이 분기됩니다</span>
+            ${helpTipHtml("계획 분기 및 대상 환경", "배포 경계·이름 규칙·공유 여부에 따라 실행 계획과 단계별 맞춤 옵션이 달라집니다.")}
           </div>
         </div>
+        ${this.cloneScenarioSectionHtml(locked)}
         ${this.targetFields(locked, { includePrefix: true })}
         ${branchExtras ? `<div class="smart-clone-grid">${branchExtras}</div>` : ""}
       </div>`;
@@ -2060,21 +2094,56 @@ export class BundlePanel {
     </div>`;
   }
 
-  planStatusBadgeHtml(stepCount) {
+  cloneScenarioSectionHtml(locked) {
+    const m = this.model;
+    if (m.mode !== "clone") return "";
+    const catalogs = m.cloneScenarioCatalogs || [];
+    if (!catalogs.length) return "";
+    const choices = (catalogs[0].scenarios || []).filter((scenario) =>
+      catalogs.every((catalog) => (catalog.scenarios || []).some((item) => item.id === scenario.id)));
+    const selected = m.cloneScenarioId || "current-options";
+    const rows = [...choices, {
+      id: "custom", title: "사용자 정의 · 프롬프트로 계획 수립",
+      description: "정의된 시나리오에 없는 목적·범위·연결 조건을 입력합니다. Foundry Agent가 허용된 구성 작업을 계획하고 서버가 검증합니다.",
+    }].map((scenario) => `<div class="clone-scenario-choice">
+      <label><input type="radio" name="clone-scenario" value="${esc(scenario.id)}" ${selected === scenario.id ? "checked" : ""} ${locked}>
+      <strong>${esc(scenario.title)}</strong></label>
+      ${scenario.description ? helpTipHtml(scenario.title, scenario.description) : ""}
+    </div>`).join("");
+    const chosen = choices.find((s) => s.id === selected);
+    const inputHtml = selected === "custom"
+      ? `<label class="field"><span class="field-label">복제 목적과 조건</span><textarea id="clone-scenario-prompt" rows="4" minlength="10" maxlength="4000" placeholder="예: 개발용 Spoke를 복제하고 운영 네트워크와 연결하지 마. NSG는 복제하고 DNS는 개발용으로 변경해줘." ${locked}>${esc(m.cloneScenarioPrompt || "")}</textarea><small class="field-hint">필수 입력이나 지원하지 않는 자동 작업이 있으면 실행을 차단합니다. 입력 중에는 에이전트를 호출하지 않습니다.</small></label>`
+      : chosen?.effects?.readdressVnet
+        ? `<label class="field"><span class="field-label">새 VNet 주소 대역 (CIDR)</span><input id="clone-scenario-prefix" type="text" value="${esc(m.cloneScenarioInputs?.addressPrefix || "")}" placeholder="예: 10.80.0.0/16" ${locked}><small class="field-hint">원본 단일 주소 공간과 같은 IP 버전·prefix 길이로 입력합니다. 서브넷 주소를 함께 변환하며 UDR·DNS·외부 연결은 별도 검토합니다.</small></label>`
+        : "";
+    const todos = chosen?.portalTodos || [];
+    const role = catalogs.find((c) => c.observedRole)?.observedRole;
+    const roleLabel = {
+      "unknown": "백업에 피어링 정보 없음 · 현재 상태 확인 필요",
+      "standalone": "백업 시점 피어링 없음",
+      "spoke-candidate": "원격 게이트웨이 사용 · Spoke 후보",
+      "hub-candidate": "게이트웨이 전이 허용 · Hub 후보",
+      "connected": "백업 시점 피어링 있음 · Hub/Spoke 역할 확인 필요",
+    }[role] || "";
+    return `<fieldset class="clone-scenario-section">
+      <legend class="plan-subsection-title">복제 시나리오</legend>
+      ${roleLabel ? `<p class="field-hint">${esc(roleLabel)} · 백업 관측값이며 현재 연결 상태의 보장은 아닙니다.</p>` : ""}
+      <div class="clone-scenario-choices">${rows}</div>
+      ${inputHtml}
+      ${todos.length ? `<div class="clone-scenario-followup"><strong>자동 실행하지 않는 후속 작업</strong><ul class="plan-flat-list">${todos.map((t) => `<li>${esc(t)}</li>`).join("")}</ul></div>` : ""}
+    </fieldset>`;
+  }
+
+  planStatusBadgeHtml() {
     const plan = this.model?.plan;
-    if (plan) {
-      const confirmedLen = Array.isArray(plan.agentPlan?.steps) && plan.agentPlan.steps.length
-        ? plan.agentPlan.steps.length
-        : (Array.isArray(plan.actions) ? plan.actions.length : stepCount);
-      return `<span class="side-badge verified">${confirmedLen}단계 확정</span>`;
-    }
+    if (plan) return "";
     if (this.autoReviewPending) {
       return `<span class="side-badge step-current">서버·에이전트 검증 중…</span>`;
     }
     if (this.planStale) {
       return `<span class="side-badge status-warning">옵션 변경됨 · 확정 전 미리보기</span>`;
     }
-    return `<span class="count-pill">위상 순서 ${stepCount}단계</span>`;
+    return "";
   }
 
   unifiedPlanZoneHtml(locked, orderedSteps = null, optionNotesBySource = null, optionsByStepNum = null) {
@@ -2197,31 +2266,6 @@ export class BundlePanel {
     const learnRefs = Array.isArray(agentPlan?.learnReferences)
       ? agentPlan.learnReferences.filter((r) => typeof r?.url === "string" && r.url.startsWith("https://learn.microsoft.com/"))
       : [];
-    const planVer = Number(agentPlan?.planVersion) || 1;
-    const isFoundry = agentPlan?.engineMode === "foundry-agent" || agentPlan?.provider === "foundry";
-    const isRunbook = agentPlan?.engineMode === "procedure-runbook";
-    const loopTurns = Number(agentPlan?.loopTurns) || 0;
-    const harnessBadge = agentPlan?.harnessVersion
-      ? `<span class="count-pill agent-harness-pill" title="모델 출력 스키마 정규화 및 ARM ID·경로 그라운딩 검증 완료">${icon("shield")}${esc(isFoundry && loopTurns > 0 ? `하네스 v${agentPlan.harnessVersion} · 검증 ${loopTurns}회` : `하네스 v${agentPlan.harnessVersion} · 스키마 검증됨`)}</span>`
-      : "";
-    const learnBadge = learnRefs.length
-      ? `<span class="count-pill agent-planstore-pill is-hit" title="Microsoft Learn MCP 공식 문서를 조회하여 계획·옵션을 검증했습니다">${icon("globe")}Learn MCP 참조 ${learnRefs.length}건</span>`
-      : "";
-    const ps = agentPlan?.planStore && typeof agentPlan.planStore === "object" ? agentPlan.planStore : null;
-    const psGen = Number(ps?.blueprintGeneration) || 1;
-    const planStoreBadge = ps?.cacheHit
-      ? `<span class="count-pill agent-planstore-pill is-hit" title="Storage Account에 저장된 검증 계획을 즉시 참조했습니다">${icon("storage")}저장 계획 빠른 참조 · 세대 v${psGen}</span>`
-      : (ps?.blueprintMaturity === "battle-hardened" || ps?.blueprintMaturity === "verified" || psGen > 1)
-        ? `<span class="count-pill agent-planstore-pill is-evolved" title="Storage Account에 축적된 진화 계획 청사진을 반영했습니다">${icon("storage")}진화 계획 세대 v${psGen}</span>`
-        : ps?.stored
-          ? `<span class="count-pill agent-planstore-pill" title="수립된 계획을 다음번 빠른 참조를 위해 Storage Account에 저장했습니다">${icon("storage")}Storage 계획 저장됨</span>`
-          : "";
-    const engineLabel = isFoundry
-      ? `Foundry Agent${agentPlan.model ? ` · ${agentPlan.model}` : ""}`
-      : (isRunbook ? "절차 Runbook · LLM 미사용" : "적응형 제어 평면 에이전트");
-    const engineBadge = agentPlan
-      ? `<span class="agent-engine-badge ${isFoundry ? "is-foundry" : "is-adaptive"}">${icon(isRunbook ? "logs" : "spark")}${esc(engineLabel)}</span><span class="count-pill">계획 v${planVer}</span>${harnessBadge}${planStoreBadge}${learnBadge}`
-      : "";
     const memoryBtn = agentPlan
       ? `<a class="button small ghost" href="#admin">${icon("sliders")}절차 Runbook</a><button type="button" class="button small ghost" data-bundle="agent-memory">${icon("storage")}진화 메모리${recalled.length ? ` (${recalled.length})` : ""}</button>`
       : "";
@@ -2229,7 +2273,7 @@ export class BundlePanel {
       ? `<span class="count-pill" title="분기에 따라 새 리소스 생성 단계를 생략하고 원본 리소스를 공유 참조합니다">원본 공유 유지: ${esc(skippedSharedNames.join(", "))}</span>`
       : "";
     const strategyHtml = (agentPlan?.strategy || agentPlan?.summary)
-      ? `<p class="agent-strategy-text">${esc(agentPlan.strategy || agentPlan.summary)}</p>`
+      ? helpTipHtml("실행 계획", agentPlan.strategy || agentPlan.summary)
       : "";
     const fallbackHtml = agentPlan?.fallbackReason
       ? `<p class="agent-fallback-note" role="note">${icon("info")}<span>Foundry 원격 호출 대신 로컬 적응형 계획 엔진으로 전환했습니다 (${esc(agentPlan.fallbackReason)}). 단계별 피드백 보정과 진화 메모리는 동일하게 동작합니다.</span></p>`
@@ -2306,14 +2350,13 @@ export class BundlePanel {
       <div class="plan-subsection-head">
         <div class="plan-subsection-title-group">
           <h3 class="plan-subsection-title">단계별 실행 계획 및 맞춤 옵션</h3>
-          ${engineBadge}
-          <span id="unified-plan-status-slot">${this.planStatusBadgeHtml(ledgerRows.length)}</span>
+          ${strategyHtml}
+          <span id="unified-plan-status-slot">${this.planStatusBadgeHtml()}</span>
           ${skippedChip}
         </div>
         ${memoryBtn}
       </div>
       ${showDest ? `<p class="clone-destination">${icon("arrow")}확정 대상 위치 · ${esc(plan.target.subscriptionName)} / <b>${esc(plan.target.resourceGroup)}</b></p>` : ""}
-      ${strategyHtml}
       ${fallbackHtml}
       ${learnDrawerHtml}
       ${recalledHtml}
@@ -2643,7 +2686,7 @@ export class BundlePanel {
     } else if (nameMode === "suffix") {
       bodyHtml = `<div class="smart-clone-grid"><label class="field"><span class="field-label">이름 접미사${m.targetGroup ? " (선택)" : ""}</span><input type="text" id="bundle-suffix" maxlength="30" value="${esc(m.cloneSuffix || "")}" placeholder="${m.targetGroup ? "비워 두면 원본 이름 유지" : "예: copy, dr, blue, v2"}" ${locked}></label></div>`;
     } else if (nameMode === "sequence") {
-      bodyHtml = `<div class="smart-clone-grid"><div class="field"><label for="bundle-sequence" class="field-label">일련 번호</label><div class="sequence-input-row"><button type="button" class="button small seq-step-btn" data-seq-step="-1" aria-label="일련 번호 1 감소" ${locked}>−</button><input type="text" id="bundle-sequence" inputmode="numeric" maxlength="8" value="${esc(m.cloneSequence || "")}" placeholder="예: 02, 001" ${locked}><button type="button" class="button small seq-step-btn" data-seq-step="1" aria-label="일련 번호 1 증가" ${locked}>+</button></div><small class="field-hint">원본 이름 끝의 번호(예: -01)를 바꾸거나, 번호가 없으면 뒤에 붙입니다.</small></div></div>`;
+      bodyHtml = `<div class="smart-clone-grid"><div class="field"><div class="field-label"><label for="bundle-sequence">일련 번호</label>${helpTipHtml("일련 번호", "원본 이름 끝의 번호(예: -01)를 바꾸거나, 번호가 없으면 뒤에 붙입니다.")}</div><div class="sequence-input-row"><button type="button" class="button small seq-step-btn" data-seq-step="-1" aria-label="일련 번호 1 감소" ${locked}>−</button><input type="text" id="bundle-sequence" inputmode="numeric" maxlength="8" value="${esc(m.cloneSequence || "")}" placeholder="예: 02, 001" ${locked}><button type="button" class="button small seq-step-btn" data-seq-step="1" aria-label="일련 번호 1 증가" ${locked}>+</button></div></div></div>`;
     } else if (nameMode === "direct") {
       const directMap = m.directNames || {};
       const fields = orderedNodes.map((node) => {
@@ -2675,7 +2718,7 @@ export class BundlePanel {
     const prefixMarkup = includePrefix ? this.cloneNamingFieldHtml(locked) : "";
     if (!t || (t.loading && !t.loaded)) return `<div class="operation-strip" role="status"><span class="spinner"></span>복제할 수 있는 구독·리소스 그룹을 조회하고 있습니다.</div>${prefixMarkup}`;
     if (t.error) return `<div class="notice error" role="alert">${esc(t.error)}</div><button class="button small" data-bundle="retarget" ${locked}>${icon("refresh")}대상 다시 조회</button>${prefixMarkup}`;
-    if (!t.enabled) return `${prefixMarkup}<small class="field-hint">구성된 범위 안에서 새 리소스 이름을 지정해 복제합니다.</small>`;
+    if (!t.enabled) return `${prefixMarkup}${helpTipHtml("복제 대상", "구성된 범위 안에서 새 리소스 이름을 지정해 복제합니다.")}`;
     const { subLabel, sourceRg, effectiveRegion } = this.targetContextInfo();
     const crossSub = Boolean(m.targetSubscription && m.targetSubscription.toLowerCase() !== t.currentSubscription.toLowerCase());
     const segments = m.targetGroup
@@ -3649,7 +3692,7 @@ export class BundlePanel {
       badgeEl.textContent = stepInfo.badgeText;
     }
     const numEl = step3.querySelector?.(".restore-step-num");
-    if (numEl) numEl.innerHTML = stepInfo.state === "completed" && !step3Expanded ? icon("check") : "03";
+    if (numEl) numEl.innerHTML = stepInfo.state === "completed" ? icon("check") : "03";
   }
 
   syncPlanPaneAfterInput(hadPlan) {
@@ -3660,7 +3703,7 @@ export class BundlePanel {
         const orderedSteps = this.orderedPlanNodes();
         const statusSlot = this.root?.querySelector?.("#unified-plan-status-slot");
         if (statusSlot) {
-          statusSlot.innerHTML = this.planStatusBadgeHtml(orderedSteps.length);
+          statusSlot.innerHTML = this.planStatusBadgeHtml();
         } else {
           const planZone = this.root?.querySelector?.("#unified-plan-zone");
           if (planZone && !planZone.querySelector?.("input, textarea, select")) {
@@ -3789,6 +3832,17 @@ export class BundlePanel {
     if (this.model.busy) return;
     const target = event.target;
     const hadPlan = Boolean(this.model.plan);
+    if (target.id === "clone-scenario-prompt" || target.id === "clone-scenario-prefix") {
+      if (target.id === "clone-scenario-prompt") this.model.cloneScenarioPrompt = target.value;
+      else {
+        this.model.cloneScenarioInputs ||= {};
+        this.model.cloneScenarioInputs.addressPrefix = target.value;
+      }
+      this.invalidate();
+      this.syncPlanPaneAfterInput(hadPlan);
+      this.updateGates();
+      return;
+    }
     if (target.dataset?.directName) {
       this.model.directNames ||= {};
       this.autoPrefilledDirectNames ||= new Map();
@@ -3927,6 +3981,27 @@ export class BundlePanel {
   async change(event) {
     const target = event.target, m = this.model;
     if (m.busy || this.isJobRunning()) return;
+    if (target.id === "bundle-related" || target.dataset.bundleRelated || target.dataset.shareableMode
+        || target.dataset.restoreCompanion || target.id === "bundle-pool-mode"
+        || target.dataset.deferToggle?.startsWith("companion:")) {
+      if (m.mode === "clone" && m.cloneScenarioId && m.cloneScenarioId !== "custom") m.cloneScenarioId = "current-options";
+    }
+    if (target.name === "clone-scenario") {
+      m.cloneScenarioId = target.value;
+      m.error = "";
+      m.result = null;
+      const scenario = (m.cloneScenarioCatalogs?.[0]?.scenarios || []).find((s) => s.id === target.value);
+      if (typeof scenario?.effects?.includeRelated === "boolean") {
+        m.includeRelated = scenario.effects.includeRelated;
+        m.excludedRelated = [];
+      }
+      if (scenario?.effects?.backendPoolMode) m.backendPoolMode = scenario.effects.backendPoolMode;
+      this.syncCloneConstraints();
+      this.invalidate();
+      this.render();
+      this.root.querySelector(`[name="clone-scenario"][value="${m.cloneScenarioId}"]`)?.focus({ preventScroll: true });
+      return;
+    }
     if (target.dataset.deferToggle) {
       const itemKey = target.dataset.deferToggle;
       m.deferredPortal ||= {};
@@ -4298,6 +4373,7 @@ export class BundlePanel {
     if (shareChoice?.dataset?.shareableChoice && !shareChoice.disabled && !this.model.busy) {
       const id = shareChoice.dataset.shareableId;
       const val = shareChoice.dataset.shareableChoice;
+      if (this.model.cloneScenarioId && this.model.cloneScenarioId !== "custom") this.model.cloneScenarioId = "current-options";
       this.model.includeRelated = true;
       this.model.excludedRelated = val === "share"
         ? [...new Set([...(this.model.excludedRelated || []), id])]
@@ -4310,6 +4386,7 @@ export class BundlePanel {
     const poolChoice = event.target.closest?.("[data-pool-choice]");
     if (poolChoice?.dataset?.poolChoice && !poolChoice.disabled && !this.model.busy) {
       const val = poolChoice.dataset.poolChoice;
+      if (this.model.cloneScenarioId && this.model.cloneScenarioId !== "custom") this.model.cloneScenarioId = "current-options";
       this.model.backendPoolMode = val;
       this.invalidate();
       this.render();
@@ -4427,6 +4504,8 @@ export class BundlePanel {
         const plan = await this.api.bundleReview(bundleReviewInput(m, this.graph, subnetLookup));
         if (this.alive) {
           m.plan = plan;
+          if (typeof plan.includeRelated === "boolean") m.includeRelated = plan.includeRelated;
+          if (plan?.agentPlan) this.applyAgentAnalysis(plan.agentPlan);
           this.planStale = false;
           if (m.stepOverrides) delete m.stepOverrides;
           scrollTargetStep = 3;

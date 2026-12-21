@@ -49,6 +49,10 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "firewall-shared-policy", "title": "기존 정책으로 새 Firewall 생성", "description": "지원되는 경계에서 기존 Firewall Policy를 재사용합니다. 기존 UDR은 변경하지 않습니다.", "effects": {"includeRelated": false}, "portalTodos": ["UDR next hop과 DNS·SNAT·DNAT 및 실제 트래픽 경로를 별도 검증하세요."]},
+    {"id": "firewall-new-policy", "title": "Firewall과 정책 동반 복제", "description": "백업된 정책과 전용 자원을 함께 복제합니다. 원본 네트워크의 라우팅 전환은 하지 않습니다.", "effects": {"includeRelated": true}, "portalTodos": ["복제 Firewall로 연결할 대상 네트워크의 UDR·DNS를 명시적으로 설정하고 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

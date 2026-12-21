@@ -39,6 +39,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "nsg-template", "title": "미연결 보안 규칙 템플릿", "description": "NSG 구성만 새로 생성하며 기존 서브넷·NIC 연결은 변경하지 않습니다.", "effects": {"includeRelated": false}, "portalTodos": ["주소·ASG 참조를 검토한 뒤 대상 서브넷·NIC에 연결하고 유효 보안 규칙을 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

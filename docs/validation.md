@@ -6,6 +6,16 @@
 
 ## 후속 화면·저장 뷰·App Service 검증
 
+### 2026-12-21 1차 완료 준비 — 5종 집중·UI 간소화 로컬 검증
+
+- **범위:** 공식 콘솔의 주 대상을 Application Gateway, Load Balancer, Front Door Standard/Premium, Route Table, NSG로 제한했다. Public IP·WAF Policy·LB Pool·Front Door 하위 설정의 동반 수집은 유지한다. 범위 밖 과거 백업은 삭제하지 않고 조회·비교만 허용한다. 기존 정책·오래된 캐시·이전에 승인한 계획으로 새 실행을 우회하지 못하는 회귀를 추가했다. 저수준 프로필/에이전트의 기존 회귀는 테스트 전용 카탈로그로 분리해 유지하며 공식 5종 지원 검증과 혼동하지 않는다.
+- **기능 시나리오:** 5종 × 업데이트 복원/삭제 후 재생성/독립 복제의 15개 모의 ARM 시나리오에서 백업 무결성, 안전 백업, 적용 결과를 확인했다. 독립 복제는 원본 보존을 검사한다. 기존 회귀와 함께 LB Pool·Public IP 동반 수집, Front Door 하위 적용 순서, Failed/Canceled 백업 허용, Updating 제외, 권한 실패 항목의 격리·부분 백업, 정책 재저장 요구, 범위 밖 개별 실행 거부를 검증했다.
+- **명령 결과:** `.venv\Scripts\python.exe -m pytest -q` **554 passed**; `node --test tests\*.test.mjs` **230 pass, 0 fail**; `.venv\Scripts\python.exe -m ruff check src tests` 통과; `.venv\Scripts\python.exe -m mypy src` **37개 소스 파일 오류 없음**. 이 저장소에는 별도 frontend npm 빌드가 없으므로 기존 Python·Node 검증을 사용했다.
+- **화면:** 실제 로컬 프리뷰의 설정 화면과 실제 BundlePanel 컴포넌트에 주입한 명시적 검증용 고정 데이터를 브라우저에서 확인했다. 설정 선택지는 17개에서 5개로 줄었고 종류별 인라인 설명 51개는 도움말로 이동했다. 320/390/1024/1440 폭에서 문서 가로 넘침 0, 종류 카드 잘림·도움말 겹침 0이었다. 새 예시 설정의 본문 DOM은 127개였으며 이름 없는 버튼·중복 ID·양수 tabindex는 없었다.
+- **상호작용·접근성 점검:** 도움말의 클릭·Enter·Space 열기, Escape·바깥 클릭 닫기와 체크박스 값 보존을 확인했다. 도움말 크기는 27×27 CSS px, 표본 텍스트 명암비는 약 6.24:1이었다. Windows 강제 색상에서 테두리·텍스트가 유지됐다. 완료 단계는 접힘/펼침 모두 좌측 체크와 접근성용 `완료`를 유지하고 `선택 완료` 배지는 표시하지 않았다. 계획 제목 옆 기술 배지는 없고 검증 중·옵션 변경·로딩 중 실행 잠금·권한 오류는 유지됐다. 버튼 묶음의 `flex-end` 정렬을 확인했다.
+- **검증 한계:** DOM 계측과 브라우저 동작으로 변경 영역을 점검했으며 별도 frontend 의존성이 필요한 공용 inventory CLI 전체를 실행한 것은 아니다. light/dark 색상 선호를 각각 주입했지만 제품은 기존 `color-scheme: light`를 유지한다. 다크 테마 신규 지원·전체 접근성 적합성 인증 결과가 아니다. 서버 기반 부분 성공의 표현은 회귀 테스트로 확인했으며 실제 호스팅 환경에서 상태를 주입한 결과는 아니다.
+- **남은 1차 인수:** Azure에 배포하거나 리소스를 변경하지 않았다. 5종의 실제 구성으로 백업→변경→복원, 삭제→재생성, 원본을 보존한 복제를 실행하고 ARM 재조회·필요한 연결/트래픽을 확인해야 한다. 다른 RG 복제, 공유 네트워크/정책 보존, 미지원 속성·인증서/비밀의 후속 입력, 403·API 오류·중간 실패 후 복구, 예약 백업과 기존 백업 호환성도 실제 환경에서 확인해야 한다. **2027년 1월 중순 1차 완료를 위한 준비 기록이며 완료 선언이 아니다.**
+
 ### 2026-11-13 KT 환경 첫 실행 — `az webapp identity assign`이 정책에 거부됨
 
 - **증상:** 고객(KT) 환경에서 `deploy-customer.ps1`이 "Web App" 단계의 `az webapp identity assign`에서 `RequestDisallowedByPolicy`(`[KT] App Service apps should disable or restrict public network access`, 효과 Deny)로 중단됐다. 생성 PUT은 통과해 앱은 이미 만들어진 상태였다. 오류 출력의 스크립트 경로가 macOS 형식이었다.

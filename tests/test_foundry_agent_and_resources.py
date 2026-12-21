@@ -1,20 +1,29 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
-from conftest import SID, MemoryEvents
+from conftest import SID, MemoryArchive, MemoryEvents
 
 from armbackup.backup import Backup
+from armbackup.clone_scenarios import (
+    clone_scenario_catalog,
+    readdress_vnet,
+    scenario_fingerprint,
+    validate_clone_scenarios,
+)
 from armbackup.console import ConsoleConfig, LiveConsole
-from armbackup.contracts import ArmHttpError, JsonObject
+from armbackup.contracts import ArmHttpError, BackupError, JsonObject
 from armbackup.discovery import Resource
 from armbackup.foundry_agent import FoundryAgentConfig
 from armbackup.local_archive import LocalArchive
 from armbackup.monitoring import LogsReader
+from armbackup.plan_store import compute_blueprint_key, compute_plan_signature
 from armbackup.resource_profiles import (
     AKS,
     DISK,
@@ -39,6 +48,26 @@ from armbackup.resource_profiles import (
 
 GROUP = "rg-armbackup-unit"
 SCOPE = f"/subscriptions/{SID}/resourceGroups/{GROUP}"
+
+
+@pytest.fixture(autouse=True)
+def legacy_profile_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise generic legacy profile/agent regressions independently of the release catalog."""
+    from armbackup import bundle_console, console, support
+    from armbackup.azure_semantics import RESOURCE_SPECS
+    from armbackup.resource_profiles import PROFILE_APIS, SUPPORTED_TYPES
+
+    roots = [
+        {"type": kind, "apiVersion": PROFILE_APIS[kind],
+         "relatedTypes": list(spec.exclusive_types + spec.shareable_types),
+         "containedTypes": list(spec.contained_types)}
+        for kind, spec in RESOURCE_SPECS.items() if spec.stage == "official"
+    ]
+    for module in (support, console, bundle_console):
+        monkeypatch.setattr(module, "CATALOG", {**support.CATALOG, "resources": roots})
+        monkeypatch.setattr(module, "OFFICIAL_TYPES", {entry["type"] for entry in roots})
+    monkeypatch.setattr(support, "OFFICIAL_BUNDLE_TYPES", SUPPORTED_TYPES)
+    monkeypatch.setattr(bundle_console, "OFFICIAL_BUNDLE_TYPES", SUPPORTED_TYPES)
 
 
 class MultiTypeArm:
@@ -108,6 +137,7 @@ def make_console(
     *,
     foundry: FoundryAgentConfig | None = None,
     reasoner: Any = None,
+    archive: Any = None,
 ) -> LiveConsole:
     from armbackup.config import Config
 
@@ -152,7 +182,7 @@ def make_console(
         foundry=foundry or FoundryAgentConfig(),
     )
     arm = MultiTypeArm()
-    archive = LocalArchive(tmp_path / "archive")
+    archive = archive if archive is not None else LocalArchive(tmp_path / "archive")
     events = MemoryEvents()
     return LiveConsole(
         cfg,
@@ -2064,7 +2094,254 @@ def test_flight_recorder_records_failed_patch_and_prevents_repeating_broken_fix(
     assert "properties.harmlessField" not in kv_proc["spec"]["projection"]["stripPaths"]
 
 
+class ScenarioArchive(MemoryArchive):
+    """BrowseArchive test double; no local filesystem persistence is exercised."""
+
+    def names(self, prefix: str, *, limit: int = 1000) -> list[str]:
+        return sorted(name for name in self.data if name.startswith(prefix))[:limit]
+
+    def get_range(self, name: str, offset: int, length: int) -> bytes:
+        return self.get(name)[offset:offset + length]
+
+    def read_pointer(self, name: str) -> tuple[bytes, str] | None:
+        if name not in self.data:
+            return None
+        content = self.data[name]
+        return content, hashlib.sha256(content).hexdigest()
+
+    def replace_mutable(self, name: str, content: bytes, etag: str | None) -> bool:
+        previous = self.read_pointer(name)
+        if etag != "*" and (previous[1] if previous else None) != etag:
+            return False
+        self.data[name] = content
+        return True
+
+    replace_pointer = replace_mutable
+
+    def list_entries(self, prefix: str, *, limit: int = 10000) -> list[JsonObject]:
+        return [{"name": name, "size": len(self.data[name]), "etag": self.read_pointer(name)[1]}
+                for name in self.names(prefix, limit=limit)]
 
 
+def scenario_console(tmp_path: Any, **kwargs: Any) -> LiveConsole:
+    return make_console(tmp_path, archive=ScenarioArchive(), **kwargs)
 
 
+def _scenario_storage_backup(console: LiveConsole) -> tuple[str, str]:
+    rid = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/stscenario01"
+    console.arm.resources[rid.lower()] = {
+        "id": rid, "name": "stscenario01", "type": STORAGE_ACCOUNT,
+        "location": "koreacentral", "kind": "StorageV2", "sku": {"name": "Standard_LRS"},
+        "properties": {"provisioningState": "Succeeded", "minimumTlsVersion": "TLS1_2",
+                       "publicNetworkAccess": "Enabled"},
+    }
+    console.save_policy(
+        {"id": "scenario-policy"},
+        {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [STORAGE_ACCOUNT], "tags": []}},
+    )
+    return console.backup({"id": "scenario-capture"}, {})["runId"], rid
+
+
+def test_predefined_clone_scenario_changes_actual_body_and_persists_followup(tmp_path: Any) -> None:
+    console = scenario_console(tmp_path)
+    run_id, rid = _scenario_storage_backup(console)
+    analyzed = console.bundle_analyze({"runId": run_id, "resourceIds": [rid], "intent": "clone"})
+    choices = analyzed["cloneScenarioCatalogs"][0]["scenarios"]
+    assert {s["id"] for s in choices} >= {"current-options", "storage-config", "storage-private"}
+    plan = console.bundle_review({
+        "runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "copy",
+        "acknowledgeExternal": True, "cloneScenario": {"id": "storage-private"},
+    })
+    stored = console.archive.get(f"console/bundle-plans/{plan['id']}.json")
+    stored_plan = json.loads(stored)
+    assert stored_plan["actions"][0]["body"]["properties"]["publicNetworkAccess"] == "Disabled"
+    assert plan["cloneScenario"]["id"] == "storage-private"
+    assert plan["agentPlan"]["llmInvoked"] is False
+    assert any("Private Endpoint" in t["portalGuide"] for t in plan["portalTodos"])
+    outcome = console.bundle_restore(
+        {"id": "22222222-3333-4444-5555-666666666660", "writeAttempted": False},
+        {"planId": plan["id"], "approvalSha256": plan["approvalSha256"]},
+    )
+    assert outcome["status"] == "Succeeded"
+    clone_id = plan["actions"][0]["resourceId"]
+    assert console.arm.resources[clone_id.lower()]["properties"]["publicNetworkAccess"] == "Disabled"
+    assert console.arm.resources[rid.lower()]["properties"]["publicNetworkAccess"] == "Enabled"
+    assert outcome["portalTodos"] == plan["portalTodos"]
+    detail = console.procedure_detail(STORAGE_ACCOUNT)
+    revised = detail["markdown"].replace('"id": "storage-private"', '"id": "operator-isolated"')
+    assert revised != detail["markdown"]
+    console.save_procedure_markdown({"slug": detail["slug"], "markdown": revised, "summary": "운영 시나리오 추가"})
+    revised_plan = console.bundle_review({
+        "runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "next",
+        "acknowledgeExternal": True, "cloneScenario": {"id": "operator-isolated"},
+    })
+    assert revised_plan["cloneScenario"]["id"] == "operator-isolated"
+    assert "operator-isolated" in {
+        s["id"] for s in console.bundle_analyze(
+            {"runId": run_id, "resourceIds": [rid], "intent": "clone"}
+        )["cloneScenarioCatalogs"][0]["scenarios"]
+    }
+
+
+def test_spoke_scenario_readdresses_subnets_without_writing_peerings(tmp_path: Any) -> None:
+    console = scenario_console(tmp_path)
+    rid = f"{SCOPE}/providers/Microsoft.Network/virtualNetworks/vnet-spoke"
+    body: JsonObject = {
+        "id": rid, "name": "vnet-spoke", "type": VNET, "location": "koreacentral",
+        "properties": {
+            "provisioningState": "Succeeded",
+            "addressSpace": {"addressPrefixes": ["10.20.0.0/16"]},
+            "subnets": [{"name": "app", "properties": {"addressPrefix": "10.20.1.0/24"}}],
+            "virtualNetworkPeerings": [{"name": "hub", "properties": {"useRemoteGateways": True}}],
+        },
+    }
+    console.arm.resources[rid.lower()] = copy.deepcopy(body)
+    console.save_policy(
+        {"id": "spoke-policy"}, {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [VNET], "tags": []}},
+    )
+    run_id = console.backup({"id": "spoke-backup"}, {})["runId"]
+    analyzed = console.bundle_analyze({"runId": run_id, "resourceIds": [rid], "intent": "clone"})
+    assert analyzed["cloneScenarioCatalogs"][0]["observedRole"] == "spoke-candidate"
+    plan = console.bundle_review({
+        "runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "copy",
+        "acknowledgeExternal": True,
+        "cloneScenario": {"id": "vnet-spoke", "inputs": {"addressPrefix": "10.80.0.0/16"}},
+    })
+    stored = json.loads(console.archive.get(f"console/bundle-plans/{plan['id']}.json"))
+    props = stored["actions"][0]["body"]["properties"]
+    assert props["addressSpace"]["addressPrefixes"] == ["10.80.0.0/16"]
+    assert props["subnets"][0]["properties"]["addressPrefix"] == "10.80.1.0/24"
+    assert "virtualNetworkPeerings" not in props
+    assert plan["portalTodos"]
+    assert not any(method == "PUT" for method, *_ in console.arm.calls)
+    with pytest.raises(BackupError, match="CIDR"):
+        console.bundle_review({
+            "runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "copy",
+            "acknowledgeExternal": True,
+            "cloneScenario": {"id": "vnet-spoke", "inputs": {"addressPrefix": "10.80.1.0/16"}},
+        })
+
+
+def test_custom_clone_prompt_builds_executable_validated_overrides(tmp_path: Any) -> None:
+    class ScenarioReasoner:
+        def __init__(self) -> None:
+            self.calls: list[JsonObject] = []
+
+        def invoke_json(self, task: str, payload: JsonObject, *, previous_response_id: str = "") -> tuple[JsonObject, str]:
+            self.calls.append(payload)
+            assert task == "plan_custom_clone_scenario"
+            rid = payload["resources"][0]["resourceId"]
+            override_id = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/unknown" if len(self.calls) == 1 else rid
+            return {
+                "summary": "공개 접근을 차단한 별도 계정을 만들어 개발용으로 준비합니다.",
+                "includeRelated": False,
+                "overrides": [
+                    {"resourceId": override_id, "path": "properties.publicNetworkAccess", "value": "Disabled"},
+                    {"resourceId": rid, "path": "tags", "value": {"owner_team": "qa", "deploy-stage": "dev"}},
+                ],
+                "portalTodos": ["개발용 Private Endpoint를 구성하세요."], "blockingReasons": [],
+            }, f"scenario-{len(self.calls)}"
+
+    reasoner = ScenarioReasoner()
+    foundry = FoundryAgentConfig(
+        project_endpoint="https://unit-foundry.services.ai.azure.com/api/projects/configvault",
+        model_deployment="gpt-4.1",
+    )
+    console = scenario_console(tmp_path, foundry=foundry, reasoner=reasoner)
+    run_id, rid = _scenario_storage_backup(console)
+    prompt = "개발용으로 복제하고 공개 접근을 차단해줘. Private Endpoint는 완료 후 직접 만들게."
+    plan = console.bundle_review({
+        "runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "copy",
+        "acknowledgeExternal": True, "cloneScenario": {"id": "custom", "prompt": prompt},
+    })
+    assert len(reasoner.calls) == 2
+    assert reasoner.calls[0]["userPrompt"] == prompt
+    assert reasoner.calls[1]["previousTurnValidationErrors"]
+    assert plan["agentPlan"]["llmInvoked"] is True
+    assert plan["cloneScenario"]["loopTurns"] == 2
+    stored = json.loads(console.archive.get(f"console/bundle-plans/{plan['id']}.json"))
+    assert stored["actions"][0]["body"]["properties"]["publicNetworkAccess"] == "Disabled"
+    assert stored["actions"][0]["body"]["tags"]["owner_team"] == "qa"
+    assert stored["actions"][0]["body"]["tags"]["deploy-stage"] == "dev"
+    assert stored["cloneScenario"]["prompt"] == prompt
+
+
+def test_clone_scenarios_fail_closed_without_agent_or_with_invalid_scope(tmp_path: Any) -> None:
+    console = scenario_console(tmp_path)
+    run_id, rid = _scenario_storage_backup(console)
+    payload = {"runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "copy",
+               "acknowledgeExternal": True}
+    for request, message in (
+        ({"id": "custom", "prompt": "공개 접근을 차단하여 개발용 계정을 복제해줘."}, "Foundry"),
+        ({"id": "unknown"}, "적용할 수 없는"),
+        ({"id": "storage-private", "prompt": "not allowed"}, "프롬프트"),
+        ({"id": []}, "문자열"),
+    ):
+        with pytest.raises(BackupError, match=message):
+            console.bundle_review({**payload, "cloneScenario": request})
+    with pytest.raises(BackupError, match="clone 모드"):
+        console.bundle_review({**payload, "mode": "update", "cloneScenario": {"id": "storage-private"}})
+    with pytest.raises(BackupError, match="Foundry"):
+        console.bundle_analyze({
+            "runId": run_id, "resourceIds": [rid], "intent": "clone",
+            "cloneScenario": {"id": "custom", "prompt": "공개 접근을 차단하여 개발용 계정을 복제해줘."},
+        })
+    assert not any(method == "PUT" for method, *_ in console.arm.calls)
+
+
+def test_scenario_schema_rejects_unsafe_operations_and_handles_ipv6() -> None:
+    for effects in (
+        {"command": "shell"}, {"includeRelated": "yes"}, {"backendPoolMode": []},
+        {"overrides": [{"path": "id", "value": "x"}]},
+    ):
+        with pytest.raises(BackupError):
+            validate_clone_scenarios([{"id": "bad-scenario", "title": "bad", "effects": effects}])
+    body = {"properties": {"addressSpace": {"addressPrefixes": ["2001:db8:1::/48"]},
+                           "subnets": [{"name": "app", "properties": {"addressPrefix": "2001:db8:1:2::/64"}}]}}
+    changes = readdress_vnet(body, "2001:db8:8::/48")
+    assert changes[1]["value"] == "2001:db8:8:2::/64"
+
+
+def test_clone_scenario_cache_and_blueprint_isolation_ignores_transient_response_ids() -> None:
+    action: JsonObject = {
+        "resourceType": STORAGE_ACCOUNT, "sourceResourceId": "source", "resourceId": "target",
+        "snapshotSha256": "same", "body": {"properties": {"publicNetworkAccess": "Disabled"}},
+        "cloneScenario": {"id": "custom", "prompt": "private development", "inputs": {}, "responseId": "first"},
+    }
+
+    def signature(value: JsonObject) -> str:
+        return compute_plan_signature(harness_version="test", mode="clone", actions=[value])
+
+    second = copy.deepcopy(action)
+    second["cloneScenario"]["responseId"] = "second"
+    assert signature(second) == signature(action)
+    second["cloneScenario"]["prompt"] = "public production"
+    assert signature(second) != signature(action)
+    second = copy.deepcopy(action)
+    second["body"]["properties"]["publicNetworkAccess"] = "Enabled"
+    assert signature(second) != signature(action)
+    kwargs = {"mode": "clone", "resource_types": [STORAGE_ACCOUNT]}
+    assert compute_blueprint_key(**kwargs, scenario_key=scenario_fingerprint(action["cloneScenario"])) != compute_blueprint_key(**kwargs)
+    catalog = clone_scenario_catalog({"resourceType": VNET, "revision": 1}, {"properties": {}})
+    assert catalog["observedRole"] == "unknown"
+
+
+def test_custom_clone_scenario_blocks_required_unsupported_work(tmp_path: Any) -> None:
+    reasoner = Mock()
+    reasoner.invoke_json.return_value = ({
+        "summary": "Hub의 원본 연결 변경은 지원 범위 밖입니다.", "includeRelated": False,
+        "blockingReasons": ["원본 Hub에 새 피어링 생성이 필수입니다."],
+    }, "blocked")
+    console = scenario_console(tmp_path, reasoner=reasoner, foundry=FoundryAgentConfig(
+        project_endpoint="https://unit-foundry.services.ai.azure.com/api/projects/configvault",
+        model_deployment="gpt-4.1",
+    ))
+    run_id, rid = _scenario_storage_backup(console)
+    with pytest.raises(BackupError, match="필수"):
+        console.bundle_review({
+            "runId": run_id, "resourceIds": [rid], "mode": "clone", "clonePrefix": "copy",
+            "acknowledgeExternal": True,
+            "cloneScenario": {"id": "custom", "prompt": "Hub의 연결까지 자동으로 변경해줘."},
+        })
+    assert not console.archive.names("console/bundle-plans/")
+    assert not any(method == "PUT" for method, *_ in console.arm.calls)

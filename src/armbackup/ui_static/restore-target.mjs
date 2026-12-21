@@ -110,9 +110,9 @@ export function restoreStepSectionHtml({
   const sectionId = `${idPrefix}-${stepNum}`;
   const summaryId = `${idPrefix}-summary-${stepNum}`;
   const bodyId = `${idPrefix}-body-${stepNum}`;
-  const effectiveBadgeText = badgeText || (state === "completed" ? "선택 완료" : state === "active" ? "진행 중" : "대기");
+  const effectiveBadgeText = badgeText || (state === "completed" ? "" : state === "active" ? "진행 중" : "대기");
   const effectiveBadgeClass = badgeClass || (state === "completed" ? "verified" : state === "active" ? "step-current" : "unverified");
-  const markerInner = state === "completed" && !expanded ? icon("check") : numLabel;
+  const markerInner = state === "completed" ? icon("check") : numLabel;
   const cls = [
     "panel",
     "restore-step",
@@ -120,7 +120,7 @@ export function restoreStepSectionHtml({
     expanded ? "is-open" : "is-collapsed",
     extraClass,
   ].filter(Boolean).join(" ");
-  return `<section class="${cls}" id="${esc(sectionId)}" data-restore-step="${stepNum}" data-step-state="${esc(state)}" aria-label="${esc(ariaLabel || title)}"><div class="restore-step-head"><h2 class="restore-step-h2"><button type="button" class="restore-step-trigger" data-action="toggle-restore-step" data-restore-step-toggle="${stepNum}" data-step="${stepNum}" aria-expanded="${Boolean(expanded)}" aria-controls="${esc(bodyId)}" aria-describedby="${esc(summaryId)}" ${canToggle ? "" : "disabled"}><span class="section-number restore-step-num" aria-hidden="true">${markerInner}</span><span class="restore-step-title">${esc(title)}</span></button></h2><div class="restore-step-summary" id="${esc(summaryId)}" ${summaryTitle ? `title="${esc(summaryTitle)}"` : ""}>${summaryHtml}</div><div class="restore-step-meta"><span class="side-badge ${esc(effectiveBadgeClass)}">${esc(effectiveBadgeText)}</span>${headerActionsHtml ? `<div class="restore-step-actions">${headerActionsHtml}</div>` : ""}${canToggle ? `<span class="restore-step-chevron" aria-hidden="true">${icon("down")}</span>` : ""}</div></div><div class="restore-step-body" id="${esc(bodyId)}" ${expanded ? "" : "hidden"}>${bodyHtml}</div></section>`;
+  return `<section class="${cls}" id="${esc(sectionId)}" data-restore-step="${stepNum}" data-step-state="${esc(state)}" aria-label="${esc(ariaLabel || title)}"><div class="restore-step-head"><h2 class="restore-step-h2"><button type="button" class="restore-step-trigger" data-action="toggle-restore-step" data-restore-step-toggle="${stepNum}" data-step="${stepNum}" aria-expanded="${Boolean(expanded)}" aria-controls="${esc(bodyId)}" aria-describedby="${esc(summaryId)}" ${canToggle ? "" : "disabled"}><span class="section-number restore-step-num" aria-hidden="true">${markerInner}</span><span class="restore-step-title">${esc(title)}</span>${state === "completed" ? '<span class="sr-only">완료</span>' : ""}</button></h2><div class="restore-step-summary" id="${esc(summaryId)}" ${summaryTitle ? `title="${esc(summaryTitle)}"` : ""}>${summaryHtml}</div><div class="restore-step-meta">${effectiveBadgeText ? `<span class="side-badge ${esc(effectiveBadgeClass)}">${esc(effectiveBadgeText)}</span>` : ""}${headerActionsHtml ? `<div class="restore-step-actions">${headerActionsHtml}</div>` : ""}${canToggle ? `<span class="restore-step-chevron" aria-hidden="true">${icon("down")}</span>` : ""}</div></div><div class="restore-step-body" id="${esc(bodyId)}" ${expanded ? "" : "hidden"}>${bodyHtml}</div></section>`;
 }
 
 export function formatRestoreTargetSummary(state, targetId, { esc }) {
@@ -147,7 +147,7 @@ export function formatRestoreTargetSummary(state, targetId, { esc }) {
     completed: true,
     summaryText,
     summaryHtml: `<strong>${esc(resource.name)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(typeText)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(scopePath)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(factsText)}</span>`,
-    badgeText: "선택 완료",
+    badgeText: "",
     badgeClass: "verified",
   };
 }
@@ -254,7 +254,7 @@ export function formatRestoreBackupSummary(state, targetId, restoreState, { esc,
     state: "completed",
     summaryText,
     summaryHtml: `<span class="step-intent-tag">${esc(intentLabel)}</span><strong>${esc(capturedText)}</strong><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(runLabel)}</span><span class="step-summary-sep" aria-hidden="true">·</span><span>${esc(diffText)}</span>`,
-    badgeText: "선택 완료",
+    badgeText: "",
     badgeClass: "verified",
   };
 }

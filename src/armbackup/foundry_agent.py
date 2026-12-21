@@ -36,6 +36,7 @@ from armbackup.agent_harness import (
 from armbackup.agent_harness import (
     extract_response_text as _harness_extract_text,
 )
+from armbackup.clone_scenarios import scenario_fingerprint
 from armbackup.contracts import (
     ArmHttpError,
     BackupError,
@@ -837,6 +838,7 @@ class RestoreAgentOrchestrator:
             mode=mode,
             resource_types=rtypes,
             cross_boundary=cross_boundary,
+            scenario_key=scenario_fingerprint(actions[0].get("cloneScenario")) if actions else "",
         )
         blueprint, _ = self.plan_store.load_blueprint(blueprint_key)
         bp_gen = int(blueprint.get("generation") or 0) if isinstance(blueprint, dict) else 0
@@ -2270,6 +2272,7 @@ class RestoreAgentOrchestrator:
                 mode=mode,
                 resource_types=all_step_types,
                 cross_boundary=bool(agent_state.get("crossBoundary")),
+                scenario_key=scenario_fingerprint(agent_state.get("cloneScenario")),
             )
         bp_evolution = self.plan_store.evolve_from_execution(
             blueprint_key=bp_key,

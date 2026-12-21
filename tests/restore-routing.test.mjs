@@ -6,6 +6,7 @@ import { hideTooltip, initActionTooltips, syncTooltipTarget } from "../src/armba
 import { immediateBackupAvailability, readableJob, restoreAvailability } from "../src/armbackup/ui_static/live-client.mjs";
 import { DemoStore, executeDemoResourceBackup } from "../src/armbackup/ui_static/model.mjs";
 import { createDemoHistory } from "../src/armbackup/ui_static/demo-history.mjs";
+import { officialPolicyTypes } from "../src/armbackup/ui_static/support-catalog.mjs";
 
 const source = readFileSync(new URL("../src/armbackup/ui_static/live-app.mjs", import.meta.url), "utf8");
 const demoSource = readFileSync(new URL("../src/armbackup/ui_static/app.mjs", import.meta.url), "utf8");
@@ -121,7 +122,7 @@ test("status restore button uses aria-disabled with exact tooltip reason when a 
   context.syncViewStatus();
   assert.equal(restoreBtn.disabled, false);
   assert.equal(restoreBtn.getAttribute("aria-disabled"), "true");
-  assert.match(restoreBtn.getAttribute("data-tooltip"), /비교만 지원합니다.*검토된 복원 프로필이 없는 리소스 종류입니다/);
+  assert.match(restoreBtn.getAttribute("data-tooltip"), /1차 지원 범위 밖.*조회·비교만 지원/);
   vm.runInContext(`(() => { const name = "start-restore"; ${startBranch} })()`, context);
   assert.equal(context.location.hash, "#status");
 
@@ -137,18 +138,20 @@ test("status restore button uses aria-disabled with exact tooltip reason when a 
 
   // 4. Demo preview mode explains why a selected resource is not restorable
   const demoReasonFn = demoSource.slice(demoSource.indexOf("function restorable("), demoSource.indexOf("function currentOnly("));
-  const demoCtx = vm.createContext({ ui: { restore: { busy: false } } });
+  const demoCtx = vm.createContext({ ui: { restore: { busy: false } }, officialPolicyTypes });
   vm.runInContext(demoReasonFn, demoCtx);
   assert.match(
     demoCtx.demoRestoreReason(
-      { snapshot: { complete: true, redacted: false }, observation: { status: "error", code: "AuthorizationFailed" } },
+      { resource: { type: "microsoft.network/loadbalancers" },
+        snapshot: { complete: true, redacted: false }, observation: { status: "error", code: "AuthorizationFailed" } },
       { status: "Captured" },
     ),
     /AuthorizationFailed/,
   );
   assert.equal(
     demoCtx.demoRestoreReason(
-      { snapshot: { complete: true, redacted: false }, observation: { status: "present" } },
+      { resource: { type: "microsoft.network/loadbalancers" },
+        snapshot: { complete: true, redacted: false }, observation: { status: "present" } },
       { status: "Captured" },
     ),
     "",
@@ -407,7 +410,8 @@ test("status immediate backup enables unbacked/child rows, explains disabled rea
   const mem = new Map();
   const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
   const demoStore = new DemoStore(storage, new Date("2026-11-17T03:00:00Z"));
-  const presentRes = demoStore.state.resources.find((r) => demoStore.state.current[r.id.toLowerCase()]?.status === "present");
+  const presentRes = demoStore.state.resources.find((r) => officialPolicyTypes([r.type]).length
+    && demoStore.state.current[r.id.toLowerCase()]?.status === "present");
   const demoSaved = executeDemoResourceBackup(demoStore, presentRes.id, new Date("2026-11-17T04:00:00Z"));
   assert.match(demoSaved.runId, /^demo-bundle-/);
   assert.equal(demoStore.state.runs[0].kind, "bundle");
@@ -415,5 +419,20 @@ test("status immediate backup enables unbacked/child rows, explains disabled rea
   assert.ok(demoHist.records.some((r) => r.afterRunId === demoSaved.runId && r.runKind === "bundle"));
 });
 
+test("legacy cached restore flags cannot enable actions outside the release catalog", () => {
+  const row = {
+    resource: { id: "/legacy-vnet", type: "microsoft.network/virtualnetworks" },
+    snapshot: { complete: true, restoreSupported: true },
+    observation: { status: "present", provisioningState: "Succeeded" },
+  };
+  const state = { workspace: { restoreEnabled: true } };
+  const restore = restoreAvailability(state, row);
+  assert.equal(restore.allowed, false);
+  assert.equal(restore.cloneAllowed, false);
+  assert.match(restore.reason, /조회·비교만/);
+  const backup = immediateBackupAvailability(state, row);
+  assert.equal(backup.allowed, false);
+  assert.match(backup.reason, /조회·비교만/);
+});
 
 

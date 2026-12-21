@@ -6,6 +6,7 @@ import {
   azurePortalResourceUrl,
   bundleSelection,
   bundleReviewInput,
+  cloneScenarioInput,
   nextSequenceToken,
   portalTargetLinks,
   resolveCloneTargetName,
@@ -55,6 +56,76 @@ test("clone is explicit and requires a validated target prefix", () => {
   assert.equal(input.mode, "clone"); assert.equal(input.clonePrefix, "twin");
   assert.throws(() => bundleReviewInput({ ...model(), mode: "clone", clonePrefix: "../outside" }, graph), /접두사/);
   assert.equal(bundleReviewInput(model(), graph).clonePrefix, undefined);
+});
+
+test("clone scenario input is explicit, clone-only, and validates custom prompt and spoke CIDR presence", () => {
+  assert.equal(cloneScenarioInput(model()), null);
+  assert.equal(cloneScenarioInput({ ...model(), cloneScenarioId: "custom", cloneScenarioPrompt: "ignored" }), null);
+  const clone = { ...model(), mode: "clone", clonePrefix: "copy", cloneScenarioId: "custom",
+    cloneScenarioPrompt: "  개발용으로 복제하고 원본 네트워크를 변경하지 마.  ",
+    cloneScenarioCatalogs: [{ scenarios: [{ id: "operator-spoke", effects: { readdressVnet: true } }] }] };
+  assert.deepEqual(bundleReviewInput(clone, graph).cloneScenario, {
+    id: "custom", prompt: "개발용으로 복제하고 원본 네트워크를 변경하지 마.",
+  });
+  assert.throws(() => cloneScenarioInput({ ...clone, cloneScenarioPrompt: "short" }), /10~4000/);
+  assert.throws(() => cloneScenarioInput({ ...clone, cloneScenarioId: "operator-spoke" }), /CIDR/);
+  assert.deepEqual(cloneScenarioInput({ ...clone, cloneScenarioId: "operator-spoke",
+    cloneScenarioInputs: { addressPrefix: "10.80.0.0/16" } }), {
+    id: "operator-spoke", inputs: { addressPrefix: "10.80.0.0/16" },
+  });
+});
+
+test("scenario choices render as native radio rows with explicit manual peering and custom prompt", () => {
+  const panel = Object.create(BundlePanel.prototype);
+  panel.model = { mode: "clone", cloneScenarioId: "vnet-spoke", cloneScenarioInputs: { addressPrefix: "10.80.0.0/16" },
+    cloneScenarioCatalogs: [{ observedRole: "spoke-candidate", scenarios: [
+      { id: "vnet-spoke", title: "Spoke 구성 복제", description: "Hub 연결은 후속 설정",
+        effects: { readdressVnet: true }, portalTodos: ["양측 피어링을 직접 설정하세요."] },
+    ] }] };
+  const html = panel.cloneScenarioSectionHtml("");
+  assert.match(html, /<fieldset/);
+  assert.match(html, /type="radio" name="clone-scenario"/);
+  assert.match(html, /새 VNet 주소 대역/);
+  assert.match(html, /자동 실행하지 않는 후속 작업/);
+  assert.match(html, /양측 피어링/);
+  panel.model.cloneScenarioId = "custom";
+  panel.model.cloneScenarioPrompt = "<unsafe>";
+  assert.match(panel.cloneScenarioSectionHtml(""), /&lt;unsafe&gt;/);
+  assert.match(panel.cloneScenarioSectionHtml(""), /입력 중에는 에이전트를 호출하지 않습니다/);
+});
+
+test("changing a scenario invalidates approval and applies its actual scope defaults", async () => {
+  const panel = Object.create(BundlePanel.prototype);
+  panel.model = { mode: "clone", plan: { id: "old" }, approved: true, includeRelated: true,
+    excludedRelated: ["/ip"], cloneScenarioCatalogs: [{ scenarios: [
+      { id: "configuration-only", effects: { includeRelated: false, backendPoolMode: "empty" } },
+    ] }] };
+  panel.root = { querySelector: () => null };
+  panel.isJobRunning = () => false;
+  panel.syncCloneConstraints = () => {};
+  panel.render = () => {};
+  await panel.change({ target: { name: "clone-scenario", value: "configuration-only", dataset: {} } });
+  assert.equal(panel.model.plan, null);
+  assert.equal(panel.model.approved, false);
+  assert.equal(panel.model.includeRelated, false);
+  assert.equal(panel.model.backendPoolMode, "empty");
+  assert.deepEqual(panel.model.excludedRelated, []);
+});
+
+test("typing a custom prompt invalidates the plan but never automatically invokes the agent", () => {
+  const panel = Object.create(BundlePanel.prototype);
+  panel.model = { ...model(), mode: "clone", plan: { id: "old" }, cloneScenarioId: "custom" };
+  panel.syncPlanPaneAfterInput = () => {};
+  panel.updateGates = () => {};
+  panel.input({ target: { id: "clone-scenario-prompt", value: "개발용 복제 조건을 입력합니다.", dataset: {} } });
+  assert.equal(panel.model.plan, null);
+  assert.equal(panel.model.cloneScenarioPrompt, "개발용 복제 조건을 입력합니다.");
+  panel.embedded = true;
+  panel.alive = true;
+  panel.graph = graph;
+  panel.isJobRunning = () => false;
+  panel.api = { bundleReview: () => assert.fail("Agent must not run while typing") };
+  panel.maybeAutoReview();
 });
 
 test("clone can target another subscription and resource group, where the name prefix is optional", () => {
@@ -279,7 +350,7 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
   assert.ok(branchIdx !== -1 && ledgerIdx > branchIdx);
   // Step 1's tailored DNS option is embedded directly inside Step 1 BEFORE Step 2 & Step 3!
   assert.ok(step1Idx > ledgerIdx && dnsOptIdx > step1Idx && step2Idx > dnsOptIdx && step3Idx > step2Idx);
-  assert.match(root.innerHTML, /위상 순서 3단계/);
+  assert.equal((root.innerHTML.match(/data-plan-step="/g) || []).length, 3);
   assert.match(root.innerHTML, /copy-pip-web/);
   assert.match(root.innerHTML, /copy-waf-web/);
   assert.match(root.innerHTML, /copy-agw-web/);
@@ -292,7 +363,7 @@ test("unified Step 03 combines branching decisions, topological plan, and step-a
         : null,
     },
   });
-  assert.match(root.innerHTML, /위상 순서 2단계/);
+  assert.equal((root.innerHTML.match(/data-plan-step="/g) || []).length, 2);
   assert.doesNotMatch(root.innerHTML, /copy-waf-web/);
   assert.match(root.innerHTML, /원본 공유 유지: waf-web/);
   assert.match(root.innerHTML, /원본 공유 참조\(waf-web\)/);
@@ -728,7 +799,8 @@ test("Foundry Agent plan pipeline, live step-feedback revisions, evolved memorie
     activeJob: null,
   });
   panel.render();
-  assert.match(root.innerHTML, /Foundry Agent · gpt-4\.1/);
+  assert.doesNotMatch(root.innerHTML, /class="agent-engine-badge/);
+  assert.equal(panel.model.plan.agentPlan.model, "gpt-4.1");
   assert.match(root.innerHTML, /이전 실행에서 학습된 진화 메모리 1건/);
   assert.match(root.innerHTML, /data-bundle="agent-memory"/);
 
@@ -940,11 +1012,12 @@ test("AI agent pre-analysis gate shows waiting message and hides step 03 until t
   });
   await new Promise((r) => setTimeout(r, 0));
 
-  // After AI Agent resolves: waiting panel is replaced by Step 03 with harness badge + AI-discovered option
+  // The simplified plan keeps analysis and discovered options, without metadata badges.
   assert.doesNotMatch(root.innerHTML, /id="agent-preanalysis-wait"/);
   assert.match(root.innerHTML, /id="restore-step-3"/);
-  assert.match(root.innerHTML, /Foundry Agent · o4-mini/);
-  assert.match(root.innerHTML, /하네스 v2\.0 · 검증 2회/);
+  assert.doesNotMatch(root.innerHTML, /class="agent-engine-badge|하네스 v2\.0|Storage 계획 저장됨/);
+  assert.equal(panel.agentAnalysis.model, "o4-mini");
+  assert.equal(panel.agentAnalysis.harnessVersion, "2.0");
   assert.match(root.innerHTML, /신규 API 커스텀 도메인 호스트명 · AI 에이전트 도출/);
   assert.match(root.innerHTML, /data-smart-dynopt="dyn-custom-domain"/);
   assert.equal(notices.at(-1)?.key, "agent-preanalysis");
@@ -1336,7 +1409,8 @@ test("execution failure renders live Azure diagnosis card and 1-click AI replan 
   assert.equal(analyzePayloads[0].failureContext.failedJobId, "11111111-aaaa-bbbb-cccc-222222222222");
   assert.doesNotMatch(root.innerHTML, /data-bundle="replan-from-failure"/);
   assert.match(root.innerHTML, /copy2-kv-prod-01/);
-  assert.match(root.innerHTML, /진화 계획 세대 v2/);
+  assert.doesNotMatch(root.innerHTML, /진화 계획 세대 v2/);
+  assert.equal(panel.agentAnalysis.planStore.blueprintGeneration, 2);
   // Subsequent review payload also preserves failureContext so owned resources remain reusable
   const nextReviewPayload = bundleReviewInput(panel.model, graph);
   assert.equal(nextReviewPayload.failureContext?.failedJobId, "11111111-aaaa-bbbb-cccc-222222222222");
@@ -1444,7 +1518,8 @@ test("Microsoft Learn MCP official doc references and status render in plan draw
   });
 
   panel.render();
-  assert.match(root.innerHTML, /Learn MCP 참조 1건/);
+  assert.doesNotMatch(root.innerHTML, /Learn MCP 참조 1건/);
+  assert.match(root.innerHTML, /Microsoft Learn 공식 문서 1건/);
   assert.match(root.innerHTML, /Storage account naming rules/);
   assert.match(root.innerHTML, /https:\/\/learn\.microsoft\.com\/en-us\/azure\/storage\/common\/storage-account-overview/);
   assert.doesNotMatch(root.innerHTML, /malicious\.example\.com/);

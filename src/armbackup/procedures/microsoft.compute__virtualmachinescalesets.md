@@ -55,6 +55,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "vmss-config", "title": "확장 집합 구성 재생성", "description": "VMSS 모델과 지원 하위 구성을 생성합니다. 기존 인스턴스·디스크 데이터는 복제하지 않습니다.", "effects": {"includeRelated": true}, "portalTodos": ["이미지·확장 비밀값·네트워크와 새 인스턴스의 부팅 및 서비스 상태를 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

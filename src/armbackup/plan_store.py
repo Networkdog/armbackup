@@ -27,6 +27,7 @@ from copy import deepcopy
 from typing import Any
 
 from armbackup.agent_harness import DATE_GA_API_RE, safe_override_path
+from armbackup.clone_scenarios import scenario_fingerprint
 from armbackup.contracts import BrowseArchive, JsonObject, digest, encode_json, utc_now
 
 AGENT_PLANS_PREFIX = "console/agent-plans"
@@ -53,6 +54,7 @@ def compute_blueprint_key(
     mode: str,
     resource_types: list[str],
     cross_boundary: bool = False,
+    scenario_key: str = "",
 ) -> tuple[str, str]:
     canonical_types = sorted({
         str(rt).strip().lower()
@@ -64,11 +66,14 @@ def compute_blueprint_key(
             "mode": mode.lower(),
             "resourceTypes": canonical_types,
             "crossBoundary": bool(cross_boundary),
+            **({"scenarioKey": scenario_key} if scenario_key else {}),
         },
         sort_keys=True,
     )
     key_hex = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
     slug = _slugify_types(mode, canonical_types, cross_boundary)
+    if scenario_key:
+        slug += f"__{scenario_key[:8]}"
     return key_hex, slug
 
 
@@ -105,6 +110,10 @@ def compute_plan_signature(
             "wasPresent": bool(act.get("wasPresent")),
             "sha": body_sha,
             "adj": adj_summary,
+            **({
+                "scenarioKey": scenario_fingerprint(act["cloneScenario"]),
+                "scenarioBodySha": digest(encode_json(act.get("body") or {})),
+            } if act.get("cloneScenario") else {}),
         })
     seed = encode_json({
         "harness": harness_version,

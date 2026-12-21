@@ -37,6 +37,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "route-template", "title": "미연결 라우팅 템플릿", "description": "Route Table만 생성합니다. 원본 next hop IP를 자동 변환하거나 기존 서브넷에 연결하지 않습니다.", "effects": {"includeRelated": false}, "portalTodos": ["대상 네트워크의 주소와 NVA next hop을 검토하고 서브넷 연결·유효 경로를 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

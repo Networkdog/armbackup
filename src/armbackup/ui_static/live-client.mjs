@@ -1,4 +1,5 @@
 import { summarizeJobError } from "./issue-diagnostics.mjs";
+import { SUPPORTED_RESOURCES } from "./support-catalog.mjs";
 
 export class ConsoleError extends Error {
   constructor(message, status = 0, loginUrl = "", details = null) {
@@ -136,6 +137,12 @@ export function restoreAvailability(state, row) {
   if (!row?.snapshot.complete) {
     return { allowed: false, cloneAllowed: false, reason: "완료 표식·무결성을 검증한 백업을 선택해 주세요." };
   }
+  const kind = String(row.resource?.type || "").toLowerCase();
+  if (kind && !SUPPORTED_RESOURCES.some((entry) =>
+    entry.type === kind || entry.containedTypes.includes(kind) || entry.relatedTypes.includes(kind))) {
+    const reason = "1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다.";
+    return { allowed: false, cloneAllowed: false, reason, cloneReason: reason };
+  }
   if (!row.snapshot.restoreSupported) {
     const reason = `이 형상은 비교만 지원합니다. ${readableBlockedReason(row.snapshot.blockedReason)}`;
     return { allowed: false, cloneAllowed: false, reason, cloneReason: reason };
@@ -238,6 +245,16 @@ export function immediateBackupAvailability(state, row, { busy = false, stale = 
     };
   }
   const parentId = containedParentId(row.resource.id, row.resource.type);
+  const kind = String(row.resource.type || "").toLowerCase();
+  if (!SUPPORTED_RESOURCES.some((entry) => entry.type === kind || entry.containedTypes.includes(kind))) {
+    return {
+      allowed: false,
+      targetResourceId: row.resource.id,
+      targetName: row.resource.name,
+      promotedFromChild: Boolean(parentId),
+      reason: "1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다.",
+    };
+  }
   if (parentId) {
     const parentRes = state?.resources?.find((item) => item.id.toLowerCase() === parentId.toLowerCase());
     const parentName = parentRes?.name || parentId.split("/").at(-1) || "";

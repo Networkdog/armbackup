@@ -288,7 +288,44 @@ flowchart LR
 
 ---
 
+### 7.5 복제 시나리오 선택 · 사용자 정의 계획
+
+복제의 Step 03 **복제 계획 및 옵션**에서 리소스별 라디오 버튼으로 시나리오를 선택한다. 선택지와 실행 효과는 활성 Runbook의 `cloneScenarios`에 있으므로 문서를 개정하면 코드 배포 없이 변경된다. 여러 유형을 함께 선택하면 공통 시나리오만 표시하며 복원에는 적용하지 않는다.
+
+| 대상 | 초기 시나리오와 범위 |
+| --- | --- |
+| 공통 | 현재 옵션 유지, 구성 중심 복제, 지원 연관 리소스 동반 복제 |
+| VNet | 독립 네트워크 구성, 새 주소 대역의 Spoke 구성, Hub 구성과 지원 종속 리소스 |
+| Load Balancer | 빈 백엔드 풀, 백업 백엔드 구성 유지 |
+| Application Gateway · Azure Firewall | 기존 WAF/Firewall Policy 재사용 또는 지원 정책 동반 복제 |
+| Storage Account | 계정 구성, 공개 접근 차단 후 Private Endpoint 수동 구성 |
+| NSG · Route Table · Firewall Policy · NAT Gateway | 미연결 구성과 연결 후속 작업 구분 |
+| Private DNS · Front Door | Zone/link 또는 Origin 구성과 대상 매핑 검토 |
+| VM · VMSS · AKS | 지원 인프라 구성 복제와 디스크·워크로드·볼륨 복구 구분 |
+| App Service · Container Apps | 기존 Plan/Environment 재사용 또는 지원 기반 동반 복제 |
+| Key Vault | Vault 구성 복제와 비밀·키·인증서·권한 후속 작업 구분 |
+
+`effects`는 `includeRelated`, `backendPoolMode`, 안전한 `overrides`, VNet `readdressVnet`만 허용한다. 시나리오 제안보다 사용자의 명시적 속성 입력이 우선한다. 사용자가 연관 범위나 백엔드 분기를 직접 바꾸면 “현재 옵션 유지”로 전환해 이전 시나리오가 선택을 덮어쓰지 않도록 한다. 구성 중심 복제도 엔진이 요구하는 포함 자식·필수 종속 리소스를 제외하지 않는다.
+
+VNet 역할은 백업의 피어링 속성에서 관측한 **후보**이며 실시간 토폴로지 판정이 아니다. 피어링 정보가 없으면 독립 네트워크로 단정하지 않는다. 자동 CIDR 변환은 원본 단일 주소 공간과 같은 IP 버전·prefix 길이만 지원하고 서브넷을 함께 이동한다. 다중 주소 공간·prefix 길이 변경은 거부한다. **피어링 생성, Hub의 역방향 변경, Gateway Transit·UDR·DNS의 자동 연결은 실행하지 않는다.** 양측 피어링·주소 비중복·라우팅·DNS 검증을 `portalTodos`로 남기고 자동 실행 범위와 구분한다.
+
+“사용자 정의”는 10~4000자의 목적·범위·연결 조건을 입력한 뒤 사용자가 계획 수립을 요청할 때에만 Foundry Agent를 호출한다. 입력 중 자동 호출하지 않는다. 기존 하네스가 최대 3회 JSON 결과를 보정하며 서버는 선택된 원본 ID, 허용 속성 경로, 적용 가능한 override와 출력 크기를 검증한다. 에이전트는 임의 명령 실행이나 미선택 리소스 변경을 할 수 없다. Foundry 미설정, 잘못된 결과, `blockingReasons`가 있으면 계획 생성을 실패시키며 기본 계획으로 우회하지 않는다. 생성 후 직접 처리 가능한 일만 `portalTodos`에 기록한다.
+
+| 상태 | 동작 |
+| --- | --- |
+| 초기 분석 | 기존 사전 분석 게이트 후 Runbook 선택지를 표시 |
+| 정의된 시나리오 선택 | 범위·속성·후속 작업을 계획에 반영; 정상 경로 Zero-LLM |
+| 주소·프롬프트·분기 수정 | 기존 계획과 실행 승인을 무효화; 사용자 정의 입력 중에는 API 호출 없음 |
+| 사용자 정의 계획 수립 | 명시적 요청 후 에이전트 응답·서버 검증을 기다림 |
+| 검증 오류 | 우측 상단 알림; 실행 가능한 계획으로 표시하지 않음 |
+| 승인·실행 | 기존 백엔드 백그라운드 실행과 진행률 구독 유지 |
+
+선택 ID·Runbook revision·입력·프롬프트·실행 효과·후속 작업은 `console/bundle-plans/`의 승인 대상 계획에 함께 저장한다. 계획 캐시와 실행 청사진은 시나리오별로 분리해 다른 목적의 학습 결과가 섞이지 않게 한다. 저장된 계획을 재사용할 때에도 기존 실시간 검증과 승인 절차를 생략하지 않는다. Blob 저장 경로를 유지하며 데이터베이스는 추가하지 않는다.
+
 ## 8. 공식 참고 문서 (Verified References)
+
+- [Virtual Network 피어링 관리 (양측 구성·주소 비중복)](https://learn.microsoft.com/azure/virtual-network/virtual-network-manage-peering)
+- [Virtual Network 피어링 개요 (비전이성·게이트웨이·DNS)](https://learn.microsoft.com/azure/virtual-network/virtual-network-peering-overview)
 
 - [Azure Public IP 주소 생성·변경·삭제 및 제약 (SKU·가용성 영역·라우팅 선호도·연결 중 변경 제한)](https://learn.microsoft.com/azure/virtual-network/ip-services/virtual-network-public-ip-address)
 - [Azure Load Balancer 백엔드 풀 관리 및 IP 기반 백엔드 제약](https://learn.microsoft.com/azure/load-balancer/backend-pool-management)

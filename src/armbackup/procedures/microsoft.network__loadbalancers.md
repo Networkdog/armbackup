@@ -54,6 +54,10 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "lb-empty", "title": "빈 백엔드로 준비", "description": "원본 트래픽 대상과 분리하여 빈 백엔드 풀로 생성합니다.", "effects": {"backendPoolMode": "empty"}, "portalTodos": ["복제 Load Balancer의 백엔드 VM·NIC·IP를 등록하고 프로브 및 실제 트래픽을 검증하세요."]},
+    {"id": "lb-backends", "title": "검토한 IP 백엔드 유지", "description": "IP 백엔드를 유지합니다. 원본 서버로 트래픽이 전달될 수 있으므로 주소와 VNet 매핑을 검토하세요. NIC 역참조는 복제하지 않습니다.", "effects": {"backendPoolMode": "keep"}}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from armbackup.agent_harness import run_agent_harness_loop
 from armbackup.azure_semantics import (
     POOL_MODES,
     RESERVED_SUBNET_NAMES,
@@ -33,6 +34,12 @@ from armbackup.azure_semantics import (
 )
 from armbackup.backup import Backup, new_run_id
 from armbackup.catalog import summarize_envelope_for_catalog
+from armbackup.clone_scenarios import (
+    clone_scenario_catalog,
+    readdress_vnet,
+    scenario_fingerprint,
+    validate_custom_scenario,
+)
 from armbackup.comparison import compare
 from armbackup.config import API_VERSION, UUID, keys
 from armbackup.contracts import (
@@ -46,7 +53,7 @@ from armbackup.contracts import (
     object_value,
     utc_now,
 )
-from armbackup.feedback_store import ArmFlightRecorder, instrument_console_arm
+from armbackup.feedback_store import ArmFlightRecorder, instrument_console_arm, summarize_arm_body
 from armbackup.pack_format import build_pack
 from armbackup.plan_store import compute_blueprint_key
 from armbackup.resource_bundles import bundle_definition, clone_targets, dependency_owner, topology
@@ -65,7 +72,14 @@ from armbackup.resource_profiles import (
     references,
     restore_body,
 )
-from armbackup.support import CATALOG, related_kind, restore_profile_reason, verify_official_capture
+from armbackup.support import (
+    CATALOG,
+    OFFICIAL_BUNDLE_TYPES,
+    OFFICIAL_TYPES,
+    related_kind,
+    restore_profile_reason,
+    verify_official_capture,
+)
 
 if TYPE_CHECKING:
     from armbackup.console import LiveConsole
@@ -77,11 +91,172 @@ class BundleConsole:
         self.console = console
         self.config = console.config
 
+    def _scenario_catalogs(self, source: JsonObject, resources: list[str]) -> list[JsonObject]:
+        roots = {rid.lower() for rid in resources}
+        result: list[JsonObject] = []
+        seen: set[str] = set()
+        for envelope in source["envelopes"]:
+            rid = str(envelope["resourceId"])
+            if rid.lower() not in roots:
+                continue
+            rtype = arm_identity(rid)[0]
+            if rtype in seen:
+                continue
+            seen.add(rtype)
+            spec = self.console.agent_orchestrator.procedure_store.get_procedure(rtype)
+            result.append(clone_scenario_catalog(spec, envelope.get("raw") or {}))
+        return result
+
+    def _materialize_clone_scenario(
+        self, payload: JsonObject, graph: JsonObject,
+    ) -> tuple[JsonObject, JsonObject | None]:
+        requested = payload.get("cloneScenario")
+        if requested is None:
+            return payload, None
+        if payload.get("mode") != "clone":
+            raise BackupError("복제 시나리오는 clone 모드에서만 사용할 수 있습니다.")
+        if not isinstance(requested, dict) or set(requested) - {"id", "inputs", "prompt"}:
+            raise BackupError("cloneScenario는 id, inputs, prompt만 포함할 수 있습니다.")
+        sid = requested.get("id")
+        if not isinstance(sid, str):
+            raise BackupError("복제 시나리오 id는 문자열이어야 합니다.")
+        nodes = {str(n["id"]).lower(): n for n in graph["nodes"]}
+        selected = payload["resourceIds"]
+        if not selected or any(rid.lower() not in nodes for rid in selected):
+            raise BackupError("시나리오 대상 리소스가 백업에 없습니다.")
+        root_nodes = [nodes[rid.lower()] for rid in selected]
+        rtypes = {str(n["resourceType"]) for n in root_nodes}
+        orchestrator = self.console.agent_orchestrator
+        specs = [orchestrator.procedure_store.get_procedure(rt) for rt in sorted(rtypes)]
+        common_ids = set.intersection(*[
+            {s["id"] for s in spec.get("cloneScenarios", [])} for spec in specs
+        ])
+        scenario = next((s for s in specs[0].get("cloneScenarios", []) if s["id"] == sid), None)
+        inputs = requested.get("inputs", {})
+        if not isinstance(inputs, dict) or set(inputs) - {"addressPrefix"}:
+            raise BackupError("복제 시나리오 입력 형식이 올바르지 않습니다.")
+        context: JsonObject = {
+            "id": sid, "inputs": deepcopy(inputs),
+            "procedureRevisions": {spec["resourceType"]: spec["revision"] for spec in specs},
+        }
+        extra_overrides: list[JsonObject] = []
+        result = deepcopy(payload)
+        if sid == "custom":
+            if inputs:
+                raise BackupError("사용자 정의 시나리오는 prompt로 입력하세요.")
+            prompt = requested.get("prompt")
+            if not isinstance(prompt, str) or not 10 <= len(prompt.strip()) <= 4000:
+                raise BackupError("사용자 정의 복제 프롬프트는 10~4000자로 입력하세요.")
+            if orchestrator.reasoner is None or not orchestrator.config.enabled:
+                raise BackupError("사용자 정의 복제 시나리오는 설정된 Foundry Agent가 필요합니다.")
+            bodies = {str(n["id"]).lower(): n["body"] for n in root_nodes if isinstance(n.get("body"), dict)}
+            reasoner = orchestrator.reasoner
+            learn = orchestrator.learn_mcp if orchestrator.config.learn_mcp_enabled else None
+            outcome = run_agent_harness_loop(
+                task="plan_custom_clone_scenario",
+                payload={
+                    "userPrompt": prompt.strip(), "mode": "clone",
+                    "constraints": [
+                        "Return a concrete configuration-only clone plan; never modify original resources.",
+                        "Only selected source resource IDs and reviewed mutable ARM fields may be overridden.",
+                        "Do not claim data, secrets, code, peering or external infrastructure were cloned.",
+                        "Unsupported mandatory work belongs in blockingReasons, not in a success-shaped fallback.",
+                        "Post-creation manual work belongs in portalTodos; explain traffic and security impact.",
+                        "Use blockingReasons if required input, credentials, topology or capability is missing.",
+                    ],
+                    "resources": [
+                        {"resourceId": n["id"], "resourceType": n["resourceType"],
+                         "configurationSummary": summarize_arm_body(n.get("body")),
+                         "cloneHints": n.get("cloneHints") or {}}
+                        for n in root_nodes
+                    ],
+                    "target": {
+                        "subscriptionId": payload.get("targetSubscriptionId") or self.config.subscription,
+                        "resourceGroup": payload.get("targetResourceGroup") or "",
+                        "location": payload.get("targetLocation") or "",
+                    },
+                    "currentOptions": {
+                        k: payload[k] for k in ("includeRelated", "backendPoolMode", "referenceBindings")
+                        if k in payload
+                    },
+                    "responseSchema": {
+                        "summary": "Korean explanation of how this plan satisfies userPrompt",
+                        "includeRelated": True,
+                        "backendPoolMode": "empty|keep|placeholder",
+                        "overrides": [{"resourceId": "exact selected source ID", "path": "reviewed mutable path", "value": "JSON value"}],
+                        "portalTodos": ["Post-creation manual work"],
+                        "blockingReasons": ["Missing input or unsupported mandatory work; empty only if executable"],
+                    },
+                },
+                invoke_fn=lambda task, env, prev: reasoner.invoke_json(task, env, previous_response_id=prev),
+                normalize_fn=lambda doc: doc,
+                validate_fn=lambda doc: validate_custom_scenario(doc, bodies),
+                max_turns=orchestrator.config.max_loop_turns,
+                learn_lookup_fn=(lambda q: learn.search_docs(q)) if learn is not None else None,
+            )
+            if not outcome["ok"]:
+                raise BackupError(f"사용자 정의 시나리오 검증 실패: {outcome.get('fallbackReason') or '유효한 계획을 만들지 못했습니다.'}")
+            proposal = outcome["data"]
+            if proposal.get("blockingReasons"):
+                raise BackupError("사용자 정의 복제 계획에 추가 조치가 필요합니다: " + " · ".join(proposal["blockingReasons"]))
+            result["includeRelated"] = proposal["includeRelated"]
+            result["backendPoolMode"] = proposal.get("backendPoolMode", "placeholder")
+            extra_overrides = proposal.get("overrides", [])
+            context.update({
+                "title": "사용자 정의 복제", "prompt": prompt.strip(),
+                "summary": proposal["summary"], "portalTodos": proposal.get("portalTodos", []),
+                "llmInvoked": True, "responseId": outcome.get("responseId") or "",
+                "turnLog": outcome["turnLog"], "loopTurns": outcome["turnsUsed"],
+            })
+        else:
+            if sid not in common_ids or scenario is None:
+                raise BackupError("선택한 리소스에 적용할 수 없는 복제 시나리오입니다.")
+            if requested.get("prompt"):
+                raise BackupError("프롬프트는 사용자 정의 시나리오에서만 사용할 수 있습니다.")
+            effects = scenario["effects"]
+            if any(
+                item["effects"] != effects
+                for spec in specs for item in spec.get("cloneScenarios", []) if item["id"] == sid
+            ):
+                raise BackupError("선택한 리소스들의 시나리오 실행 효과가 다릅니다. 유형별로 따로 복제하세요.")
+            if inputs and not effects.get("readdressVnet"):
+                raise BackupError("이 시나리오는 주소 변환 입력을 사용하지 않습니다.")
+            context.update({
+                "title": scenario["title"], "summary": scenario["description"],
+                "portalTodos": scenario["portalTodos"], "llmInvoked": False,
+            })
+            for field in ("includeRelated", "backendPoolMode"):
+                if field in effects:
+                    result[field] = effects[field]
+            for node in root_nodes:
+                for change in effects.get("overrides", []):
+                    extra_overrides.append({"resourceId": node["id"], **deepcopy(change)})
+                if effects.get("readdressVnet"):
+                    prefix = inputs.get("addressPrefix")
+                    if len(root_nodes) != 1 or not isinstance(prefix, str):
+                        raise BackupError("Spoke 주소 변환은 단일 VNet과 새 CIDR 입력이 필요합니다.")
+                    if node["resourceType"] != "microsoft.network/virtualnetworks":
+                        raise BackupError("주소 변환은 VNet에만 적용할 수 있습니다.")
+                    extra_overrides.extend(
+                        {"resourceId": node["id"], **change} for change in readdress_vnet(node["body"], prefix)
+                    )
+        if extra_overrides:
+            manual = result.get("overrides") or []
+            if not isinstance(manual, list) or any(not isinstance(m, dict) for m in manual):
+                raise BackupError("overrides는 객체 목록이어야 합니다.")
+            manual_keys = {(str(m.get("resourceId") or "").lower(), str(m.get("path") or "").lower()) for m in manual}
+            # Explicit form values take precedence over scenario suggestions.
+            result["overrides"] = [
+                *[o for o in extra_overrides if (o["resourceId"].lower(), o["path"].lower()) not in manual_keys],
+                *manual,
+            ]
+        return result, context
+
     def _official(self) -> bool:
         return self.config.inventory_scope != "lab"
 
     def _mark_profile(self, graph: JsonObject, envelopes: list[JsonObject]) -> None:
-        """Official (subscription) scope: a stored Gateway/LB outside the certified profile is backup-only."""
+        """Resources outside the official restore scope remain readable without being executable."""
         if not self._official():
             return
         nodes = {node["id"].lower(): node for node in graph["nodes"]}
@@ -180,6 +355,8 @@ class BundleConsole:
             res = self.config.read_resource(resource_id)
             parent_id = ownership_parent(res.id)
             root_id = self.config.read_resource(parent_id).id if parent_id else res.id
+            if self._official() and self.config.read_resource(root_id).type not in OFFICIAL_TYPES:
+                raise BackupError("1차 지원 범위 밖의 리소스는 새 백업을 실행할 수 없습니다. 기존 백업은 유지합니다.")
             rkey = root_id.lower()
             if rkey not in seen_target_keys:
                 seen_target_keys.add(rkey)
@@ -848,7 +1025,7 @@ class BundleConsole:
 
     def analyze(self, payload: JsonObject) -> JsonObject:
         """Pre-UI AI Agent resource analysis, option synthesis, and initial plan generation."""
-        keys(payload, {"runId", "resourceIds", "intent", "clonePrefix", "failureContext", "forceReplan"}, "bundle analyze")
+        keys(payload, {"runId", "resourceIds", "intent", "clonePrefix", "failureContext", "forceReplan", "cloneScenario"}, "bundle analyze")
         self.console.guard_scope()
         run_id = payload.get("runId")
         resources = payload.get("resourceIds")
@@ -1034,10 +1211,13 @@ class BundleConsole:
                 **({"immutableConflict": "keep-current"} if resolved_mode == "update" else {}),
                 **({"failureContext": payload["failureContext"]} if payload.get("failureContext") else {}),
                 **({"forceReplan": True} if force_replan else {}),
+                **({"cloneScenario": payload["cloneScenario"]} if payload.get("cloneScenario") is not None else {}),
             }
             try:
                 initial_plan = self.prepare(review_payload, _task_name="analyze_target_and_plan")
             except BackupError as exc:
+                if payload.get("cloneScenario") is not None:
+                    raise
                 plan_gate_note = str(exc)
 
         if initial_plan is not None and isinstance(initial_plan.get("agentPlan"), dict):
@@ -1087,6 +1267,7 @@ class BundleConsole:
             "analysis": agent_analysis,
             "initialPlan": initial_plan,
             "planGateNote": plan_gate_note,
+            "cloneScenarioCatalogs": self._scenario_catalogs(source, resources) if is_clone else [],
         }
 
     def prepare(self, payload: JsonObject, *, _task_name: str = "plan_restore_workflow") -> JsonObject:
@@ -1094,7 +1275,7 @@ class BundleConsole:
                        "acknowledgeExternal", "clonePrefix", "targetSubscriptionId", "targetResourceGroup",
                        "excludedRelated", "overrides", "immutableConflict",
                        "referenceBindings", "targetLocation", "backendPoolMode", "placeholderIps",
-                       "deferredPortal", "failureContext", "forceReplan"},
+                       "deferredPortal", "failureContext", "forceReplan", "cloneScenario"},
              "bundle review")
         self.console.guard_scope()
         if not self.config.restore_enabled:
@@ -1126,6 +1307,9 @@ class BundleConsole:
         source = self.console.read_run(run_id)
         if not source["verified"]:
             raise BackupError("Bundle backup completion/integrity is unconfirmed")
+        graph = topology(source["envelopes"])
+        self._mark_profile(graph, source["envelopes"])
+        payload, clone_scenario = self._materialize_clone_scenario(payload, graph)
         related = payload.get("includeRelated", True)
         if not isinstance(related, bool):
             raise BackupError("includeRelated must be boolean")
@@ -1147,8 +1331,6 @@ class BundleConsole:
         target_location = payload.get("targetLocation")
         if target_location is not None and not isinstance(target_location, str):
             raise BackupError("targetLocation must be a string")
-        graph = topology(source["envelopes"])
-        self._mark_profile(graph, source["envelopes"])
         definition = bundle_definition(graph, resources, include_related=related,
                                        exclude_related=self._excluded_related(payload))
         nodes = {node["id"].lower(): node for node in graph["nodes"]}
@@ -1758,6 +1940,14 @@ class BundleConsole:
                 "portalGuide": portal_guide,
             })
         selected_ids = {identifier.lower() for identifier in definition["resourceIds"]}
+        if clone_scenario:
+            for action in actions:
+                action["cloneScenario"] = deepcopy(clone_scenario)
+            for todo in clone_scenario.get("portalTodos") or []:
+                portal_todos.append({
+                    "resource": "복제 시나리오", "resourceId": actions[0]["resourceId"],
+                    "kind": "clone-scenario", "title": clone_scenario["title"], "portalGuide": todo,
+                })
         addresses = [address for address in graph["addresses"] if address["from"].lower() in selected_ids]
         if (external or addresses) and payload.get("acknowledgeExternal") is not True:
             raise BackupError("Explicitly acknowledge shared/address dependencies; they are not restored")
@@ -1772,9 +1962,11 @@ class BundleConsole:
             mode=mode,
             resource_types=[str(a.get("resourceType") or "") for a in actions],
             cross_boundary=cross_boundary,
+            scenario_key=scenario_fingerprint(clone_scenario),
         )
         stored_bp, _ = self.console.agent_orchestrator.plan_store.load_blueprint(bp_key)
-        bp_applied = self.console.agent_orchestrator.plan_store.apply_blueprint_to_actions(stored_bp, actions)
+        bp_applied = (self.console.agent_orchestrator.plan_store.apply_blueprint_to_actions(stored_bp, actions)
+                      if clone_scenario is None else 0)
         if bp_applied:
             for act in actions:
                 if any(a.get("path") == "apiVersion" for a in (act.get("adjustments") or [])):
@@ -1796,6 +1988,14 @@ class BundleConsole:
             failure_context=failure_ctx,
             force_replan=force_replan,
         )
+        if clone_scenario:
+            agent_plan["cloneScenario"] = deepcopy(clone_scenario)
+            agent_plan["strategy"] = f"{clone_scenario['summary']} · {agent_plan['strategy']}"
+            if clone_scenario.get("llmInvoked"):
+                agent_plan.update({
+                    "engineMode": "foundry-agent", "llmInvoked": True,
+                    "llmTriggerReasons": [*agent_plan.get("llmTriggerReasons", []), "custom-clone-scenario"],
+                })
         identifier = str(uuid.uuid4())
         plan: JsonObject = {
             "id": identifier, "schemaVersion": 1, "scope": self.config.scope, "sourceRunId": run_id,
@@ -1806,6 +2006,7 @@ class BundleConsole:
             "bundle": definition, "actions": actions, "sharedDependencies": external,
             "addressDependencies": addresses,
             "agentPlan": agent_plan,
+            **({"cloneScenario": clone_scenario} if clone_scenario else {}),
             "limitations": ["Only reviewed API fields in the configured subscription", "Public IP/domain identities may change after recreation",
                             "Backend contents, secrets/certificates and shared resources are not restored",
                             "No atomic lock over Azure Portal/other tools", "Failure is not rollback"],
@@ -1833,6 +2034,8 @@ class BundleConsole:
                 "target": target, "confirmation": self._confirmation_for(plan, self.config.confirmation),
                 "bundle": definition, "limitations": plan["limitations"],
                 "portalTodos": portal_todos,
+                "cloneScenario": clone_scenario,
+                "includeRelated": related,
                 "agentPlan": agent_plan}
 
     def _expected_action_api(self, resource_type: str, source_capture_api: str) -> str:
@@ -1927,6 +2130,11 @@ class BundleConsole:
         deadline = datetime.fromisoformat(plan["expiresAt"].replace("Z", "+00:00"))
         if deadline <= datetime.now(UTC):
             raise BackupError("Bundle review expired")
+        if self._official() and any(
+            str(action["resourceType"]).lower() not in OFFICIAL_BUNDLE_TYPES
+            for action in plan["actions"]
+        ):
+            raise BackupError("1차 지원 범위 밖의 리소스가 포함된 이전 계획입니다. 지원 대상을 다시 선택해 주세요.")
         events = self.console.events(job["id"], job["id"], plan["ticket"])
         applied: list[str] = []
         verified: list[str] = []

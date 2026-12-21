@@ -42,6 +42,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "dns-target", "title": "대상 VNet에 맞춘 DNS 구성", "description": "백업된 Zone·하위 링크를 복제합니다. 링크의 대상 VNet은 계획 옵션에서 매핑해야 합니다. 미수집 DNS 레코드는 복제 범위가 아닙니다.", "effects": {"includeRelated": false}, "portalTodos": ["대상 VNet 링크·자동 등록·DNS 레코드와 실제 이름 해석을 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

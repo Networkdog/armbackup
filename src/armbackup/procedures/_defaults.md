@@ -54,6 +54,26 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {
+      "id": "current-options",
+      "title": "현재 옵션으로 구성 복제",
+      "description": "기존 이름·대상 환경·연관 자원 선택을 유지합니다. 업무 데이터와 외부 연결은 복제 범위가 아닙니다.",
+      "effects": {}
+    },
+    {
+      "id": "configuration-only",
+      "title": "주 리소스 구성만 복제",
+      "description": "부모 귀속 하위 구성과 필수 전용 자원은 포함하고, 선택적 공유 정책은 기존 자원을 재사용합니다.",
+      "effects": { "includeRelated": false }
+    },
+    {
+      "id": "with-related",
+      "title": "연관 자원을 함께 복제",
+      "description": "백업에 포함된 지원 연관 자원을 함께 생성합니다. 외부 인프라·데이터는 자동 복제하지 않습니다.",
+      "effects": { "includeRelated": true }
+    }
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

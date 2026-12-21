@@ -11,13 +11,13 @@ import {
 import { HistoryPanel } from "./history-panel.mjs";
 import { backupCalendarData } from "./backup-calendar.mjs";
 import { createDemoHistory } from "./demo-history.mjs";
-import { SUPPORTED_RESOURCES, officialPolicyTypes, legacyPolicyTypes, resourceBackupCompanions } from "./support-catalog.mjs";
+import { SUPPORTED_RESOURCES, officialPolicyTypes, legacyPolicyTypes, resourceTypeOptionHtml } from "./support-catalog.mjs";
 import { BACKUP_STATUS, backupHealth, relativeTime, recentResourceDays, recentDaysHtml, recentLegendHtml } from "./backup-view.mjs";
 import { visibleTypeTree, resourceNodes } from "./view-model.mjs";
 import { createPaneState, buildPaneNodes, rowsInScope, renderTreePane, scopeBarHtml, bindTreePane, mountTreeArea } from "./tree-pane.mjs";
 import { createNotifications } from "./notifications.mjs";
 import { analyzeIssue, copyDiagnosticText, renderIssueDialogHtml } from "./issue-diagnostics.mjs";
-import { initActionTooltips, syncTooltipTarget } from "./action-tooltip.mjs";
+import { helpTipHtml, initActionTooltips, syncTooltipTarget } from "./action-tooltip.mjs";
 import { initSidebarCollapse } from "./sidebar-collapse.mjs";
 import {
   backupItems, formatRestoreBackupSummary, formatRestoreTargetSummary,
@@ -142,10 +142,12 @@ function latestRun() {
 }
 function restorable(row, run) {
   return run?.status === "Captured" && row?.snapshot.complete && !row.snapshot.redacted
+    && officialPolicyTypes([row.resource.type]).length > 0
     && (row.observation?.status === "present" || (row.observation?.status === "missing" && row.observation.confirmed));
 }
 function demoRestoreReason(row, run) {
   if (!row) return "복원할 백업 항목을 먼저 선택해 주세요.";
+  if (!officialPolicyTypes([row.resource.type]).length) return "1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다.";
   if (ui?.restore?.busy) return "예시 복원이 진행 중입니다. 저장이 끝난 뒤 다시 시도해 주세요.";
   if (run?.status !== "Captured") return "선택한 기준 백업이 불완전하여 복원할 수 없습니다. 완전한 기준 백업을 선택해 주세요.";
   if (!row.snapshot?.complete) return "완료 표식·무결성을 검증한 백업이 아니어서 복원할 수 없습니다.";
@@ -160,6 +162,7 @@ function demoRestoreReason(row, run) {
 }
 function demoBackupReason(row) {
   if (!row) return "즉시 백업할 항목을 먼저 선택해 주세요.";
+  if (!officialPolicyTypes([row.resource.type]).length) return "1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다.";
   if (ui?.restore?.busy) return "예시 작업이 진행 중입니다. 작업이 끝난 뒤 다시 시도해 주세요.";
   if (row.observation?.status === "missing") {
     return "현재 존재하지 않는 예시 리소스여서 즉시 백업할 수 없습니다. 보관된 백업으로 복원을 검토하세요.";
@@ -563,10 +566,9 @@ function updateSettingsSummary() {
     dirtyEl.hidden = !dirty;
     dirtyEl.textContent = dirty ? "저장하지 않은 변경이 있습니다." : "";
   }
-  $("#settings-preview").innerHTML = `<div class="summary-preview"><p class="heading-eyebrow">TARGET PREVIEW</p><h2 class="panel-title">다음 백업의 예상 대상</h2><div class="summary-preview-number">${resources.length}<span>개 리소스</span></div><div class="small-text muted">현재 형상이 확인된 예시 자원 기준</div><div class="summary-actions"><button class="button primary" data-action="save-settings" ${legacyPolicyTypes(ui.settings.types).length ? "disabled" : ""}>${icon("check")}예시 설정 저장</button><button class="button" data-action="discard-settings" ${dirty ? "" : 'disabled title="변경한 설정이 없습니다."'}>변경 취소</button></div></div>
+  $("#settings-preview").innerHTML = `<div class="summary-preview"><h2 class="panel-title">다음 백업의 예상 대상 ${helpTipHtml("예시 백업 대상", "현재 형상이 확인된 예시 자원 기준입니다. 종류·모든 태그 조건·범위를 함께 적용합니다. 저장은 이 브라우저의 예시 설정만 변경하며 실제 Azure 수집에는 영향을 주지 않습니다.")}</h2><div class="summary-preview-number">${resources.length}<span>개 리소스</span></div><div class="summary-actions"><button class="button primary" data-action="save-settings" ${legacyPolicyTypes(ui.settings.types).length ? "disabled" : ""}>${icon("check")}예시 설정 저장</button><button class="button" data-action="discard-settings" ${dirty ? "" : 'disabled title="변경한 설정이 없습니다."'}>변경 취소</button></div></div>
     <dl class="summary-list"><dt>리소스 종류</dt><dd>${ui.settings.types.length}개 선택</dd><dt>태그 조건</dt><dd>${ui.settings.tags.length ? `${ui.settings.tags.length}개 모두 만족` : "제한 없음"}</dd><dt>리소스 그룹</dt><dd>${groups.size}개</dd><dt>현재 조회 미확인</dt><dd>${pending.length}개 · 별도 확인</dd></dl>
-    <div class="summary-resources"><span class="small-text muted">포함된 예시 리소스</span>${resources.slice(0, 5).map((resource) => `<div class="mini-resource">${icon("box")}<span>${esc(resource.name)}</span></div>`).join("")}${resources.length > 5 ? `<span class="small-text muted">외 ${resources.length - 5}개</span>` : ""}</div>
-    <div class="panel-body"><div class="notice">${icon("info")}종류 AND 모든 태그 조건 AND 범위를 함께 적용합니다. 실제 수집 설정은 변경하지 않습니다.</div></div>`;
+    <div class="summary-resources"><span class="small-text muted">포함된 예시 리소스</span>${resources.slice(0, 5).map((resource) => `<div class="mini-resource">${icon("box")}<span>${esc(resource.name)}</span></div>`).join("")}${resources.length > 5 ? `<span class="small-text muted">외 ${resources.length - 5}개</span>` : ""}</div>`;
 }
 function computeDemoScopeNodes(state, scopeIds) {
   const selectedResources = new Set(
@@ -690,22 +692,19 @@ function renderSettings() {
     attention: topSelected.length === 0,
   }, { esc, icon });
   const types = SUPPORTED_RESOURCES.map((entry) => [entry.type, entry.label]);
-  const typeCards = SUPPORTED_RESOURCES.map((entry) => {
-    const { type, label, icon: symbol, scope } = entry;
-    const { relatedText, dependentText } = resourceBackupCompanions(entry);
-    const checked = ui.settings.types.includes(type);
-    const count = state.resources.filter((resource) => resource.type.toLowerCase() === type).length;
-    return `<label class="type-option ${checked ? "checked" : ""}"><input type="checkbox" data-type="${esc(type)}" ${checked ? "checked" : ""}>${icon(symbol)}<span class="type-option-body"><span class="type-option-head"><strong>${esc(label)}</strong><small class="type-option-scope">${esc(scope)}</small><span class="type-option-count">${count}</span></span><span class="type-relations"><span class="type-relation-row"><span class="type-relation-kind">연관 리소스</span><span class="type-relation-items">${esc(relatedText)}</span></span><span class="type-relation-row"><span class="type-relation-kind">종속 리소스</span><span class="type-relation-items">${esc(dependentText)}</span></span></span></span></label>`;
-  }).join("");
+  const typeCards = SUPPORTED_RESOURCES.map((entry) => resourceTypeOptionHtml(
+    entry, ui.settings.types.includes(entry.type), { esc, icon },
+    state.resources.filter((resource) => resource.type.toLowerCase() === entry.type).length,
+  )).join("");
   $("#main").innerHTML = `
     <h1 class="sr-only">백업 대상 설정</h1>
     <div class="settings-layout"><div class="settings-sections">
       <section class="panel" aria-labelledby="types-title"><div class="panel-header"><h2 class="panel-title" id="types-title"><span class="section-number">01</span>수집할 리소스 종류</h2><label class="check-label"><input type="checkbox" id="all-types" aria-label="수집할 리소스 종류 전체 선택" ${types.every(([type]) => ui.settings.types.includes(type)) ? "checked" : ""}>전체 선택</label></div><div class="panel-body"><div class="type-grid">${typeCards}</div>${legacyPolicyTypes(ui.settings.types).length ? '<p class="small-text" role="alert">기존 정책은 보존했습니다. 공식 종류를 선택한 뒤 저장하세요.</p>' : ""}</div></section>
-      <section class="panel" aria-labelledby="tags-title"><div class="panel-header"><h2 class="panel-title" id="tags-title"><span class="section-number">02</span>태그 조건</h2><span class="panel-header-note">모두 만족 · AND</span></div><div class="panel-body">
+      <section class="panel" aria-labelledby="tags-title"><div class="panel-header"><h2 class="panel-title" id="tags-title"><span class="section-number">02</span>태그 조건 ${helpTipHtml("태그 조건", "입력한 모든 태그 조건을 만족하는 리소스만 선택합니다(AND).")}</h2></div><div class="panel-body">
         ${ui.settings.tags.length ? ui.settings.tags.map((rule, index) => `<div class="tag-rule"><input type="text" data-tag-index="${index}" data-tag-field="key" aria-label="태그 ${index + 1} 이름" placeholder="태그 이름" value="${esc(rule.key)}"><select data-tag-index="${index}" data-tag-field="operator" aria-label="태그 ${index + 1} 연산자"><option value="equals" ${rule.operator === "equals" ? "selected" : ""}>같음 =</option><option value="exists" ${rule.operator === "exists" ? "selected" : ""}>키 있음</option></select><input type="text" data-tag-index="${index}" data-tag-field="value" aria-label="태그 ${index + 1} 값" placeholder="태그 값" value="${esc(rule.value)}" ${rule.operator === "exists" ? "disabled" : ""}><button class="icon-button" data-action="remove-tag" data-index="${index}" aria-label="태그 조건 ${index + 1} 삭제">${icon("close")}</button></div>`).join("") : ""}
         <button class="button small" data-action="add-tag">${icon("plus")}태그 조건 추가</button>
       </div></section>
-      <section class="panel" aria-labelledby="scope-title"><div class="panel-header"><h2 class="panel-title" id="scope-title"><span class="section-number">03</span>허용된 리소스 체계</h2><span class="panel-header-note">상위 선택 시 하위 범위 포함</span></div><div class="panel-body">
+      <section class="panel" aria-labelledby="scope-title"><div class="panel-header"><h2 class="panel-title" id="scope-title"><span class="section-number">03</span>허용된 리소스 체계 ${helpTipHtml("허용된 리소스 체계", "상위 범위를 선택하면 그 아래 범위의 리소스도 포함합니다.")}</h2></div><div class="panel-body">
         ${scopeTrigger}
         ${topSelected.length ? `<div class="scope-choices below-table">${topSelected.map((scope) => `<div class="scope-choice ${scope.kind}">${icon(scopeIcons[scope.kind])}<span class="scope-choice-name">${esc(scope.name)}</span><span class="count-pill" title="이 범위의 리소스 ${scope.resourceCount}개"><span class="sr-only">리소스 </span>${scope.resourceCount}<span class="sr-only">개</span></span><span class="scope-choice-detail">${KIND_NAMES[scope.kind]} · 하위 포함</span><button class="icon-button" type="button" data-action="remove-policy-scope" data-id="${esc(scope.id)}" aria-label="${esc(scope.name)} 범위 제외">${icon("close")}</button></div>`).join("")}</div>` : '<div class="scope-choices" hidden></div>'}
       </div></section>
@@ -946,7 +945,7 @@ function renderRestorePlanSection() {
       : nameMode === "suffix"
         ? `<label class="field"><span class="field-label">이름 접미사${sameRg ? "" : " (선택)"}</span><input type="text" id="demo-clone-suffix" value="${esc(r.cloneSuffix ?? "copy")}" maxlength="30" placeholder="${sameRg ? "예: copy, dr, blue, v2" : "비워 두면 원본 이름 유지"}" autocomplete="off"></label>`
         : nameMode === "sequence"
-          ? `<div class="field"><label for="demo-clone-sequence" class="field-label">일련 번호</label><div class="sequence-input-row"><button type="button" class="button small seq-step-btn" data-action="demo-seq-step" data-step="-1" aria-label="일련 번호 1 감소">−</button><input type="text" id="demo-clone-sequence" inputmode="numeric" maxlength="8" value="${esc(r.cloneSequence ?? "")}" placeholder="예: 02, 001" autocomplete="off"><button type="button" class="button small seq-step-btn" data-action="demo-seq-step" data-step="1" aria-label="일련 번호 1 증가">+</button></div><small class="field-hint">원본 이름 끝의 번호(예: -01)를 바꾸거나, 번호가 없으면 뒤에 붙입니다.</small></div>`
+          ? `<div class="field"><label for="demo-clone-sequence" class="field-label">일련 번호</label>${helpTipHtml("일련 번호", "원본 이름 끝의 번호(예: -01)를 바꾸거나, 번호가 없으면 뒤에 붙입니다.")}<div class="sequence-input-row"><button type="button" class="button small seq-step-btn" data-action="demo-seq-step" data-step="-1" aria-label="일련 번호 1 감소">−</button><input type="text" id="demo-clone-sequence" inputmode="numeric" maxlength="8" value="${esc(r.cloneSequence ?? "")}" placeholder="예: 02, 001" autocomplete="off"><button type="button" class="button small seq-step-btn" data-action="demo-seq-step" data-step="1" aria-label="일련 번호 1 증가">+</button></div></div>`
           : `<label class="field"><span class="field-label">새 리소스 이름 (${esc(resource.name)})</span><input type="text" id="target-name" value="${esc(r.directName ?? r.name)}" maxlength="63" placeholder="${esc(`${resource.name}-copy`)}" autocomplete="off"></label>`
   );
   const step3Expanded = isDemoStepOpen(3);

@@ -52,12 +52,20 @@ test("backup settings select types, then tags, then scopes in live and preview m
   for (const source of [liveApp, demo]) {
     const settings = source.slice(source.indexOf("function renderSettings()"));
     const headings = [...settings.matchAll(/class="section-number">(\d+)<\/span>([^<]+)/g)];
-    assert.deepEqual(headings.map((match) => [match[1], match[2]]), expectedLabels.map((label, index) => [`0${index + 1}`, label]));
+    assert.deepEqual(headings.map((match) => [match[1], match[2].split("${")[0].trim()]), expectedLabels.map((label, index) => [`0${index + 1}`, label]));
     assert.ok(settings.indexOf('class="type-grid"') < settings.indexOf('class="tag-rule"'));
     assert.ok(settings.indexOf('class="tag-rule"') < settings.indexOf('class="scope-choices"'));
-    assert.match(settings, /연관 리소스/);
-    assert.match(settings, /종속 리소스/);
+    assert.match(settings, /resourceTypeOptionHtml\(/);
   }
+});
+
+test("workflow action groups align to the right without splitting the final button", () => {
+  for (const selector of [".detail-actions", ".bundle-result-actions", ".heading-actions",
+    ".admin-actions", ".summary-actions", ".wizard-actions", ".comparison-actions",
+    ".plan-review-trigger, .plan-execute-row"]) {
+    assert.match(rule(selector), /justify-content:\s*flex-end/, selector);
+  }
+  assert.doesNotMatch(css, /\.wizard-actions > \.button:last-child/);
 });
 
 test("scrollable scope list anchors sr-only spans and topbar freshness indicator renders without a box", () => {

@@ -19,6 +19,10 @@ CATALOG: JsonObject = json.loads(
     files("armbackup").joinpath("ui_static", "resource-support.json").read_bytes(),
 )
 OFFICIAL_TYPES = {entry["type"] for entry in CATALOG["resources"]}
+OFFICIAL_BUNDLE_TYPES = OFFICIAL_TYPES | {
+    kind for entry in CATALOG["resources"]
+    for kind in entry["relatedTypes"] + entry["containedTypes"]
+}
 
 
 def verify_backup_source(raw: JsonObject) -> None:
@@ -81,8 +85,11 @@ def verify_official_configuration(raw: JsonObject) -> None:
 
 
 def restore_profile_reason(raw: JsonObject) -> str:
-    """Why a backed-up Gateway/LB cannot be restored by this tool, or '' when it can (or is not a root type)."""
-    if str(raw.get("type", "")).lower() not in OFFICIAL_TYPES:
+    """Why an official root or its companions cannot be restored."""
+    kind = str(raw.get("type", "")).lower()
+    if kind not in OFFICIAL_BUNDLE_TYPES:
+        return "1차 지원 범위 밖의 리소스입니다. 기존 백업 조회·비교만 지원합니다."
+    if kind not in OFFICIAL_TYPES:
         return ""
     try:
         verify_restore_profile(raw)

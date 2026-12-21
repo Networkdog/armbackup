@@ -69,6 +69,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "vm-related", "title": "VM·NIC·디스크 구성 동반 복제", "description": "지원되는 연관 자원의 제어 평면 구성을 함께 생성합니다. 디스크 데이터 복구는 보장하지 않으며 유효한 이미지·디스크 공급원이 필요합니다.", "effects": {"includeRelated": true}, "portalTodos": ["OS·데이터 디스크 공급원·새 로그인 정보·확장 비밀값 및 실제 부팅을 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

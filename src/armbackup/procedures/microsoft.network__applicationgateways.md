@@ -51,6 +51,10 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "agw-shared-policy", "title": "기존 WAF 정책 재사용", "description": "지원되는 동일 경계에서 WAF 정책을 재사용하고 새 게이트웨이·전용 IP를 생성합니다.", "effects": {"includeRelated": false}, "portalTodos": ["백엔드·인증서·DNS 및 실제 HTTP 응답을 검증하세요."]},
+    {"id": "agw-new-policy", "title": "WAF 정책과 함께 복제", "description": "백업된 WAF 정책을 함께 생성하여 원본 정책 변경과 분리합니다.", "effects": {"includeRelated": true}, "portalTodos": ["대상 서브넷·백엔드·인증서·DNS를 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

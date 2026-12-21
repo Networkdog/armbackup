@@ -269,6 +269,108 @@ def test_official_policy_captures_lb_pool_and_public_ip_without_selecting_depend
     }
 
 
+@pytest.mark.parametrize("kind", [
+    AGW, LB, AFD, "microsoft.network/routetables", "microsoft.network/networksecuritygroups",
+])
+@pytest.mark.parametrize("mode", ["update", "create", "clone"])
+def test_release_resource_matrix_backup_restore_recreate_and_independent_clone(console, kind, mode):
+    expand_subscription(console)
+    if kind == LB:
+        root, pool = lb_resources()
+        root["sku"] = {"name": "Standard"}
+        raws = [root, pool]
+    else:
+        properties = {
+            AGW: {"sku": {"name": "WAF_v2", "tier": "WAF_v2"}, "enableHttp2": True},
+            AFD: {"originResponseTimeoutSeconds": 45},
+            "microsoft.network/routetables": {"disableBgpRoutePropagation": True, "routes": [
+                {"name": "private", "properties": {"addressPrefix": "10.10.0.0/16", "nextHopType": "VnetLocal"}},
+            ]},
+            "microsoft.network/networksecuritygroups": {"securityRules": [
+                {"name": "allow-https", "properties": {"protocol": "Tcp", "sourcePortRange": "*",
+                 "destinationPortRange": "443", "sourceAddressPrefix": "*", "destinationAddressPrefix": "*",
+                 "access": "Allow", "priority": 110, "direction": "Inbound"}},
+            ]},
+        }[kind]
+        root = resource(kind, "release-resource", properties)
+        if kind == AFD:
+            root.update({"sku": {"name": "Standard_AzureFrontDoor"}, "location": "global"})
+        raws = [root]
+    for raw in raws:
+        console.arm.resources[raw["id"].lower()] = copy.deepcopy(raw)
+    console.save_policy({"id": "release-policy"}, {"policy": {
+        "scopeIds": [root["id"]], "types": [kind], "tags": [],
+    }})
+    saved = console.backup({"id": "release-backup"}, {})
+    assert console.read_run(saved["runId"])["verified"] is True
+    before = copy.deepcopy(console.arm.resources[root["id"].lower()])
+    if mode == "create":
+        for raw in raws:
+            del console.arm.resources[raw["id"].lower()]
+    elif mode == "update":
+        console.arm.resources[root["id"].lower()]["tags"]["release-test"] = "drift"
+    plan = review(console, [root["id"]], saved["runId"], mode,
+                  **({"clonePrefix": "release"} if mode == "clone" else {}))
+    result = execute(console, plan, confirmGroup=plan["confirmation"])
+    assert len(result["resourceIds"]) == len(raws)
+    assert console.read_run(result["safetyRunId"])["verified"] is True
+    if mode == "clone":
+        assert console.arm.resources[root["id"].lower()] == before
+        assert all(identifier.lower() != root["id"].lower() for identifier in result["resourceIds"])
+    else:
+        restored = console.arm.resources[root["id"].lower()]
+        assert configuration_body(restored, kind) == configuration_body(before, kind)
+
+
+@pytest.mark.parametrize("kind", [
+    "microsoft.network/virtualnetworks", "microsoft.compute/virtualmachines",
+    "microsoft.storage/storageaccounts",
+])
+def test_legacy_backups_remain_readable_but_are_not_executable_in_official_scope(console, kind):
+    raw = resource(kind, "legacy-resource", {})
+    capture(console, [raw])
+    console.save_policy({"id": "legacy-policy"}, {"policy": {
+        "scopeIds": ["resource-group"], "types": [kind], "tags": [],
+    }})
+    expand_subscription(console)
+    before = set(console.archive.names("runs"))
+    assert console.read_run(RUN2)["verified"] is True
+    node = next(node for node in console.bundle_graph(RUN2)["nodes"] if node["id"] == raw["id"])
+    assert node["restoreSupported"] is False
+    assert "조회·비교만" in node["blockedReason"]
+    assert console.read_policy()["types"] == [kind]
+    with pytest.raises(BackupError, match="legacy types"):
+        console.backup({"id": "legacy-policy-backup"}, {})
+    with pytest.raises(BackupError, match="official"):
+        console.save_policy({"id": "legacy-policy-save"}, {"policy": {
+            "scopeIds": [f"/subscriptions/{SID}"], "types": [kind], "tags": [],
+        }})
+    with pytest.raises(BackupError):
+        review(console, [raw["id"]], RUN2)
+    with pytest.raises(BackupError, match="1차 지원"):
+        console.bundle_backup({"id": "legacy-backup"}, {"resourceIds": [raw["id"]]})
+    assert set(console.archive.names("runs")) == before
+
+
+def test_previously_approved_legacy_plan_is_blocked_before_safety_backup_or_arm_writes(console):
+    from armbackup.support import OFFICIAL_BUNDLE_TYPES
+
+    kind = "microsoft.network/virtualnetworks"
+    raw = resource(kind, "legacy-network", {"addressSpace": {"addressPrefixes": ["10.40.0.0/16"]}})
+    capture(console, [raw])
+    expand_subscription(console)
+    with patch("armbackup.support.OFFICIAL_BUNDLE_TYPES", OFFICIAL_BUNDLE_TYPES | {kind}):
+        plan = review(console, [raw["id"]], RUN2, "clone", clonePrefix="copy")
+    before = set(console.archive.names("runs"))
+    job = {"id": "expired-support", "writeAttempted": False}
+    console.arm.calls.clear()
+    with pytest.raises(BackupError, match="이전 계획"):
+        execute(console, plan, job=job)
+    assert console.arm.calls == []
+    assert job["writeAttempted"] is False
+    assert set(console.archive.names("runs")) == before
+
+
 def test_official_selection_cannot_capture_a_pool_without_its_primary_load_balancer(console):
     _, pool, _ = official_lb_policy(console)
     console.save_policy({"id": "child-only-policy"}, {"policy": {
@@ -1088,33 +1190,12 @@ def test_restore_projection_silently_ignores_arm_expanded_created_and_changed_ti
 
 
 def test_subscription_backup_captures_failed_provisioning_resources_and_isolates_single_item_failures(console):
-    from armbackup.resource_profiles import FW_POLICY, VM, VMSS
+    from armbackup.resource_profiles import NSG, ROUTES, VMSS
 
     lb, pool, pip = official_lb_policy(console)
-    # 1. Firewall Policy in Failed provisioningState (and child RuleCollectionGroup in Failed state) must be backed up.
-    fwp_id = f"/subscriptions/{SID}/resourceGroups/{GROUP}/providers/{FW_POLICY}/fwp-failed"
-    rcg_id = f"{fwp_id}/ruleCollectionGroups/DefaultNetworkRuleCollectionGroup"
-    console.arm.resources[fwp_id.lower()] = {
-        "id": fwp_id,
-        "name": "fwp-failed",
-        "type": FW_POLICY,
-        "location": "koreacentral",
-        "tags": {},
-        "properties": {
-            "provisioningState": "Failed",
-            "sku": {"tier": "Premium"},
-            "threatIntelMode": "Alert",
-            "ruleCollectionGroups": [{"id": rcg_id}],
-        },
-    }
-    console.arm.resources[rcg_id.lower()] = {
-        "id": rcg_id,
-        "name": "DefaultNetworkRuleCollectionGroup",
-        "type": f"{FW_POLICY}/rulecollectiongroups",
-        "properties": {"provisioningState": "Failed", "priority": 200, "ruleCollections": []},
-    }
+    failed_nsg = resource(NSG, "nsg-failed", {"provisioningState": "Failed", "securityRules": []})
+    console.arm.resources[failed_nsg["id"].lower()] = failed_nsg
 
-    # 2. Flexible VMSS without /extensions endpoint must not raise 404 during inventory().
     vmss_id = f"/subscriptions/{SID}/resourceGroups/{GROUP}/providers/{VMSS}/vmss-flex"
     console.arm.resources[vmss_id.lower()] = {
         "id": vmss_id,
@@ -1126,17 +1207,10 @@ def test_subscription_backup_captures_failed_provisioning_resources_and_isolates
         "properties": {"provisioningState": "Succeeded", "orchestrationMode": "Flexible"},
     }
 
-    # 3. One broken/denied VM and one Updating AGW must NOT abort the healthy LB + Failed-state FirewallPolicy + VMSS!
-    denied_vm_id = f"/subscriptions/{SID}/resourceGroups/{GROUP}/providers/{VM}/vm-denied"
-    console.arm.resources[denied_vm_id.lower()] = {
-        "id": denied_vm_id,
-        "name": "vm-denied",
-        "type": VM,
-        "location": "koreacentral",
-        "tags": {},
-        "properties": {"provisioningState": "Succeeded"},
-    }
-    console.arm.denied.add(denied_vm_id.lower())
+    denied_route = resource(ROUTES, "route-denied", {"routes": []})
+    denied_id = denied_route["id"].lower()
+    console.arm.resources[denied_id] = denied_route
+    console.arm.denied.add(denied_id)
 
     updating_agw = resource(AGW, "agw-updating", {
         "provisioningState": "Updating",
@@ -1146,28 +1220,23 @@ def test_subscription_backup_captures_failed_provisioning_resources_and_isolates
 
     original_pages = console.arm.pages
 
-    def pages_with_fwp_children(path, api):
-        if path.lower() == f"{fwp_id.lower()}/rulecollectiongroups":
-            yield copy.deepcopy(console.arm.resources[rcg_id.lower()])
-            return
+    def pages_with_unselected_vmss(path, api):
         if path.lower() == f"{vmss_id.lower()}/extensions":
             raise ArmHttpError(404, "NotFound")
-        if path.lower() == f"{denied_vm_id.lower()}/extensions":
-            raise ArmHttpError(403, "AuthorizationFailed")
         yield from original_pages(path, api)
 
     try:
-        with patch.object(console.arm, "pages", side_effect=pages_with_fwp_children):
+        with patch.object(console.arm, "pages", side_effect=pages_with_unselected_vmss):
             console.save_policy(
                 {"id": "sub-wide"},
-                {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [LB, FW_POLICY, VM, VMSS, AGW], "tags": []}},
+                {"policy": {"scopeIds": [f"/subscriptions/{SID}"], "types": [LB, NSG, ROUTES, AGW], "tags": []}},
             )
             outcome = console.backup({"id": "tolerant-backup"}, {"label": "tolerant"})
             assert outcome["status"] == "Captured"
             assert outcome["partial"] is True
             assert outcome["failedCount"] == 2
             failed_ids = {item["id"].lower() for item in outcome["captureFailures"]}
-            assert failed_ids == {denied_vm_id.lower(), updating_agw["id"].lower()}
+            assert failed_ids == {denied_id, updating_agw["id"].lower()}
 
             stored = console.read_run(outcome["runId"])
             assert stored["verified"] is True
@@ -1176,25 +1245,24 @@ def test_subscription_backup_captures_failed_provisioning_resources_and_isolates
                 lb["id"].lower(),
                 pool["id"].lower(),
                 pip["id"].lower(),
-                fwp_id.lower(),
-                rcg_id.lower(),
-                vmss_id.lower(),
+                failed_nsg["id"].lower(),
             } <= captured_ids
-            assert denied_vm_id.lower() not in captured_ids
+            assert vmss_id.lower() not in captured_ids
+            assert denied_id not in captured_ids
             assert updating_agw["id"].lower() not in captured_ids
 
             state = console.state()
             latest_run = next(run for run in state["runs"] if run["id"] == outcome["runId"])
             attempts = {a["resourceId"].lower(): a["status"] for a in latest_run["resourceAttempts"]}
-            assert attempts[fwp_id.lower()] == "Captured"
-            assert attempts[denied_vm_id.lower()] == "Failed"
+            assert attempts[failed_nsg["id"].lower()] == "Captured"
+            assert attempts[denied_id] == "Failed"
             assert attempts[updating_agw["id"].lower()] == "Failed"
     finally:
-        console.arm.denied.discard(denied_vm_id.lower())
+        console.arm.denied.discard(denied_id)
 
 
 def test_immediate_bundle_backup_skips_subscription_scan_promotes_child_and_supports_non_restorable(console):
-    from armbackup.resource_profiles import NSG, VNET
+    from armbackup.resource_profiles import NSG
 
     lb, pool, pip = official_lb_policy(console)
     unrelated_ids = set()
@@ -1235,10 +1303,10 @@ def test_immediate_bundle_backup_skips_subscription_scan_promotes_child_and_supp
 
     # 2. Resource with non-restorable shape (restoreSupported=False) can still be immediately backed up,
     #    while an actively mutating (Updating) resource is safely blocked.
-    broken_vnet = resource(VNET, "vnet-nonrestorable", "malformed-props")
-    console.arm.resources[broken_vnet["id"].lower()] = broken_vnet
+    broken_nsg = resource(NSG, "nsg-nonrestorable", "malformed-props")
+    console.arm.resources[broken_nsg["id"].lower()] = broken_nsg
     non_restorable_saved = console.bundle_backup({"id": "nonrestorable-item"}, {
-        "resourceIds": [broken_vnet["id"]],
+        "resourceIds": [broken_nsg["id"]],
         "includeRelated": False,
         "origin": "status",
     })

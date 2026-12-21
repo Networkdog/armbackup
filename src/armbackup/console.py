@@ -2509,7 +2509,7 @@ class LiveConsole:
         keys(payload, {"policy"}, "policy request")
         policy = self.validate_policy(payload.get("policy"))
         if self.config.inventory_scope != "lab" and not set(policy["types"]) <= OFFICIAL_TYPES:
-            raise BackupError("Only official Application Gateway and Load Balancer types may be selected; replace the legacy policy explicitly")
+            raise BackupError("Only official Application Gateway, Load Balancer, Front Door, Route Table and NSG types may be selected; replace the legacy policy explicitly")
         with self.archive.guard("capture"):
             self.guard_scope()
             previous = self.policy_record()

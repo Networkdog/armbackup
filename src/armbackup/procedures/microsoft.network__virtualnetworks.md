@@ -41,6 +41,28 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {
+      "id": "vnet-standalone",
+      "title": "독립 VNet 구성 복제",
+      "description": "주소 공간·서브넷을 유지하고 피어링을 제외합니다. 격리된 네트워크는 원본과 같은 주소 공간을 사용할 수 있습니다. 공유 NSG·Route Table·DNS 참조는 별도 검토합니다.",
+      "effects": { "includeRelated": false }
+    },
+    {
+      "id": "vnet-spoke",
+      "title": "Spoke 구성 복제 · Hub 연결 준비",
+      "description": "새 CIDR로 주소 공간·서브넷을 변환합니다. Hub 연결은 자동 실행하지 않으며 양측 피어링·UDR·DNS·게이트웨이 정책을 포털 후속 작업으로 남깁니다.",
+      "effects": { "includeRelated": true, "readdressVnet": true },
+      "portalTodos": ["대상 Hub와 복제 Spoke의 주소 공간 중복을 확인하고 양측 피어링을 생성·검증하세요. UDR next hop, DNS, forwarded traffic 및 gateway transit을 검토하세요."]
+    },
+    {
+      "id": "vnet-hub",
+      "title": "Hub 구성과 연관 정책 복제",
+      "description": "백업에 포함된 NSG·Route Table·NAT Gateway 등 지원 연관 자원을 함께 복제합니다. 기존 Spoke 연결·Gateway·NVA의 자동 복제나 연결 전환은 하지 않습니다.",
+      "effects": { "includeRelated": true },
+      "portalTodos": ["연결할 Spoke를 명시적으로 선택하고 양측 피어링·UDR·DNS를 검증하세요. Gateway·NVA·온프레미스 연결은 별도 준비가 필요합니다."]
+    }
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

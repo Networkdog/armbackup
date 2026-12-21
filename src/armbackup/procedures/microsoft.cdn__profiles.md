@@ -53,6 +53,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "afd-origin", "title": "Origin 매핑을 검토한 Front Door 복제", "description": "백업된 Endpoint·Origin·Route 구성을 복제합니다. 원본 Origin을 그대로 사용하면 원본 서버로 트래픽이 전달될 수 있습니다.", "effects": {"includeRelated": false}, "portalTodos": ["Origin 주소·도메인·인증서를 준비하고 HTTP 응답 및 라우팅을 검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,

@@ -1,20 +1,29 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { SUPPORTED_RESOURCES, officialPolicyTypes, legacyPolicyTypes, relatedPolicyResources, resourceBackupCompanions } from "../src/armbackup/ui_static/support-catalog.mjs";
+import { SUPPORTED_RESOURCES, officialPolicyTypes, legacyPolicyTypes, relatedPolicyResources, resourceBackupCompanions, resourceTypeOptionHtml } from "../src/armbackup/ui_static/support-catalog.mjs";
+import { helpTipHtml } from "../src/armbackup/ui_static/action-tooltip.mjs";
 import { DemoStore, savePolicy, DemoError } from "../src/armbackup/ui_static/model.mjs";
 
 test("official choices are fixed even with no instances and exclude contained or experimental types", () => {
   const labels = SUPPORTED_RESOURCES.map((entry) => entry.label);
-  assert.deepEqual(labels.slice(0, 2), ["Application Gateway", "Load Balancer"]);
-  assert.ok(labels.length >= 15);
-  assert.ok(labels.includes("Virtual Machine"));
-  assert.ok(labels.includes("AKS Cluster"));
-  assert.ok(labels.includes("Storage Account"));
+  assert.deepEqual(labels, ["Application Gateway", "Load Balancer", "Network Security Group", "Route Table", "Front Door"]);
   const types = SUPPORTED_RESOURCES.map((entry) => entry.type);
   assert.ok(!types.includes("microsoft.network/publicipaddresses"));
   assert.ok(!types.includes("microsoft.network/loadbalancers/backendaddresspools"));
   assert.deepEqual(officialPolicyTypes([types[0].toUpperCase(), "microsoft.network/publicipaddresses"]), [types[0]]);
   assert.deepEqual(legacyPolicyTypes([...types, "microsoft.network/publicipaddresses"]), ["microsoft.network/publicipaddresses"]);
+});
+
+test("resource choices defer scope and companion explanations to named help without nesting a button in a label", () => {
+  const html = resourceTypeOptionHtml(SUPPORTED_RESOURCES[0], true, { esc: String, icon: () => "" });
+  assert.match(html, /data-type="microsoft.network\/applicationgateways" checked/);
+  assert.match(html, /<\/label><button[^>]*data-help-tip/);
+  assert.match(html, /aria-label="Application Gateway 도움말"/);
+  assert.match(html, /연관 리소스: Public IP · WAF Policy/);
+  assert.match(html, /종속 리소스: Listener/);
+  assert.doesNotMatch(html, /class="type-option-scope"|class="type-relations"/);
+  assert.match(helpTipHtml('이름 "x"', '<script>&'), /이름 &quot;x&quot; 도움말/);
+  assert.match(helpTipHtml("이름", '<script>&'), /data-tooltip="&lt;script&gt;&amp;"/);
 });
 
 test("each selectable resource type describes related and dependent resources in consistent English type names", () => {

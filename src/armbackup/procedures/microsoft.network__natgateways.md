@@ -44,6 +44,9 @@
     "customOverrides": []
   },
   "options": [],
+  "cloneScenarios": [
+    {"id": "nat-new", "title": "새 아웃바운드 NAT 구성", "description": "새 NAT Gateway와 필수 전용 자원을 생성합니다. 기존 서브넷 연결은 변경하지 않습니다.", "effects": {"includeRelated": true}, "portalTodos": ["대상 서브넷을 연결하고 새 아웃바운드 IP의 외부 허용 목록을 갱신·검증하세요."]}
+  ],
   "execution": {
     "stabilizationDelaySeconds": 0,
     "pollIntervalSeconds": 5,
