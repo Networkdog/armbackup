@@ -82,7 +82,7 @@ test("a chosen calendar record passes its historical source and restore/clone in
   assert.deepEqual(selected, [["older", "/resource", "restore"], ["older", "/resource", "clone"]]);
 });
 
-test("hover bar sits above the matrix, handles multiple intra-day backups, and renders diff-only backup vs current view with restore/clone buttons", () => {
+test("restore calendar tooltips replace the fixed bar while the timepoint flow selects intra-day backups", () => {
   const state = fixture();
   state.runs.push({
     id: "single-day-run",
@@ -107,7 +107,7 @@ test("hover bar sits above the matrix, handles multiple intra-day backups, and r
   Object.assign(panel, {
     data, onRestore: () => {}, fixedItem: true, timezone: "Asia/Seoul", weeks: 13, metric: "backups",
     filters: { customer: "", type: "", query: "" }, selectedDate: "2026-11-04", selectedRecordId: "",
-    selectedRunId: "", activeAction: "", hoverDate: "", hoverRecordId: "", busy: false,
+    selectedRunId: "", activeAction: "", busy: false,
     root: {
       innerHTML: "",
       querySelector(selector) {
@@ -121,11 +121,14 @@ test("hover bar sits above the matrix, handles multiple intra-day backups, and r
     },
   });
   panel.render();
-  assert.ok(panel.root.innerHTML.indexOf('class="calendar-preview"') < panel.root.innerHTML.indexOf('class="calendar-scroll"'));
+  assert.doesNotMatch(panel.root.innerHTML, /class="calendar-preview"/);
+  assert.match(panel.root.innerHTML, /data-date="2026-11-04"[^>]*data-tooltip="2026-11-04 수요일 · 하루 2회 백업/);
   const multiDayCell = panel.cells.find((cell) => cell.date === "2026-11-04");
-  const hoverMarkup = panel.previewHtml(multiDayCell);
-  assert.match(hoverMarkup, /하루 2회 백업/);
-  assert.equal((hoverMarkup.match(/data-select-record=/g) || []).length, 2);
+  const tooltip = panel.calendarTooltip(multiDayCell);
+  assert.match(tooltip, /하루 2회 백업/);
+  assert.match(tooltip, /00:10:00 KST · 수동/);
+  assert.match(tooltip, /09:00:00 KST · 자동/);
+  assert.match(tooltip, /아래 시점 흐름에서 백업을 선택/);
   assert.match(dayRoot.innerHTML, /class="timepoint-bridge is-multi state-changed"/);
   assert.doesNotMatch(dayRoot.innerHTML, /class="comparison-sides"/);
   assert.equal((dayRoot.innerHTML.match(/class="timepoint-step-hit"/g) || []).length, 2);
@@ -146,9 +149,28 @@ test("hover bar sits above the matrix, handles multiple intra-day backups, and r
   assert.match(dayRoot.innerHTML, /선택 시점 이후 9시간 50분 경과/);
 
   const singleDayCell = panel.cells.find((cell) => cell.date === "2026-11-02");
+  assert.match(panel.calendarTooltip(singleDayCell), /자동 백업[\s\S]*00:00:00 KST/);
   panel.selectDate(singleDayCell);
   assert.match(dayRoot.innerHTML, /class="timepoint-bridge state-same"/);
   assert.doesNotMatch(dayRoot.innerHTML, /is-multi/);
+  panel.selectDate(multiDayCell);
+  const bridgeButton = { disabled: false, dataset: { selectRecord: olderRecord.id }, closest: () => ({}) };
+  panel.click({ target: { closest: (selector) => selector === "[data-select-record]" ? bridgeButton : null } });
+  assert.equal(panel.selectedRunId, "older");
+  assert.match(dayRoot.innerHTML, /is-backup is-selected[\s\S]*Run older/);
+});
+
+test("restore calendar tooltips distinguish absent, missing and unverified backups", () => {
+  const panel = Object.create(HistoryPanel.prototype);
+  panel.timezone = "UTC";
+  const cell = { date: "2026-11-03", row: 1, summary: { records: [], failedRuns: 1 } };
+  assert.match(panel.calendarTooltip({ ...cell, state: "absent", existedFromDate: "2026-11-04" }), /생성 이전.*2026-11-04/);
+  assert.match(panel.calendarTooltip({ ...cell, state: "removed" }), /현재 리소스 부재.*미검증 백업 1개/);
+  assert.match(panel.calendarTooltip({ ...cell, state: "unobserved" }), /백업 없음[\s\S]*미검증 백업 1개/);
+  assert.match(panel.calendarTooltip({ ...cell, future: true }), /미래 날짜/);
+  const restricted = { at: "2026-11-03T00:00:00Z", runKind: "manual", label: "수동 백업", kind: "unknown", restoreAllowed: false, restoreReason: "권한 부족" };
+  assert.match(panel.calendarTooltip({ ...cell, state: "partial", summary: { records: [restricted] } }), /직전 비교 미확인.*권한 부족/);
+  assert.match(panel.calendarTooltip({ ...cell, summary: { records: Array(5).fill(restricted) } }), /외 2개/);
 });
 
 test("diff workbench classifies modified, added, and removed properties with group chips, path breakdown, and category filter", () => {

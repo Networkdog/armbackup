@@ -1,7 +1,7 @@
 import {
   WEEKDAYS, HISTORY_KINDS, CALENDAR_FILLS, backupOriginClass, backupOriginLabel,
   calendarWeeks, dateKey, dayCellInnerHtml, dayLabel, heatLevel,
-  isManualRunKind, isMutation, navigateCalendar, summarizeHistory,
+  isMutation, navigateCalendar, summarizeHistory,
 } from "./change-calendar.mjs";
 import { renderDiffWorkbenchHtml } from "./diff-view.mjs";
 
@@ -160,7 +160,7 @@ export class HistoryPanel {
     this.onRestore = onRestore; this.onSelectBackup = onSelectBackup; this.busy = busy;
     this.weeks = 53; this.metric = "resources"; this.filters = { customer: "", type: "", query: "" };
     this.selectedDate = ""; this.selectedRecordId = ""; this.selectedRunId = "";
-    this.activeAction = ""; this.hoverDate = ""; this.hoverRecordId = "";
+    this.activeAction = "";
     this.diffFilter = "all";
     this.selectedEvent = null; this.showAll = false; this.page = 0;
     if (initial) {
@@ -386,48 +386,35 @@ export class HistoryPanel {
     return `${this.formatClock(record.capturedAt || record.at)} ${this.tzLabel()} · ${record.label} · ${stepText} · ${diffSummaryText(record)} · ${status}`;
   }
 
-  previewHtml(cell) {
-    if (!this.onRestore) {
-      return esc(cell ? dayLabel(cell, this.metric) : "");
-    }
-    if (!cell) {
-      return `<div class="calendar-preview-row"><span class="calendar-preview-hint">네모칸에 마우스를 올리면 해당 날짜의 백업 시점 정보가 여기에 표시됩니다. 네모칸을 클릭해 백업 시점을 선택하세요.</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
-    }
+  calendarTooltip(cell) {
     const weekday = `${WEEKDAYS[cell.row]}요일`;
+    const heading = `${cell.date} ${weekday}`;
     if (cell.future) {
-      return `<div class="calendar-preview-row"><span class="preview-day-title"><strong>${esc(cell.date)} ${weekday}</strong></span><span class="preview-record-detail muted">아직 관측할 수 없는 미래 날짜</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
+      return `${heading} · 아직 관측할 수 없는 미래 날짜`;
     }
     if (cell.state === "absent") {
       const reasonText = cell.existedFromDate
         ? `리소스 생성 이전 시점 (생성일 ${cell.existedFromDate})`
         : "리소스 부재 확인 시점";
-      return `<div class="calendar-preview-row"><span class="preview-day-title"><strong>${esc(cell.date)} ${weekday}</strong><span class="preview-state-pill absent">리소스 없음</span></span><span class="preview-record-detail muted">${esc(reasonText)}</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
+      return `${heading} · 리소스 없음\n${reasonText}`;
     }
     const records = cell.summary?.records || [];
     const failedNote = cell.summary?.failedRuns ? ` · 미검증 백업 ${cell.summary.failedRuns}개` : "";
     if (!records.length && cell.state === "removed") {
-      return `<div class="calendar-preview-row"><span class="preview-day-title"><strong>${esc(cell.date)} ${weekday}</strong><span class="preview-state-pill removed">현재 부재</span></span><span class="preview-record-detail muted">현재 리소스 부재(삭제) 확인됨 · 보관된 백업 없음${esc(failedNote)}</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
+      return `${heading} · 현재 부재\n현재 리소스 부재(삭제) 확인됨 · 보관된 백업 없음${failedNote}`;
     }
     if (!records.length) {
-      return `<div class="calendar-preview-row"><span class="preview-day-title"><strong>${esc(cell.date)} ${weekday}</strong><span class="preview-state-pill unobserved">백업 없음</span></span><span class="preview-record-detail muted">리소스가 존재했으나 보관된 백업이 없습니다${esc(failedNote)}</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
+      return `${heading} · 백업 없음\n이 날짜의 보관된 백업이 없습니다${failedNote}`;
     }
-    const activeRecord = (this.hoverRecordId && records.find((item) => item.id === this.hoverRecordId))
-      || (cell.date === this.selectedDate ? this.selectedRecord() : null)
-      || records.find((item) => item.restoreAllowed || item.cloneAllowed)
-      || records[0];
-    const dayChanges = cell.summary?.occurrences || 0;
     if (records.length === 1) {
       const rec = records[0];
-      const chosen = cell.date === this.selectedDate && this.selectedRecord()?.id === rec.id;
-      const pillKind = isManualRunKind(rec.runKind) ? "manual" : "auto";
-      const detail = `${this.previewDetailText(rec)}${failedNote}`;
-      return `<div class="calendar-preview-row"><span class="preview-day-title"><strong>${esc(cell.date)} ${weekday}</strong><span class="preview-state-pill ${pillKind}">${esc(shortRunKindLabel(rec.runKind))} 백업</span></span><span class="preview-record-detail" title="${esc(detail)}">${esc(detail)}</span>${chosen ? '<span class="preview-selected-pill">선택됨</span>' : ""}<span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
+      return `${heading} · ${shortRunKindLabel(rec.runKind)} 백업\n${this.previewDetailText(rec)}${failedNote}`;
     }
-    const activeDetail = `${this.previewDetailText(activeRecord)}${failedNote}`;
-    return `<div class="calendar-preview-row multi-run"><span class="preview-day-title"><strong>${esc(cell.date)} ${weekday}</strong><span class="multi-backup-badge">하루 ${records.length}회 백업${dayChanges ? ` · 변경 ${dayChanges}회` : ""}</span></span><div class="day-run-chips" role="group" aria-label="${esc(cell.date)} 백업 시점 선택">${records.map((rec) => {
-      const isSelected = cell.date === this.selectedDate && this.selectedRecord()?.id === rec.id;
-      return `<button type="button" class="day-run-chip ${isSelected ? "active" : ""}" data-select-record="${esc(rec.id)}" aria-pressed="${isSelected}" title="${esc(this.previewDetailText(rec))}"><time>${esc(this.formatClock(rec.capturedAt || rec.at))}</time><span>${esc(shortRunKindLabel(rec.runKind))}</span><em>${esc(shortDiffBadge(rec))}</em></button>`;
-    }).join("")}</div><span class="preview-record-detail" title="${esc(activeDetail)}">${esc(activeDetail)}</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
+    const dayChanges = cell.summary?.occurrences || 0;
+    const details = records.slice(0, 3).map((record) =>
+      `${this.formatClock(record.capturedAt || record.at)} ${this.tzLabel()} · ${shortRunKindLabel(record.runKind)} · ${shortDiffBadge(record)}`).join("\n");
+    const remaining = records.length > 3 ? `\n외 ${records.length - 3}개` : "";
+    return `${heading} · 하루 ${records.length}회 백업${dayChanges ? ` · 변경 ${dayChanges}회` : ""}${failedNote}\n${details}${remaining}\n날짜를 선택한 뒤 아래 시점 흐름에서 백업을 선택하세요.`;
   }
 
   render() {
@@ -462,11 +449,11 @@ export class HistoryPanel {
       ${this.fixedItem ? "" : `<select data-history-field="customer" aria-label="변경 이력 고객 필터"><option value="">모든 고객 태그</option>${customers.map((customer) => `<option ${this.filters.customer === customer ? "selected" : ""}>${esc(customer)}</option>`).join("")}</select><select data-history-field="type" aria-label="변경 이력 종류 필터"><option value="">모든 리소스 종류</option>${types.map(([type, label]) => `<option value="${esc(type)}" ${this.filters.type === type ? "selected" : ""}>${esc(label)}</option>`).join("")}</select><input type="search" data-history-field="query" aria-label="변경 이력 검색" placeholder="자원·고객 이름 검색" value="${esc(this.filters.query)}">`}${this.onRestore ? '<button class="button history-reload" data-history="reload">목록 새로고침</button>' : ""}</div>`}
       ${compact ? "" : `<div class="history-overview"><span><strong>${values.length}</strong> ${this.onRestore ? "백업이 있는 날" : "변화가 감지된 날"}</span>${this.fixedItem ? "" : `<span><strong>${this.onRestore ? new Set(visible.flatMap((cell) => (cell.summary?.records || []).map((record) => record.resourceId.toLowerCase()))).size : changed.size}</strong> ${this.onRestore ? "백업 자원" : "서로 다른 변경 자원"}</span>`}<span class="history-source">${esc(this.mode === "design-preview" ? "명시적 예시 데이터" : this.data.source)} · ${this.tzLabel()}</span></div>`}
       <div class="calendar-zone">
-        <div class="calendar-preview" aria-live="polite">${this.previewHtml(chosen)}</div>
+        ${this.onRestore ? "" : `<div class="calendar-preview" aria-live="polite">${esc(chosen ? dayLabel(chosen, this.metric) : "")}</div>`}
         <div class="calendar-scroll" tabindex="-1"><table class="activity-matrix" role="grid" aria-label="${this.onRestore ? "복원할 백업 날짜 선택 격자" : "일별 형상 변경 달력"}" aria-rowcount="7" aria-colcount="${this.weeks + 1}"><thead><tr aria-hidden="true"><th></th>${monthly.map((month) => `<th colspan="${month.span}">${esc(month.text)}</th>`).join("")}</tr></thead><tbody>${WEEKDAYS.map((weekday, row) => `<tr role="row" aria-rowindex="${row + 1}"><th scope="row" role="rowheader" aria-colindex="1" class="weekday-label">${weekday}</th>${this.columns.map((column) => {
         const cell = column.days[row];
         const view = this.matrixCellView(cell);
-        return `<td role="gridcell" aria-colindex="${column.column + 2}"><button type="button" class="day-cell ${view.classes} ${cell.date === this.selectedDate ? "selected" : ""}" data-calendar-index="${cell.index}" data-date="${cell.date}" ${this.onRestore && cell.value >= 2 ? `data-backup-count="${cell.value}"` : ""} tabindex="${cell.index === this.focusIndex ? 0 : -1}" aria-label="${esc(view.label)}" aria-pressed="${cell.date === this.selectedDate}" ${cell.future ? "disabled" : ""}>${view.inner}</button></td>`;
+        return `<td role="gridcell" aria-colindex="${column.column + 2}"><button type="button" class="day-cell ${view.classes} ${cell.date === this.selectedDate ? "selected" : ""}" data-calendar-index="${cell.index}" data-date="${cell.date}" ${this.onRestore ? `data-tooltip="${esc(this.calendarTooltip(cell))}"` : ""} ${this.onRestore && cell.value >= 2 ? `data-backup-count="${cell.value}"` : ""} tabindex="${cell.index === this.focusIndex ? 0 : -1}" aria-label="${esc(view.label)}" aria-pressed="${cell.date === this.selectedDate}" ${cell.future ? "disabled" : ""}>${view.inner}</button></td>`;
       }).join("")}</tr>`).join("")}</tbody></table></div>
       </div>
       <div class="calendar-legend"><span><i class="day-cell absent" aria-hidden="true"></i>리소스 없음(생성 전)</span><span><i class="day-cell unobserved" aria-hidden="true"></i>${this.onRestore ? "백업 없음" : "미관측(백업 없음)"}</span><span><i class="day-cell baseline" aria-hidden="true"></i>첫 백업</span><span><i class="day-cell heat-0" aria-hidden="true"></i>백업됨</span><span class="heat-scale">변경 횟수 ${pipSamples.map(([level, num]) => `<i class="day-cell heat-${level}" aria-hidden="true">${dayCellInnerHtml(num)}</i>`).join("")} <small>(점 1~6+=횟수)</small></span><span><i class="day-cell heat-0 backup-manual" aria-hidden="true"></i>수동 백업(상단선)</span><span><i class="day-cell heat-0 multi-day" aria-hidden="true"></i>다회 백업(하단선)</span><span><i class="day-cell heat-2 backup-manual multi-day" aria-hidden="true">${dayCellInnerHtml(2)}</i>복합 중첩</span><span><i class="day-cell partial" aria-hidden="true"></i>비교 미확인</span></div>
@@ -682,9 +669,6 @@ export class HistoryPanel {
       this.focusIndex = cell.index;
       this.syncSelectedMatrixCells(targetDate, cell.index);
     }
-    const previewCell = this.hoverDate ? this.cells.find((item) => item.date === this.hoverDate) : cell;
-    const previewEl = find(".calendar-preview", this.root);
-    if (previewEl) previewEl.innerHTML = this.previewHtml(previewCell || cell);
     this.renderDay();
     this.onSelectBackup?.(record);
   }
@@ -699,10 +683,7 @@ export class HistoryPanel {
     this.selectedRunId = defaultRec?.afterRunId || "";
     this.syncSelectedMatrixCells(cell.date, cell.index);
     const previewEl = find(".calendar-preview", this.root);
-    if (previewEl) {
-      if (this.onRestore) previewEl.innerHTML = this.previewHtml(cell);
-      else previewEl.textContent = dayLabel(cell, this.metric);
-    }
+    if (previewEl && !this.onRestore) previewEl.textContent = dayLabel(cell, this.metric);
     find(".history-detail-root", this.root)?.replaceChildren();
     this.renderDay();
     if (this.onRestore) this.onSelectBackup?.(defaultRec);
@@ -763,9 +744,7 @@ export class HistoryPanel {
       else {
         const previewEl = find(".calendar-preview", this.root);
         if (previewEl) {
-          const msg = this.onRestore ? "선택한 기간에 더 이상 백업이 있는 날짜가 없습니다." : "선택한 기간에 더 이상 변화가 감지된 날짜가 없습니다.";
-          if (this.onRestore) previewEl.innerHTML = `<div class="calendar-preview-row"><span class="calendar-preview-hint">${esc(msg)}</span><span class="calendar-preview-tz">${this.tzLabel()}</span></div>`;
-          else previewEl.textContent = msg;
+          previewEl.textContent = "선택한 기간에 더 이상 변화가 감지된 날짜가 없습니다.";
         }
       }
     }
@@ -794,38 +773,23 @@ export class HistoryPanel {
   }
 
   preview(event) {
-    const chip = event.target.closest?.("[data-select-record]");
-    if (chip && this.onRestore) {
-      const record = this.data?.records.find((item) => item.id === chip.dataset.selectRecord);
-      if (record) {
-        this.hoverRecordId = record.id;
-        const detailEl = find(".calendar-preview .preview-record-detail", this.root);
-        if (detailEl) detailEl.textContent = this.previewDetailText(record);
-      }
-      return;
-    }
+    if (this.onRestore) return;
     const button = event.target.closest?.("[data-calendar-index]");
     if (!button) return;
     const cell = this.cells[Number(button.dataset.calendarIndex)];
     if (!cell) return;
-    this.hoverDate = cell.date;
-    this.hoverRecordId = "";
     const previewEl = find(".calendar-preview", this.root);
     if (!previewEl) return;
-    if (this.onRestore) previewEl.innerHTML = this.previewHtml(cell);
-    else previewEl.textContent = dayLabel(cell, this.metric);
+    previewEl.textContent = dayLabel(cell, this.metric);
   }
 
   resetPreview(event) {
-    if (!event.target.closest?.(".calendar-zone, [data-calendar-index]")) return;
+    if (this.onRestore || !event.target.closest?.(".calendar-zone, [data-calendar-index]")) return;
     if (event.relatedTarget?.closest?.(".calendar-zone")) return;
-    this.hoverDate = "";
-    this.hoverRecordId = "";
     const chosen = this.selectedDate ? this.cells.find((cell) => cell.date === this.selectedDate) : null;
     const previewEl = find(".calendar-preview", this.root);
     if (!previewEl) return;
-    if (this.onRestore) previewEl.innerHTML = this.previewHtml(chosen);
-    else if (chosen) previewEl.textContent = dayLabel(chosen, this.metric);
+    if (chosen) previewEl.textContent = dayLabel(chosen, this.metric);
   }
 
   key(event) {
