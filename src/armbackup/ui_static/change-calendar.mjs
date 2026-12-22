@@ -4,7 +4,7 @@ export const HISTORY_KINDS = {
   changed: "형상 변경", inventory_added: "목록 추가", inventory_removed: "목록 제외",
   baseline: "첫 관측", unchanged: "변화 없음", unknown: "비교 미확인",
 };
-export const CALENDAR_FILLS = ["#d7efe7", "#bfe6d9", "#a3dac8", "#84ccb5", "#66bda2"];
+export const CALENDAR_FILLS = ["#dff1eb", "#c3e5d9", "#a1d6c5", "#7cc4b1", "#59ae9b"];
 
 export function isManualRunKind(runKind) {
   return runKind === "manual" || runKind === "bundle";

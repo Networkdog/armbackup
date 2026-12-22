@@ -150,19 +150,30 @@ test("numeric labels and badge colors clear WCAG AA on their actual fills", () =
     return .2126 * channels[0] + .7152 * channels[1] + .0722 * channels[2];
   }
   const css = readFileSync(new URL("../src/armbackup/ui_static/styles.css", import.meta.url), "utf8");
-  const pairs = [["#2e6648", "#fbfdfc"], ["#526c5b", "#fbfdfc"], ["#2e6045", "#edf5ef"], ["#365e7a", "#edf4f9"],
-    ["#705927", "#faf5e9"], ["#52675a", "#f5f7f6"]];
+  const token = (name) => {
+    const definition = css.match(new RegExp(`${name}:\\s*(#[\\da-f]{6}|var\\((--[\\w-]+)\\))`));
+    assert.ok(definition, `Missing token: ${name}`);
+    return definition[2] ? token(definition[2]) : definition[1];
+  };
+  const pairs = [[token("--green-dark"), "#fbfdfc"], [token("--muted"), "#fbfdfc"],
+    [token("--same"), token("--same-bg")], [token("--ink-secondary"), token("--unknown-bg")],
+    [token("--minor"), token("--minor-bg")], [token("--muted"), token("--surface-subtle")]];
   for (const [text, fill] of pairs) {
-    assert.ok(css.includes(text) && css.includes(fill));
     const a = luminance(text), b = luminance(fill);
     assert.ok((Math.max(a, b) + .05) / (Math.min(a, b) + .05) >= 4.5, `${text} / ${fill}`);
   }
   assert.ok(CALENDAR_FILLS.every((color) => color !== "#000000" && color !== "#ffffff"));
-  CALENDAR_FILLS.forEach((fill, level) => assert.ok(css.includes(`.day-cell.heat-${level} { background: ${fill}`)));
-  const pipLum = luminance("#122734");
+  CALENDAR_FILLS.forEach((fill, level) => {
+    assert.equal(token(`--heat-${level}`), fill);
+    assert.ok(css.includes(`.day-cell.heat-${level} { background: var(--heat-${level})`));
+    if (level > 0) assert.ok(luminance(fill) < luminance(CALENDAR_FILLS[level - 1]), "Heat scale must get darker");
+  });
+  const pipColor = css.match(/\.day-pip \{[^}]*background:\s*var\((--[\w-]+)\)/);
+  assert.ok(pipColor);
+  const pipLum = luminance(token(pipColor[1]));
   for (const fill of CALENDAR_FILLS) {
     const bgLum = luminance(fill);
-    assert.ok((Math.max(pipLum, bgLum) + .05) / (Math.min(pipLum, bgLum) + .05) >= 4.5, `pip #122734 on ${fill}`);
+    assert.ok((Math.max(pipLum, bgLum) + .05) / (Math.min(pipLum, bgLum) + .05) >= 4.5, `pip ${token(pipColor[1])} on ${fill}`);
   }
 });
 

@@ -12,6 +12,60 @@ const rule = (selector) => {
   return css.slice(start, css.indexOf("}", start));
 };
 
+const resolveColor = (value) => {
+  if (value.startsWith("#")) return value;
+  const token = value.match(/^var\((--[\w-]+)\)$/);
+  assert.ok(token, `Unsupported color: ${value}`);
+  const definition = rule(":root").match(new RegExp(`${token[1]}:\\s*([^;]+)`));
+  assert.ok(definition, `Missing color token: ${token[1]}`);
+  return resolveColor(definition[1].trim());
+};
+const color = (selector, property) => {
+  const value = rule(selector).match(new RegExp(`(?:[;{]\\s*)${property}:\\s*(#[\\da-f]+|var\\(--[\\w-]+\\))`, "i"));
+  assert.ok(value, `Missing ${property} on ${selector}`);
+  return resolveColor(value[1]);
+};
+const luminance = (hex) => {
+  const clean = hex.replace("#", "");
+  const full = clean.length === 3 ? [...clean].map((c) => c + c).join("") : clean;
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const s = Number.parseInt(full.slice(i, i + 2), 16) / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a, b) => (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
+
+test("palette text remains readable on buttons, navigation, status and diff surfaces", () => {
+  for (const selector of [".button.primary", '.button.primary:hover:not(:disabled):not([aria-disabled="true"])',
+    ".button.danger", '.button.danger:hover:not(:disabled):not([aria-disabled="true"])', ".navigation a.active",
+    ".status-badge.same", ".status-badge.critical", ".status-badge.warning", ".status-badge.minor", ".status-badge.unknown",
+    ".diff-before", ".diff-after", ".diff-change-badge.is-removed-now", ".login-error"]) {
+    assert.ok(contrast(color(selector, "color"), color(selector, "background")) >= 4.5, selector);
+  }
+  for (const background of [color(".sidebar", "background"), color(".navigation a:hover", "background")]) {
+    assert.ok(contrast(color(".navigation a", "color"), background) >= 4.5);
+  }
+  assert.ok(contrast(color(".notification", "color"), color(".notification", "background")) >= 4.5);
+  for (const status of ["success", "warning", "error"]) {
+    assert.ok(contrast(color(`.notification.${status} .notification-mark`, "color"), color(".notification", "background")) >= 3);
+  }
+  assert.ok(contrast(color(".sidebar :focus-visible", "outline-color"), color(".sidebar", "background")) >= 3);
+  assert.ok(contrast(resolveColor("var(--green)"), resolveColor("var(--surface)")) >= 3);
+});
+
+test("primary hover transition retains readable text between its endpoint colors", () => {
+  const selector = '.button.primary:hover:not(:disabled):not([aria-disabled="true"])';
+  const channels = (hex) => hex.slice(1).match(/../g).map((part) => Number.parseInt(part, 16));
+  const mix = (from, to, step) => `#${channels(from).map((v, i) =>
+    Math.round(v + (channels(to)[i] - v) * step / 10).toString(16).padStart(2, "0")).join("")}`;
+  for (let step = 0; step <= 10; step++) {
+    const text = mix(color(".button.primary", "color"), color(selector, "color"), step);
+    const fill = mix(color(".button.primary", "background"), color(selector, "background"), step);
+    assert.ok(contrast(text, fill) >= 4.5, `Hover transition step ${step}`);
+  }
+});
+
 test("the default UI reproduces 125% typography without forcing browser zoom", () => {
   assert.match(rule(":root"), /font-size:\s*125%/);
   assert.match(rule(":root"), /--font-ui:/);
@@ -272,15 +326,6 @@ test("status table indents scope rows by depth, keeps ordinary rows unindented a
   assert.match(liveTable, /<span class="resource-name-line"><span class="resource-name"[^>]*>[^<]*<\/span>\$\{toggle\}<\/span>/);
   assert.match(rule(".resource-row"), /background:\s*var\(--surface\)/);
   assert.doesNotMatch(css, /\.resource-row\.(?:backup-healthy|backup-failed|backup-overdue|backup-never|backup-unknown|backup-excluded|same|critical|warning|minor|unknown)\s*[,{]/);
-  const luminance = (hex) => {
-    const clean = hex.replace("#", "");
-    const full = clean.length === 3 ? [...clean].map((c) => c + c).join("") : clean;
-    const [r, g, b] = [0, 2, 4].map((i) => {
-      const s = Number.parseInt(full.slice(i, i + 2), 16) / 255;
-      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  };
   const bgHex = (selector, prop = "background") => {
     const match = rule(selector).match(new RegExp(`${prop}:\\s*(#[0-9a-fA-F]{3,6})`));
     assert.ok(match, `Missing ${prop} hex on ${selector}`);
