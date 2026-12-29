@@ -56,7 +56,9 @@
   "knownRemediations": [
     {
       "id": "nic-reallocate-private-ip",
+      "whenModes": ["clone"],
       "matchErrorCodes": [
+        "PrivateIPAddressIsAllocated",
         "IPAddressAlreadyAllocated",
         "PrivateIPAddressInUse",
         "InvalidPrivateIPAddress"

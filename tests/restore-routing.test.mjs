@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 import { hideTooltip, initActionTooltips, syncTooltipTarget } from "../src/armbackup/ui_static/action-tooltip.mjs";
-import { immediateBackupAvailability, readableJob, restoreAvailability } from "../src/armbackup/ui_static/live-client.mjs";
+import { immediateBackupAvailability, jobFailureError, readableJob, restoreAvailability } from "../src/armbackup/ui_static/live-client.mjs";
 import { DemoStore, executeDemoResourceBackup } from "../src/armbackup/ui_static/model.mjs";
 import { createDemoHistory } from "../src/armbackup/ui_static/demo-history.mjs";
 import { officialPolicyTypes } from "../src/armbackup/ui_static/support-catalog.mjs";
@@ -283,6 +283,28 @@ test("background restore or clone never blocks menu navigation or browser close 
   assert.equal(notices[0].actions[0].label, "복원·복제 진행 보기");
   notices[0].actions[0].run();
   assert.equal(context.location.hash, "restore");
+});
+
+test("a stopped job closes its plan, says it was not undone and hands its options to the recovery card", () => {
+  const settled = [], model = { selected: ["/lb"], cloneNameMode: "direct" };
+  const context = vm.createContext({
+    ui: { page: "restore", restoreTarget: "/lb", restore: { bundle: true } }, state: {}, bundlePreferences: null, replanInputs: null,
+    bundlePanel: { model, setJobOutcome() { throw new Error("step 3 must not keep a stopped job"); } },
+    closeRestorePlan: () => { context.bundlePanel = null; context.ui.restore = null; },
+    settleRecovery: async (job) => { settled.push(job.id); }, showError() {},
+  });
+  vm.runInContext(functionSource("function applyBundleJobOutcomeToState(", "async function startBackgroundOperation("), context);
+  const stopped = { id: "job-1", action: "bundle-restore", status: "Failed", error: "ARM HTTP 409: ScopeLocked", warning: "written", recoveryPending: true };
+  context.applyBundleJobOutcomeToState(stopped);
+  assert.equal(context.ui.restore, null);
+  assert.equal(context.replanInputs.model, model);
+  // The continued job stops too: the same options now belong to the newer record.
+  context.applyBundleJobOutcomeToState({ ...stopped, id: "job-2", recovery: { choice: "continue", jobId: "job-1" } });
+  assert.equal(context.replanInputs.jobId, "job-2");
+  assert.deepEqual(settled, ["job-1", "job-2"]);
+  assert.match(jobFailureError(stopped).message, /자동으로 되돌리지 않았습니다/);
+  assert.match(jobFailureError({ ...stopped, recoveryPending: false }).message, /작업 전과 같습니다/);
+  assert.match(jobFailureError({ ...stopped, recoveryPending: undefined, recoveryError: "disk" }).message, /안전 백업으로 복원/);
 });
 
 test("status immediate backup enables unbacked/child rows, explains disabled reasons, and does not hijack restore state", async () => {

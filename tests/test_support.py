@@ -40,7 +40,8 @@ def test_official_roots_are_fixed_prioritized_and_do_not_include_dependency_type
     verify_official_configuration(balancer())
 
 
-@pytest.mark.parametrize("case", ["sku", "listener-tls", "backend-tls", "certificate", "identity", "http3", "private-frontend"])
+@pytest.mark.parametrize("case", ["sku", "listener-tls", "backend-tls", "certificate", "identity", "http3", "private-frontend",
+                                  "network-isolated", "rewrite-backlinks"])
 def test_gateway_variants_support_partial_or_full_restore_and_report_omissions(case):
     raw = gateway()
     if case == "sku":
@@ -57,10 +58,18 @@ def test_gateway_variants_support_partial_or_full_restore_and_report_omissions(c
         raw["properties"]["httpListeners"][0]["properties"]["enableHttp3"] = True
     if case == "private-frontend":
         raw["properties"]["frontendIPConfigurations"] = [{"name": "private", "properties": {"privateIPAddress": "10.0.0.4"}}]
+    if case == "network-isolated":
+        raw["properties"]["networkIsolationEnabled"] = True
+    if case == "rewrite-backlinks":
+        # What ARM really returns for a rewrite rule set that a URL path map uses; neither is a setting.
+        raw["id"] = "/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/rg/providers/Microsoft.Network/applicationGateways/gw"
+        raw["properties"]["rewriteRuleSets"] = [{
+            "name": "headers", "type": "Microsoft.Network/applicationGateways/rewriteRuleSets",
+            "properties": {"rewriteRules": [], "urlPathMaps": [{"id": raw["id"] + "/urlPathMaps/www"}]}}]
     verify_official_configuration(raw)
     assert restore_profile_reason(raw) == ""
     omitted = restore_omissions(raw)
-    if case in {"certificate", "http3"}:
+    if case in {"certificate", "http3", "network-isolated"}:
         assert omitted
     else:
         assert omitted == []

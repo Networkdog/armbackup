@@ -208,6 +208,8 @@ def validate_procedure_spec(raw: Any) -> JsonObject:
             ipath = str(imm.get("path") or "").strip()
             if not _is_safe_wildcard_path(ipath):
                 raise BackupError(f"projection.immutablePaths 경로가 유효하지 않습니다: {ipath!r}")
+            if ipath.endswith("[*]"):
+                raise BackupError(f"projection.immutablePaths에서 목록 전체를 유지하려면 [*]를 빼고 적으세요: {ipath!r}")
             grade = str(imm.get("grade") or "M2").upper()
             if grade not in {"M1", "M2"}:
                 grade = "M2"
@@ -507,6 +509,11 @@ def _walk_delete(node: Any, parts: list[str]) -> bool:
 
 
 def read_path_value(body: JsonObject, path: str) -> tuple[bool, Any]:
+    found, value = _locate(body, path)
+    return found, deepcopy(value)
+
+
+def _locate(body: Any, path: str) -> tuple[bool, Any]:
     parts = [p for p in path.strip().split(".") if p]
     cur: Any = body
     for part in parts:
@@ -534,7 +541,34 @@ def read_path_value(body: JsonObject, path: str) -> tuple[bool, Any]:
             if found is None:
                 return False, None
             cur = found
-    return True, deepcopy(cur)
+    return True, cur
+
+
+def _kept_places(body: Any, live: Any, path: str) -> Iterator[tuple[str, Any, Any, str]]:
+    """Every place ``path`` means, in the body and in the live resource.
+
+    ``items[*]`` pairs list entries by name, so each entry keeps its own value. An entry that is
+    missing on one side has nothing to keep.
+    """
+    head, wildcard, tail = path.partition("[*].")
+    if not wildcard:
+        yield path, body, live, path
+        return
+    sides: list[dict[str, JsonObject]] = []
+    for side in (body, live):
+        entries = _locate(side, head)[1] or []
+        named = {
+            str(entry["name"]).lower(): entry
+            for entry in (entries if isinstance(entries, list) else [])
+            if isinstance(entry, dict) and entry.get("name")
+        }
+        if not isinstance(entries, list) or len(named) != len(entries):
+            raise BackupError(f"{path}: 항목을 이름으로 구분할 수 없는 목록이라 현재 값을 유지할 수 없습니다. 절차 문서의 경로를 확인하세요.")
+        sides.append(named)
+    for name, entry in sides[0].items():
+        if name in sides[1]:
+            for place, target, current, rest in _kept_places(entry, sides[1][name], tail):
+                yield f"{head}[name={entry['name']}].{place}", target, current, rest
 
 
 def write_path_value(body: JsonObject, path: str, value: Any) -> bool:
@@ -546,16 +580,23 @@ def write_path_value(body: JsonObject, path: str, value: Any) -> bool:
         m = _SAFE_SEGMENT_KEY_RE.fullmatch(part)
         if not m or not isinstance(cur, dict):
             return False
-        field, _, idx_txt, item_name = m.group(1), m.group(2), m.group(3), m.group(4)
+        field, star, idx_txt, item_name = m.group(1), m.group(2), m.group(3), m.group(4)
         last = idx == len(parts) - 1
+        if star is not None:
+            entries = cur.get(field)
+            rest = ".".join(parts[idx + 1:])
+            return isinstance(entries, list) and any([
+                isinstance(entry, dict) and write_path_value(entry, rest, value) for entry in entries
+            ])
         if idx_txt is None and item_name is None:
             if last:
                 cur[field] = deepcopy(value)
                 return True
             nxt = cur.get(field)
+            if nxt is None:
+                nxt = cur[field] = {}
             if not isinstance(nxt, dict):
-                nxt = {}
-                cur[field] = nxt
+                return False
             cur = nxt
             continue
         arr = cur.get(field)
@@ -1423,22 +1464,22 @@ class ProcedureEngine:
         # 4. Runbook immutablePaths enforcement on update mode
         if mode == "update" and isinstance(live_body, dict):
             for imm in spec["projection"].get("immutablePaths") or []:
-                ipath = str(imm["path"])
-                has_snap, snap_val = read_path_value(body, ipath)
-                has_live, live_val = read_path_value(live_body, ipath)
-                if (has_snap or has_live) and snap_val != live_val:
-                    ireason = str(imm.get("reason") or f"생성 후 불변 속성({ipath})입니다.")
-                    if imm.get("grade") == "M1" or not imm.get("keepCurrentOnUpdate", True) or immutable_policy == "block":
-                        raise BackupError(ireason)
-                    if has_live:
-                        write_path_value(body, ipath, live_val)
-                    else:
-                        delete_path_value(body, ipath)
-                    adjustments.append({
-                        "path": ipath,
-                        "change": "kept-current",
-                        "reason": f"{ireason} 현재 리소스의 값을 그대로 유지하고 나머지 설정을 복원합니다.",
-                    })
+                for ipath, target, current, rest in _kept_places(body, live_body, str(imm["path"])):
+                    has_snap, snap_val = read_path_value(target, rest)
+                    has_live, live_val = read_path_value(current, rest)
+                    if (has_snap or has_live) and snap_val != live_val:
+                        ireason = str(imm.get("reason") or f"생성 후 불변 속성({ipath})입니다.")
+                        if imm.get("grade") == "M1" or not imm.get("keepCurrentOnUpdate", True) or immutable_policy == "block":
+                            raise BackupError(ireason)
+                        if has_live:
+                            write_path_value(target, rest, live_val)
+                        else:
+                            delete_path_value(target, rest)
+                        adjustments.append({
+                            "path": ipath,
+                            "change": "kept-current",
+                            "reason": f"{ireason} 현재 리소스의 값을 그대로 유지하고 나머지 설정을 복원합니다.",
+                        })
 
         return adjustments, warnings
 
@@ -1686,7 +1727,7 @@ class ProcedureEngine:
             elif r_act == "reallocate-subnet-ip":
                 cidrs = list((live_situation or {}).get("subnetCidrs") or [])
                 occupied = {str(x) for x in ((live_situation or {}).get("occupiedIps") or [])}
-                new_ip, ip_path = _reallocate_free_private_ip(body, cidrs, occupied)
+                new_ip, ip_path = _reallocate_free_private_ip(body, cidrs, occupied, exc.error_message)
                 if new_ip and ip_path:
                     tried_rule_ids.add(rid)
                     return {
@@ -1729,28 +1770,28 @@ def _reallocate_free_private_ip(
     body: JsonObject,
     cidrs: list[str],
     occupied_ips: set[str],
+    error_message: str = "",
 ) -> tuple[str, str]:
     props = body.get("properties")
     if not isinstance(props, dict):
         return "", ""
+    found: list[tuple[str, JsonObject, str]] = []
     for col_name in ("frontendIPConfigurations", "ipConfigurations"):
         items = props.get(col_name)
-        if not isinstance(items, list):
-            continue
-        for idx, item in enumerate(items):
+        for idx, item in enumerate(items if isinstance(items, list) else []):
             if not isinstance(item, dict) or not isinstance(item.get("properties"), dict):
                 continue
-            iprops = item["properties"]
-            cur_ip = str(iprops.get("privateIPAddress") or "").strip()
-            if not cur_ip:
-                continue
-            all_avoid = {cur_ip, *occupied_ips}
-            candidate = _pick_unused_ip_in_cidrs(cidrs, cur_ip, all_avoid)
-            if candidate:
-                iprops["privateIPAddress"] = candidate
-                iname = str(item.get("name") or "")
-                selector = f"[name={iname}]" if iname else f"[{idx}]"
-                return candidate, f"properties.{col_name}{selector}.properties.privateIPAddress"
+            cur_ip = str(item["properties"].get("privateIPAddress") or "").strip()
+            if cur_ip:
+                selector = f"[name={item['name']}]" if item.get("name") else f"[{idx}]"
+                found.append((f"properties.{col_name}{selector}.properties.privateIPAddress", item["properties"], cur_ip))
+    # Azure names the address it refused; with several front ends only that one has to move.
+    refused = set(re.findall(r"\d+(?:\.\d+){3}", error_message))
+    for path, iprops, cur_ip in sorted(found, key=lambda entry: entry[2] not in refused):
+        candidate = _pick_unused_ip_in_cidrs(cidrs, cur_ip, {cur_ip, *(entry[2] for entry in found), *occupied_ips})
+        if candidate:
+            iprops["privateIPAddress"] = candidate
+            return candidate, path
     return "", ""
 
 

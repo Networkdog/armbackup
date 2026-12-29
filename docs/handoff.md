@@ -6,6 +6,7 @@
 
 ## 후속 현재 상태 — 백업 운영 화면과 호스팅
 
+- 2026-12-29 사용자 결정: 복원·복제가 중간에 실패하면 **자동으로 되돌리지 않고** 운영자가 이어서 진행·되돌리기·그대로 두기 중에서 고른다. **Azure 리소스 삭제 기능은 제공하지 않는다.** 구현은 [recovery.py](../src/armbackup/recovery.py)와 [recovery-panel.mjs](../src/armbackup/ui_static/recovery-panel.mjs), 계약은 [restore.md](restore.md#작업이-중간에-멈췄을-때), 검증은 [validation.md](validation.md)를 따른다.
 - 2026-11-09 호스팅 화면 오류의 원인은 2026-11-04의 화면 수집 WebJob이 실제로 배포되지 않은 것이다. Oryx 압축 배포(`output.tar.zst`)로 `wwwroot/App_Data/jobs`가 없어 수집이 한 번도 실행되지 않았다. 또 외부 테넌트 주체가 `alwaysOn`을 `false`로 되돌리므로 WebJob 예약은 부적합하다. 수집을 웹 프로세스의 `SnapshotScheduler`(시작 시·5분마다·작업 종료 시)로 옮겼고 UI는 계속 저장본만 읽는다. `/health`의 `collector`로 로그인 없이 상태를 확인한다. [검증](validation.md), [배포](deployment.md). 아래 2026-11-04 WebJob 설명은 이 변경으로 대체됐다.
 - 2026-11-04 별도 변경 달력 메뉴를 복원에 통합했다. 복원 첫 화면의 7행 달력에서 날짜별 실제 백업/자원을 탐색하고 정확한 run/resource로 기존 안전 복원 절차에 진입한다. 변경 없는 백업·안전 run을 포함하며 일반 원본 비교도 제공한다. 초기 저장 state의 최근 30개 run 한도를 표시한다.
 - 공식 주 대상 선택은 공통 카탈로그의 Application Gateway(WAF_v2·공용 HTTP)·Load Balancer(Standard·공용 TCP/IP Pool) 두 종류다. WAF/PIP/독립 Pool은 관련 설정으로 수집하며 기존 비공식 정책은 명시적 전환 전까지 보존한다. 현황 행 선택의 하단 형상 패널은 제거했고 변경 달력/복원 계획에서 비교한다. 정확한 프로필·시험 이력은 [지원 기준](target-selection.md)과 [검증 정본](validation.md)을 따른다.

@@ -28,6 +28,7 @@ def runner(console_path: Path) -> None:
     for attempt in range(24):
         try:
             console = LiveConsole.connect(config)
+            console.arm.allow_delete = True
             break
         except (BackupError, AzureError) as exc:
             if attempt == 23:
@@ -103,7 +104,7 @@ def delete_resource(arm: ArmClient, path: str, api: str) -> None:
 
 def verify(console_path: Path) -> None:
     config = ConsoleConfig.load(console_path)
-    arm = ArmClient(credential(config.capture.credential, config.capture.client_id))
+    arm = ArmClient(credential(config.capture.credential, config.capture.client_id), allow_delete=True)
     group = arm.request("GET", config.scope, "2021-04-01")
     if group.get("tags", {}).get("armbackupLab") != config.lab_id:
         raise BackupError("Private runner refuses a resource group without the expected ownership tag")

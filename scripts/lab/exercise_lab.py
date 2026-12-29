@@ -29,6 +29,7 @@ def wait(console: LiveConsole, action: str, payload: JsonObject) -> JsonObject:
 def run(config_path: Path, retain_review_state: bool) -> None:
     config = ConsoleConfig.load(config_path)
     console = LiveConsole.connect(config)
+    console.arm.allow_delete = True
     evidence: JsonObject = {
         "startedAt": utc_now(), "scope": config.scope, "archiveMode": config.archive_mode,
         "scenarios": [], "safetyRunIds": [], "productionReady": False,

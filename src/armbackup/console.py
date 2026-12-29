@@ -70,6 +70,7 @@ from armbackup.pack_format import (
     read_pack_header,
 )
 from armbackup.procedure_store import ProcedureStore
+from armbackup.recovery import DECISION, RecoveryDesk, undecided
 from armbackup.resource_profiles import (
     AFD,
     AFD_ENDPOINT,
@@ -1794,7 +1795,7 @@ class LiveConsole:
                                 if key not in {"raw", "fingerprint"}}
             dto_current[rid].update({"raw": current_body, "actor": resource_actor(actors, rid, kind),
                                      "warnings": resource_warnings})
-        journal_names = self.archive.names("console/jobs", limit=1000)
+        journal_names = self.archive.names("console/jobs", limit=10000)
         finished = [json_document(self.archive.get(name), "operation journal")
                     for name in journal_names if name.endswith("/finished.json")]
         finished_ids = {entry["id"] for entry in finished}
@@ -1811,6 +1812,13 @@ class LiveConsole:
         journal = sorted(finished + unresolved,
                          key=lambda entry: str(entry.get("finishedAt", entry.get("startedAt", ""))),
                          reverse=True)[:30]
+        for entry in journal:
+            folder = f"console/jobs/{entry['id']}/"
+            files = {name.removeprefix(folder) for name in journal_names if name.startswith(folder)}
+            if DECISION in files:
+                entry["decision"] = json_document(self.archive.get(folder + DECISION), "recovery decision")
+            elif undecided(files):
+                entry["decision"] = {"choice": "pending"}
         latest_sources: dict[str, JsonObject] = {}
         for run in dto_runs:
             if run["kind"] == "safety" or run["status"] != "Captured":
@@ -2246,6 +2254,22 @@ class LiveConsole:
 
         with self.agent_memory.evolution_scope():
             return BundleConsole(self).prepare(payload)
+
+    def pending_recoveries(self) -> JsonObject:
+        from armbackup.bundle_console import BundleConsole
+
+        return RecoveryDesk(BundleConsole(self)).pending()
+
+    def review_recovery(self, payload: JsonObject) -> JsonObject:
+        from armbackup.bundle_console import BundleConsole
+
+        with self.agent_memory.evolution_scope():
+            return RecoveryDesk(BundleConsole(self)).review(payload)
+
+    def keep_recovery(self, payload: JsonObject) -> JsonObject:
+        from armbackup.bundle_console import BundleConsole
+
+        return RecoveryDesk(BundleConsole(self)).keep(payload)
 
     def restore_targets(self, subscription_id: str = "", *, include_networks: bool = False) -> JsonObject:
         from armbackup.bundle_console import BundleConsole

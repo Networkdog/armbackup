@@ -73,7 +73,9 @@
   "knownRemediations": [
     {
       "id": "lb-reallocate-private-ip",
+      "whenModes": ["clone"],
       "matchErrorCodes": [
+        "PrivateIPAddressIsAllocated",
         "IPAddressAlreadyAllocated",
         "PrivateIPAddressInUse",
         "InvalidPrivateIPAddress"

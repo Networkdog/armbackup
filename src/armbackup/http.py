@@ -160,9 +160,11 @@ def retry_delay(value: str | None, attempt: int) -> float:
 class ArmClient:
     def __init__(
         self, credential: TokenCredential, *, retries: int = 4, timeout: int = 60,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], None] = time.sleep, allow_delete: bool = False,
     ) -> None:
         self.credential = credential
+        # The product never deletes Azure resources; only the lab cleanup scripts opt in.
+        self.allow_delete = allow_delete
         self.token_provider = get_bearer_token_provider(credential, ARM_SCOPE)
         self.retries = retries
         self.timeout = timeout
@@ -181,6 +183,8 @@ class ArmClient:
         body: JsonObject | None = None,
     ) -> requests.Response:
         url = arm_url(path, api_version)
+        if method == "DELETE" and not self.allow_delete:
+            raise BackupError("Azure resource deletion is not supported")
         if method not in {"GET", "POST", "PUT", "DELETE"}:
             raise BackupError("Unsupported ARM method")
         wire_hook = ACTIVE_ARM_WIRE_HOOK.get()

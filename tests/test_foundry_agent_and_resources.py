@@ -1239,6 +1239,27 @@ def test_foundry_client_falls_back_to_direct_model_when_agent_endpoint_or_model_
     assert parsed["strategy"] == "direct-ok"
 
 
+def test_a_private_ip_that_azure_refuses_is_replaced_only_in_a_clone(tmp_path: Any) -> None:
+    engine = make_console(tmp_path).agent_orchestrator.procedure_engine
+    # The code and wording Azure really answers with, for load balancers and network interfaces alike.
+    refused = ArmHttpError(400, "PrivateIPAddressIsAllocated", error_message=(
+        "IP configuration fe-b is using the private IP address 10.10.1.21 which is already allocated to resource nic-1."))
+    front_ends = [{"name": name, "properties": {"privateIPAddress": address}}
+                  for name, address in (("fe-a", "10.10.1.20"), ("fe-b", "10.10.1.21"))]
+    action: JsonObject = {"resourceType": "microsoft.network/loadbalancers",
+                          "body": {"properties": {"frontendIPConfigurations": front_ends}}}
+
+    def remedy(mode: str) -> JsonObject | None:
+        return engine.try_known_remediation(
+            action=action, exc=refused, mode=mode, subscription_id="", tried_rule_ids=set(),
+            live_situation={"subnetCidrs": ["10.10.1.0/24"], "occupiedIps": ["10.10.1.21", "10.10.1.240"]})
+
+    assert remedy("update") is None and remedy("create") is None
+    result = remedy("clone")
+    assert result is not None and result["fieldPath"].startswith("properties.frontendIPConfigurations[name=fe-b]")
+    assert [item["properties"]["privateIPAddress"] for item in front_ends] == ["10.10.1.20", "10.10.1.239"]
+
+
 def test_execution_error_probes_live_azure_state_replans_and_evolves_storage_account_plan(
     tmp_path: Any,
 ) -> None:
@@ -1843,6 +1864,45 @@ def test_learn_mcp_sanitizer_streamable_http_client_and_foundry_mcp_integration(
     assert status["learnMcp"]["endpoint"] == DEFAULT_LEARN_MCP_URL
     assert status["learnMcp"]["queryCount"] >= 1
     assert isinstance(console.agent_orchestrator, RestoreAgentOrchestrator)
+
+
+def test_a_runbook_rule_keeps_a_value_inside_a_list_for_each_named_entry(tmp_path: Any) -> None:
+    from armbackup.procedure_store import (
+        render_updated_procedure_markdown,
+        validate_procedure_spec,
+        write_path_value,
+    )
+
+    console = make_console(tmp_path)
+    detail = console.procedure_detail("microsoft.network/loadbalancers")
+    spec = copy.deepcopy(detail["spec"])
+    spec["projection"]["immutablePaths"].append(
+        {"path": "properties.probes[*].properties.port", "reason": "프로브 포트는 운영팀이 관리합니다."})
+    console.save_procedure_markdown({
+        "slug": detail["slug"], "markdown": render_updated_procedure_markdown(detail["markdown"], spec), "summary": "포트 유지"})
+
+    def balancer(*probes: tuple[str, int]) -> JsonObject:
+        return {"properties": {"probes": [{"name": name, "properties": {"port": port}} for name, port in probes]}}
+
+    def restore(body: JsonObject, live: JsonObject) -> list[str]:
+        adjustments, _ = console.agent_orchestrator.procedure_engine.apply_projection_and_migrations(
+            body=body, live_body=live, mode="update", resource_type="microsoft.network/loadbalancers",
+            capture_api="2024-05-01", target_api="2024-05-01")
+        return [item["path"] for item in adjustments]
+
+    body = balancer(("web", 80), ("api", 81), ("deleted", 82))
+    assert restore(body, balancer(("added", 9003), ("api", 9001), ("web", 80))) == ["properties.probes[name=api].properties.port"]
+    assert body == balancer(("web", 80), ("api", 9001), ("deleted", 82))
+    with pytest.raises(BackupError, match="이름으로 구분할 수 없는"):
+        restore(balancer(("web", 80), ("web", 81)), balancer(("web", 9000)))
+
+    assert write_path_value(body, "properties.probes[*].properties.port", 7)
+    assert body == balancer(("web", 7), ("api", 7), ("deleted", 7))
+    assert not write_path_value(body, "properties.probes.properties.port", 8)
+    assert body == balancer(("web", 7), ("api", 7), ("deleted", 7))
+    spec["projection"]["immutablePaths"][-1]["path"] = "properties.probes[*]"
+    with pytest.raises(BackupError, match=r"\[\*\]를 빼고"):
+        validate_procedure_spec(spec)
 
 
 def test_procedure_runbook_markdown_edit_and_rollback_alters_restore_clone_without_code_change(

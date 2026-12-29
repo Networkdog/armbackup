@@ -18,6 +18,7 @@ def cleanup(path: Path, confirmation: str) -> None:
     if definition["scope"] != config.scope:
         raise BackupError("Cleanup definition scope mismatch")
     console = LiveConsole.connect(config)
+    console.arm.allow_delete = True
     evidence = {"startedAt": utc_now(), "scope": config.scope, "deleted": [], "alreadyAbsent": []}
     evidence_path = path.parent / "complex-cleanup.local.json"
     root = config.scope + "/providers/"

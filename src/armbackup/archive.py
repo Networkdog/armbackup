@@ -71,6 +71,7 @@ class BlobArchive:
     def _storage_error(prefix: str, exc: AzureError) -> BackupError:
         status = getattr(exc, "status_code", None)
         raw_code = getattr(exc, "error_code", None)
+        raw_code = getattr(raw_code, "value", raw_code)
         code = raw_code if isinstance(raw_code, str) and re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", raw_code) else ""
         detail = (
             f" (HTTP {status}{f' {code}' if code else ''})"
@@ -367,6 +368,16 @@ class BlobArchive:
         if self._lost.is_set():
             raise BackupError("Backup scope lease was lost")
 
+    def held(self, key: str) -> bool:
+        self._ensure_ready()
+        try:
+            lock = self.container.get_blob_client(self._name(f"locks/{key}.lock")).get_blob_properties()
+        except ResourceNotFoundError:
+            return False
+        except AzureError as exc:
+            raise self._storage_error("Cannot read scope lock", exc) from exc
+        return bool(lock.lease.state == "leased")
+
     @contextmanager
     def guard(self, key: str) -> Iterator[None]:
         self._ensure_ready()
@@ -376,7 +387,9 @@ class BlobArchive:
         except ResourceExistsError:
             pass
         except AzureError as exc:
-            raise self._storage_error("Cannot initialize scope lock", exc) from exc
+            # A leased lock blob answers 412 LeaseIdMissing, not "already exists"; acquiring it reports the conflict.
+            if getattr(exc, "status_code", None) != 412:
+                raise self._storage_error("Cannot initialize scope lock", exc) from exc
         lease = BlobLeaseClient(blob)
         try:
             lease.acquire(lease_duration=60)

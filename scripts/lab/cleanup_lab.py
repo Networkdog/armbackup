@@ -17,7 +17,7 @@ def cleanup(path: Path, confirmation: str) -> None:
     if confirmation != config.group:
         raise BackupError("Type the exact configured resource group name to confirm deletion")
     auth = credential(config.capture.credential, config.capture.client_id)
-    arm = ArmClient(auth)
+    arm = ArmClient(auth, allow_delete=True)
     archive: BrowseArchive
     if config.archive_mode == "local":
         if config.local_archive is None:

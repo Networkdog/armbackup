@@ -65,6 +65,7 @@ ASSETS = {
     "/agent-visualizer.mjs": ("agent-visualizer.mjs", "text/javascript; charset=utf-8"),
     "/backup-view.mjs": ("backup-view.mjs", "text/javascript; charset=utf-8"),
     "/diff-view.mjs": ("diff-view.mjs", "text/javascript; charset=utf-8"),
+    "/recovery-panel.mjs": ("recovery-panel.mjs", "text/javascript; charset=utf-8"),
     "/restore-target.mjs": ("restore-target.mjs", "text/javascript; charset=utf-8"),
     "/resource-picker.mjs": ("resource-picker.mjs", "text/javascript; charset=utf-8"),
     "/support-catalog.mjs": ("support-catalog.mjs", "text/javascript; charset=utf-8"),
@@ -354,6 +355,8 @@ class ConsoleHandler(PreviewHandler):
                     self._json(console.bundle_graph(parameters.get("runId", [""])[0]))
                 elif url.path == "/api/relations":
                     self._json(console.bundle_inventory())
+                elif url.path == "/api/bundle/recovery":
+                    self._json(console.pending_recoveries())
                 elif url.path == "/api/restore-targets":
                     self._json(console.restore_targets(
                         parameters.get("subscriptionId", [""])[0],
@@ -499,6 +502,10 @@ class ConsoleHandler(PreviewHandler):
                 self._json(console.bundle_analyze(payload))
             elif path == "/api/bundle/review":
                 self._json(console.bundle_review(payload))
+            elif path == "/api/bundle/recovery/review":
+                self._json(console.review_recovery(payload))
+            elif path == "/api/bundle/recovery/keep":
+                self._json(console.keep_recovery(payload))
             elif path == "/api/logs":
                 keys(payload, {"days", "level", "search"}, "log query")
                 self._json(console.logs_reader.query(

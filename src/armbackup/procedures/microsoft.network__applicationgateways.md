@@ -45,7 +45,7 @@
         "path": "properties.enableFips",
         "grade": "M2",
         "keepCurrentOnUpdate": true,
-        "reason": "Application Gateway FIPS 모드는 생성 후 변경할 수 없습니다."
+        "reason": "FIPS 모드를 바꾸면 모든 인스턴스를 15~60분 동안 다시 배포하므로 자동으로 바꾸지 않습니다. 필요하면 포털에서 직접 바꾸세요."
       }
     ],
     "customOverrides": []
@@ -70,7 +70,9 @@
   "knownRemediations": [
     {
       "id": "agw-reallocate-private-ip",
+      "whenModes": ["clone"],
       "matchErrorCodes": [
+        "PrivateIPAddressIsAllocated",
         "IPAddressAlreadyAllocated",
         "PrivateIPAddressInUse",
         "ApplicationGatewayPrivateIPAddressAlreadyInUse",

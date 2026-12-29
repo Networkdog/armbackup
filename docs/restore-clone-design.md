@@ -65,7 +65,7 @@ Azure 리소스 간 관계는 **(a) 사용자 노출 여부**, **(b) 리소스 �
 | --- | --- | --- | --- | --- |
 | **`M0`** | 서버 관리·계산 전용<br/>(`Server-Assigned`) | `id`, `etag`, `type`, `systemData`, `provisioningState`, `resourceGuid`, PIP `ipAddress`·`fqdn`·`ipConfiguration`, AGW `operationalState`·하위 역참조 backlink, 동적 사설 IP의 현재 주소 | `PUT` 본문에서 항상 제거. 사용자 변경 불가 | `PUT` 본문에서 항상 제거. 새 리소스에서 Azure가 새로 배정 |
 | **`M1`** | 구조·계열 불변<br/>(`Family Immutable`) | AGW `v1`(`Standard`/`WAF`) ↔ `v2`(`Standard_v2`/`WAF_v2`), 차후 VMSS `orchestrationMode`(`Uniform` ↔ `Flexible`), VM OS `osType`(`Windows` ↔ `Linux`) | 백업과 현재 계열이 다르면 **현재 값 유지(`keep-current`)로도 병합 불가** → 즉시 차단 및 복제/재생성 안내 | 백업 계열 그대로 새 리소스 생성 가능 (단, 단종·미지원 SKU는 프로필 정책 준수) |
-| **`M2`** | 생성 후 불변<br/>(`Create-Only Immutable`) | 모든 리소스 `location`·`extendedLocation`, PIP `zones`·`sku.tier`·`publicIPAddressVersion`·`publicIPPrefix`·`ipTags`·불허 SKU 전환(`Standard`→`Basic`, `Standard`↔`Standardv2`), LB `sku.name`·`sku.tier`, AGW `zones`·`enableFips`, 차후 VM `zones`·`availabilitySet`·`computerName`·`adminUsername`, VMSS `platformFaultDomainCount`·`singlePlacementGroup`(`false`→`true`) | 백업과 현재 값이 다르면 사전 감지. 기본(`keep-current`)은 **해당 불변 속성만 현재 값을 유지하고 나머지 복원 가능한 설정을 복원(`kept-current` 기록 및 알림 안내)** 하며, 필요 시 `block`으로 중단 선택 가능 | 제약 없이 백업 값(또는 복제 시 지정한 새 `location`/오버라이드 값)으로 생성 가능 |
+| **`M2`** | 생성 후 불변<br/>(`Create-Only Immutable`) | 모든 리소스 `location`·`extendedLocation`, PIP `zones`·`sku.tier`·`publicIPAddressVersion`·`publicIPPrefix`·`ipTags`·불허 SKU 전환(`Standard`→`Basic`, `Standard`↔`Standardv2`), LB `sku.name`·`sku.tier`, AGW `zones`(요청해도 무시됨)·`enableFips`(바꿀 수 있으나 [15~60분 걸려](https://learn.microsoft.com/azure/application-gateway/fips) 현재 값 유지), 차후 VM `zones`·`availabilitySet`·`computerName`·`adminUsername`, VMSS `platformFaultDomainCount`·`singlePlacementGroup`(`false`→`true`) | 백업과 현재 값이 다르면 사전 감지. 기본(`keep-current`)은 **해당 불변 속성만 현재 값을 유지하고 나머지 복원 가능한 설정을 복원(`kept-current` 기록 및 알림 안내)** 하며, 필요 시 `block`으로 중단 선택 가능 | 제약 없이 백업 값(또는 복제 시 지정한 새 `location`/오버라이드 값)으로 생성 가능 |
 | **`M3`** | 런타임·연결 상태 의존<br/>(`State-Dependent`) | 리소스의 운영 상태(`operationalState`), 연결 상태(`ipConfiguration`, NIC 풀 참조), 전원 할당 상태(`PowerState/deallocated`)에 따라 허용 여부가 달라지거나 상태 전이를 일으키는 속성 | 아래 **§3.2 상태 전이·상태 의존 규칙**으로 사전 판정하여 차단 또는 부작용 경고 표시 | 신규 생성이므로 기존 연결 제약 없음 (단, 대상 서브넷 제약 등은 §4 적용) |
 | **`M4`** | 상시 온라인 가변<br/>(`Online Mutable`) | 부하분산 규칙, 프로브, 리스너, 경로 규칙, 백엔드 HTTP 설정, WAF 커스텀/관리형 규칙, 유휴 시간, 태그 등 | 정상 적용. 단, 전체 배열 교체(`PUT`)로 인해 사용 중인 하위 항목이 암묵 삭제되면 사전 차단(`destructive_changes`) | 정상 생성 및 필요 시 사용자 값 변경(`overrides`) 허용 |
 
@@ -190,6 +190,7 @@ flowchart LR
 4. **안전 백업·의존 순서 적용·사후 비교:**
    - 쓰기 직전 계획의 모든 대상 현재 형상(또는 확인된 부재 `ConfirmedAbsent`)을 안전 백업 run으로 저장하고 readback SHA·완료 표식·로그 전송을 검증한다.
    - 위상 정렬 순서로 `PUT` 후 `Succeeded`까지 폴링하고, 마지막에 모든 적용 대상을 승인된 계획 본문과 재비교해 일치할 때만 완료 처리한다(부분 실패나 정책 append 차이는 롤백으로 가장하지 않고 정확히 보고한다).
+   - Azure가 바뀐 뒤 실패하거나 서버가 재시작되면 자동으로 되돌리지 않는다. `recovery.py`의 `ChangeLedger`가 리소스별로 맨 처음 상태와 멈춘 상태를 기록하고, `RecoveryDesk`가 이어서 진행·되돌리기·그대로 두기를 검토한다. 이어받은 작업은 첫 쓰기 때 이전 작업의 결정을 기록하므로 결정을 기다리는 작업은 한 흐름에 하나뿐이다. Azure 리소스 삭제는 제공하지 않는다([절차](restore.md#작업이-중간에-멈췄을-때)).
 
 ---
 
@@ -244,6 +245,7 @@ flowchart LR
 | **정상 구성·확정 (복제 `03`)** | 상단 `계획 분기 및 대상 환경`(배포 경계 배지, 이름 규칙, 공유 연관 정책 `+1단계 추가 ↔ 생성 생략` 분기) + 중앙 `단계별 실행 계획 및 맞춤 옵션` 원장(`원본 → 대상` 매핑과 각 단계 인라인 맞춤 옵션 결합) + 초기 자동 확정 및 `[복제 실행]` | 해제 불가 비활성 체크박스, 분기 시 구 단계 잔류, 타이핑 중 포커스 유실 |
 | **옵션 편집 후 재확정 대기 (`planStale`)** | 원장 내 입력 포커스를 그대로 유지한 채 상태 배지가 `옵션 변경됨 · 확정 전 미리보기`로 전환되고 하단 바가 `[변경 사항으로 복제/복원 계획 확정]`으로 전환 | 입력 변경 후 구 계획 실행 허용, 키 입력마다 DOM 재생성으로 포커스 유실 |
 | **백그라운드 실행 진행 중 / 검증 실패** | 서버 단독 수행 배지 + 리소스별 단계 진행 바(`bundle-progress`) + 전 메뉴 우측 상단 진행 알림(`[복원·복제 진행 보기]`); 메뉴 이동 및 브라우저 종료 허용; 실패 시 안전 백업 ID·부분 적용 목록 보존 및 `롤백 아님` 명시 | 메뉴 이동 차단, `beforeunload` 종료 경고, 자동 롤백된 것처럼 표시하거나 결과 유실 |
+| **중간에 멈춘 작업 (`#restore-recovery`)** | 3단계 위 카드 한 곳에 원인·리소스별 상태·처리 방법 라디오 3개(기본 선택 없음). 고르면 조회 중 → 바뀔 리소스와 값 → 동의 체크 → 실행. 조회 실패는 선택을 유지한 채 `다시 확인`, 다른 작업 중이면 잠그고 이유 표시. 다른 메뉴에서는 알림 `[처리 방법 선택]` | 자동 롤백·자동 재시도, 기본값 미리 선택, 삭제 버튼, 멈춘 뒤 바뀐 설정을 말없이 덮어쓰기, 새로고침하면 사라짐 |
 
 ### 7.3 상호작용 명세 (Interaction Spec)
 
@@ -255,7 +257,8 @@ flowchart LR
 | 공유 인프라(`Subnet`/`VNet`) 모달 (`[서브넷 선택]`) | 모달 열기 → 서브넷/VNet 카드 클릭 | 선택한 대상 서브넷/VNet으로 `referenceBindings` 설정; 대상 CIDR 대역 변경 시 AGW 정적 사설 IP 추천값 자동 갱신 | 요약 바에 `RG › VNet › 서브넷` 및 CIDR 배지 즉시 표시 | 타 구독·타 리전인데 바인딩 미선택 시 강조 테두리 및 검토 차단 | 트리·목록 방향키 이동, `Esc` 닫기, 포커스 복귀 |
 | 변경·신규 항목 체크박스 (`[data-defer-toggle]`) | 체크박스 토글 | 체크 시 즉시 입력란(`설정 중 입력`) 노출(`overrides`/`placeholderIps`), 해제 시 안전한 선행 생성 방식 안내(`완료 후 포털 설정`, `deferredPortal`)로 전환 | 즉시 전환 및 기존 계획 무효화 | 체크 상태에서 필수값 누락 시 검토 게이트에 항목 안내; 해제 시 즉시 검토 가능 | 체크박스 네이티브 포커스 유지 |
 | `현재 재확인 · 계획 검토` | 버튼 클릭 | `POST /api/bundle/review` 호출 → 서버 사전 검증 및 일회성 계획·승인 SHA·`portalTodos` 생성 | 실행 중 버튼 비활성, 완료 시 적용 순서·달라지는 값(`adjustments`·`warnings`·`portalTodos`) 렌더링 | ARM 상태 충돌·중복 이름·IP 충돌 시 한국어 사유 알림 및 입력값 보존 | `Enter`/`Space` 실행 |
-| `안전 백업 후 복원` / `복제 실행` | 버튼 클릭 (복원은 구독 ID 일치 + 동의 체크 후) | `POST /api/bundle-restore`(`202 Accepted`) 제출 → 서버 백그라운드 워커가 안전 백업·순차 `PUT`·사후 검증·상태 캐시 갱신을 단독 수행 | 메뉴 이동·브라우저 재접속 시에도 `GET /api/jobs`로 단계 진행률(`steps`) 이어받기; 완료 시 **Azure 포털 새 탭 바로가기 링크** 및 **포털 직접 설정 체크리스트(`portalTodos`)** 제공 | 실패 시 안전 백업 ID·부분 적용 목록 보존, 재승인 전 재실행 차단 | `Tab` 순서 준수 |
+| `안전 백업 후 복원` / `복제 실행` | 버튼 클릭 (복원은 구독 ID 일치 + 동의 체크 후) | `POST /api/bundle-restore`(`202 Accepted`) 제출 → 서버 백그라운드 워커가 안전 백업·순차 `PUT`·사후 검증·상태 캐시 갱신을 단독 수행 | 메뉴 이동·브라우저 재접속 시에도 `GET /api/jobs`로 단계 진행률(`steps`) 이어받기; 완료 시 **Azure 포털 새 탭 바로가기 링크** 및 **포털 직접 설정 체크리스트(`portalTodos`)** 제공 | 실패 시 안전 백업 ID·부분 적용 목록 보존, 재승인 전 재실행 차단. Azure가 바뀌었으면 3단계를 닫고 아래 카드로 넘긴다 | `Tab` 순서 준수 |
+| 멈춘 작업의 처리 방법 (`[name="recovery-choice"]`) | 라디오 선택 | `POST /api/bundle/recovery/review`로 지금 상태를 읽어 바뀔 내용과 일회 계획 표시. `그대로 두기`는 조회 없이 확인만 받는다 | 조회 중 표시, 늦게 온 이전 응답은 버림. 실행하면 카드가 진행 상태로 바뀌고 끝나면 결과로 바뀜 | 실행이 또 멈추면 새 기록으로 카드를 다시 연다. 쓰기 전에 실패하면 이전 기록이 그대로 남는다 | 방향키로 선택, 다시 그려도 포커스 유지, 실행 버튼은 `aria-disabled`와 이유 표시 |
 
 ### 7.4 선언적 절차 Runbook 분리 · Zero-LLM 실행 · Flight Recorder · 자가 진화 아키텍처 (`procedure_store.py` · `feedback_store.py` · `foundry_agent.py`)
 
@@ -269,7 +272,8 @@ flowchart LR
      - `relations`: `exposure`, `containedTypes`, `exclusiveTypes`, `shareableTypes`, `sharedInfraTypes`, `subresourceProcedures`
      - `projection`: 서버 전용 제거 경로(`stripPaths`), 생성 후 불변 경로(`immutablePaths`: 등급 `M1`/`M2`, `keepCurrentOnUpdate`), 모드별 기본값·변환(`defaultValues`, `customOverrides`)
      - `options`: 조건부 사용자 맞춤 입력 및 포털 유예(`deferredStrategy`: `drop` / `keep-current` / `placeholder`, `portalGuide`) 정의
-     - `execution` & `knownRemediations`: 안정화 대기(`stabilizationDelaySeconds`), 폴링 주기·횟수, 사후 검증 드리프트 재적용 여부, 기지 ARM 오류 코드별 결정론적 즉시 복구 액션(`upgrade-to-latest-ga-api`, `reallocate-subnet-ip`, `keep-live-or-drop-target`, `drop-paths`, `set-field-value`, `wait-and-retry`)
+     - `execution` & `knownRemediations`: 안정화 대기(`stabilizationDelaySeconds`), 폴링 주기·횟수, 사후 검증 드리프트 재적용 여부, 기지 ARM 오류 코드별 결정론적 즉시 복구 액션(`upgrade-to-latest-ga-api`, `reallocate-subnet-ip`, `keep-live-or-drop-target`, `drop-paths`, `set-field-value`, `wait-and-retry`). `whenModes`로 적용할 작업을 제한하며, 사설 IP 재할당은 복제에만 쓴다
+     - 목록 안의 값은 `items[*].x`로 적는다. `immutablePaths`에서는 이름이 같은 항목끼리 짝지어 각자의 현재 값을 유지하고, 이름으로 구분할 수 없는 목록이면 계획 단계에서 거부한다. 목록 전체를 유지하려면 `[*]` 없이 적는다
    - 운영자는 Storage Blob의 `.md` 파일을 직접 교체하거나 웹 콘솔 **`관리(#admin) › 복원·복제 절차 Runbook 관리`** 에서 문법·스키마 검증, 저장(즉시 반영), 버전 롤백, Seed 초기화를 수행할 수 있다.
 
 2. **평상시 Zero-LLM 결정론적 실행 및 상시 API Version-Aware 인터프리터:**

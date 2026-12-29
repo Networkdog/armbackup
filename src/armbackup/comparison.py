@@ -47,6 +47,11 @@ def configuration(raw: JsonObject, resource_type: str) -> JsonObject:
     return body
 
 
+def _uniquely_named(values: list[object]) -> bool:
+    names = [item["name"].lower() for item in values if isinstance(item, dict) and isinstance(item.get("name"), str)]
+    return len(names) == len(values) == len(set(names))
+
+
 def differences(
     before: object, after: object, path: str = "", *, limit: int = 200,
 ) -> tuple[list[JsonObject], bool]:
@@ -72,13 +77,11 @@ def differences(
                 else:
                     walk(left[name], right[name], target)
         elif isinstance(left, list) and isinstance(right, list):
-            named = pointer in {"properties.securityRules", "properties.routes", "properties.subnets"}
+            named = _uniquely_named(left) and _uniquely_named(right)
+            if not named and pointer in {"properties.securityRules", "properties.routes", "properties.subnets"}:
+                raise BackupError("Cannot compare missing or duplicate named child resources")
             if named:
-                for values in (left, right):
-                    if (any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
-                            for item in values)
-                            or len({item["name"].lower() for item in values}) != len(values)):
-                        raise BackupError("Cannot compare missing or duplicate named child resources")
+                # By position, one added entry would make every later one look changed.
                 old = {item["name"].lower(): item for item in left}
                 new = {item["name"].lower(): item for item in right}
                 for name in sorted(old.keys() | new.keys()):

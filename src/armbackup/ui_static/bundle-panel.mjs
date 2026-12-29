@@ -876,6 +876,73 @@ function configItemCardHtml({
   </div>`;
 }
 
+const jobLabel = (job) => job.recovery
+  ? (job.recovery.choice === "undo" ? "되돌리기" : "이어서 진행")
+  : (job.operationMode === "clone" ? "복제" : "복원");
+
+export function jobProgressHtml(job, { time }) {
+  if (!job || !["Queued", "Running"].includes(job.status)) return "";
+  const steps = Array.isArray(job.steps) ? job.steps : [];
+  const total = Number(job.totalCount) || steps.length || 1;
+  const applied = Array.isArray(job.appliedResources) ? job.appliedResources.length : (Number(job.completedCount) || 0);
+  const verified = Array.isArray(job.verifiedResources) ? job.verifiedResources.length : 0;
+  const phaseWeights = { queued: 8, "safety-backup": 22, applying: 22 + Math.round((applied / total) * 58), "adapting-plan": 25 + Math.round((applied / total) * 55), verification: 80 + Math.round((verified / total) * 18), "persisting-audit": 99, complete: 100 };
+  const pct = Math.min(99, Math.max(5, phaseWeights[job.phase] ?? 15));
+  const phaseLabels = {
+    queued: "서버 작업 대기열 등록됨",
+    "safety-backup": "적용 전 현재 형상 안전 백업 및 무결성 확인 중",
+    applying: `Azure ARM 형상 적용 및 프로비저닝 대기 중 (${applied}/${total}${job.currentResourceName ? ` · ${job.currentResourceName}` : ""})`,
+    "adapting-plan": `단계 피드백 분석 및 작업 계획 실시간 수정 중 (${job.currentResourceName || "에이전트 보정"})`,
+    verification: `적용 후 전체 형상 비교 검증 중 (${verified}/${total}${job.currentResourceName ? ` · ${job.currentResourceName}` : ""})`,
+    "persisting-audit": "영속 작업 완료 기록 저장 중",
+  };
+  const stepStatusLabel = {
+    pending: "대기",
+    applying: "ARM 적용 중",
+    applied: "적용됨 · 검증 대기",
+    verifying: "사후 검증 중",
+    succeeded: "검증 완료",
+    failed: "실패",
+  };
+  const stepsHtml = steps.length
+    ? `<ul class="job-step-list" aria-label="리소스별 백그라운드 진행 상태">${steps.map((s) => `<li class="job-step-item status-${esc(s.status || "pending")}"><span><strong>${esc(s.name || String(s.resourceId || "").split("/").at(-1))}</strong></span><span class="relation-label ${s.status === "succeeded" || s.status === "applied" ? "placeholder" : "shared"}">${esc(stepStatusLabel[s.status] || s.status)}</span></li>`).join("")}</ul>`
+    : "";
+  const agentExecutionHtml = job.agent
+    ? renderAgentExecutionPipeline(job.agent, { esc, icon, formatTime: time })
+    : stepsHtml;
+  return `<section class="bundle-progress" role="status" aria-live="polite" aria-label="서버 백그라운드 실행 현황">
+    <div class="bundle-progress-head">
+      <div class="bundle-progress-title"><span class="spinner" aria-hidden="true"></span><strong>${esc(jobLabel(job))} 백그라운드 실행 중</strong></div>
+      <span class="side-badge verified">서버 단독 수행 · 메뉴 이동 및 브라우저 종료 안전</span>
+    </div>
+    <progress class="job-progress-meter" value="${pct}" max="100">${pct}%</progress>
+    <p class="bundle-progress-detail">${esc(phaseLabels[job.phase] || job.phase)} · 작업 ID <code>${esc(job.id)}</code>${job.safetyRunId ? ` · 안전 백업 <code>${esc(job.safetyRunId)}</code>` : ""}</p>
+    ${agentExecutionHtml}
+  </section>`;
+}
+
+export function jobResultHtml(result, { tenantId = "", heading = "", extraHtml = "" } = {}) {
+  if (!result) return "";
+  const skippedCount = Array.isArray(result.omittedOrKept) ? result.omittedOrKept.length : 0;
+  const skippedText = skippedCount
+    ? ` · 복원 불가/불변/포털 후속 ${skippedCount}개는 제외 또는 현재 값 유지`
+    : "";
+  const isClone = result.mode === "clone";
+  const headingText = heading || (result.safetyRunId
+    ? (isClone ? "복제 완료 · 사후 형상 비교 확인됨" : "복원 완료 · 안전 백업 및 사후 비교 확인됨")
+    : "묶음 백업 완료");
+  const portalItems = result.safetyRunId ? portalTargetLinks(result, result.tenantId || tenantId) : [];
+  const portalTodos = Array.isArray(result.portalTodos) ? result.portalTodos : [];
+  const portalTodoHtml = portalTodos.length
+    ? `<div class="plan-subsection result-portal-todos"><div class="plan-subsection-head"><div class="plan-subsection-title-group"><h3 class="plan-subsection-title">Azure 포털 직접 설정 항목 (${portalTodos.length}건)</h3></div></div><ul class="plan-flat-list portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul></div>`
+    : "";
+  const agentResultHtml = result.agent ? renderAgentResultSummary(result.agent, { esc, icon }) : "";
+  const portalHtml = portalItems.map((item) => item.primary
+    ? `<a class="button primary small portal-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${item.id} (새 탭에서 Azure 포털 열기)`)}">${icon("external")}Azure 포털에서 열기 · ${esc(item.name)}</a>`
+    : `<a class="button small portal-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${item.id} (새 탭에서 Azure 포털 열기)`)}">${icon("external")}${esc(item.name)} <span class="muted">(${esc(item.typeLabel)})</span></a>`).join("");
+  return `<section class="bundle-result" aria-label="실행 완료 결과"><div class="bundle-result-head"><h2>${icon("check")}${headingText}</h2><code>${esc(result.safetyRunId || result.runId)}</code></div><span>안전 백업 / 작업 ID는 로그에서 추적${esc(skippedText)} · 서비스·주소·업무 데이터는 별도 검증</span>${agentResultHtml}${portalTodoHtml}${extraHtml}<div class="bundle-result-actions">${portalHtml}<button class="button small" type="button" data-bundle="logs">${icon("logs")}실행 로그</button></div></section>`;
+}
+
 export class BundlePanel {
   constructor(root, {
     api, state, model = null, timezone = "Asia/Seoul", run, startBackground = null, activeJob = null, refresh, onLogs,
@@ -1348,8 +1415,12 @@ export class BundlePanel {
         if (["create", "update", "clone"].includes(res.resolvedMode)) {
           this.model.mode = res.resolvedMode;
         }
-        if (typeof res.includeRelated === "boolean") this.model.includeRelated = res.includeRelated;
-        if (Array.isArray(res.excludedRelated)) this.model.excludedRelated = [...res.excludedRelated];
+        // The analysis only knows the default names and location; a stopped clone keeps the ones already chosen.
+        const keepInputs = isReplanAfterFailure && this.model.mode === "clone";
+        if (!keepInputs) {
+          if (typeof res.includeRelated === "boolean") this.model.includeRelated = res.includeRelated;
+          if (Array.isArray(res.excludedRelated)) this.model.excludedRelated = [...res.excludedRelated];
+        }
         if (res.targets && this.model.mode === "clone") {
           const curSub = res.targets.currentSubscription || "";
           const sid = this.targetSubscriptionId() || curSub;
@@ -1391,8 +1462,19 @@ export class BundlePanel {
         this.syncCloneConstraints();
         this.prefillSamples();
         this.applyAgentAnalysis(res.analysis || res.initialPlan?.agentPlan || null);
-        if (res.initialPlan) {
-          this.model.plan = res.initialPlan;
+        let plan = res.initialPlan;
+        if (keepInputs) {
+          plan = null;
+          this.autoReviewDoneForKey = this.currentAutoReviewKey();
+          try {
+            plan = await this.api.bundleReview(bundleReviewInput(this.model, this.graph, this.networkLookup().subnetLookup));
+          } catch (error) {
+            this.notify?.({ key: "bundle-replan", level: "error", message: error.message, details: error.details || null });
+          }
+          if (!this.alive || version !== this.generation) return;
+        }
+        if (plan) {
+          this.model.plan = plan;
           this.planStale = false;
           this.autoReviewDoneForKey = this.currentAutoReviewKey();
         }
@@ -2527,70 +2609,11 @@ export class BundlePanel {
   }
 
   activeJobView() {
-    const job = this.activeJob;
-    if (!job || !["Queued", "Running"].includes(job.status)) return "";
-    const isClone = job.operationMode === "clone";
-    const steps = Array.isArray(job.steps) ? job.steps : [];
-    const total = Number(job.totalCount) || steps.length || 1;
-    const applied = Array.isArray(job.appliedResources) ? job.appliedResources.length : (Number(job.completedCount) || 0);
-    const verified = Array.isArray(job.verifiedResources) ? job.verifiedResources.length : 0;
-    const phaseWeights = { queued: 8, "safety-backup": 22, applying: 22 + Math.round((applied / total) * 58), "adapting-plan": 25 + Math.round((applied / total) * 55), verification: 80 + Math.round((verified / total) * 18), "persisting-audit": 99, complete: 100 };
-    const pct = Math.min(99, Math.max(5, phaseWeights[job.phase] ?? 15));
-    const phaseLabels = {
-      queued: "서버 작업 대기열 등록됨",
-      "safety-backup": "적용 전 현재 형상 안전 백업 및 무결성 확인 중",
-      applying: `Azure ARM 형상 적용 및 프로비저닝 대기 중 (${applied}/${total}${job.currentResourceName ? ` · ${job.currentResourceName}` : ""})`,
-      "adapting-plan": `단계 피드백 분석 및 작업 계획 실시간 수정 중 (${job.currentResourceName || "에이전트 보정"})`,
-      verification: `적용 후 전체 형상 비교 검증 중 (${verified}/${total}${job.currentResourceName ? ` · ${job.currentResourceName}` : ""})`,
-      "persisting-audit": "영속 작업 완료 기록 저장 중",
-    };
-    const stepStatusLabel = {
-      pending: "대기",
-      applying: "ARM 적용 중",
-      applied: "적용됨 · 검증 대기",
-      verifying: "사후 검증 중",
-      succeeded: "검증 완료",
-      failed: "실패",
-    };
-    const stepsHtml = steps.length
-      ? `<ul class="job-step-list" aria-label="리소스별 백그라운드 진행 상태">${steps.map((s) => `<li class="job-step-item status-${esc(s.status || "pending")}"><span><strong>${esc(s.name || String(s.resourceId || "").split("/").at(-1))}</strong></span><span class="relation-label ${s.status === "succeeded" || s.status === "applied" ? "placeholder" : "shared"}">${esc(stepStatusLabel[s.status] || s.status)}</span></li>`).join("")}</ul>`
-      : "";
-    const agentExecutionHtml = job.agent
-      ? renderAgentExecutionPipeline(job.agent, { esc, icon, formatTime: (val) => this.time(val) })
-      : stepsHtml;
-    return `<section class="bundle-progress" role="status" aria-live="polite" aria-label="서버 백그라운드 실행 현황">
-      <div class="bundle-progress-head">
-        <div class="bundle-progress-title"><span class="spinner" aria-hidden="true"></span><strong>${isClone ? "복제" : "복원"} 백그라운드 실행 중</strong></div>
-        <span class="side-badge verified">서버 단독 수행 · 메뉴 이동 및 브라우저 종료 안전</span>
-      </div>
-      <progress class="job-progress-meter" value="${pct}" max="100">${pct}%</progress>
-      <p class="bundle-progress-detail">${esc(phaseLabels[job.phase] || job.phase)} · 작업 ID <code>${esc(job.id)}</code>${job.safetyRunId ? ` · 안전 백업 <code>${esc(job.safetyRunId)}</code>` : ""}</p>
-      ${agentExecutionHtml}
-    </section>`;
+    return jobProgressHtml(this.activeJob, { time: (value) => this.time(value) });
   }
 
   resultView() {
-    const result = this.model.result;
-    if (!result) return "";
-    const skippedCount = Array.isArray(result.omittedOrKept) ? result.omittedOrKept.length : 0;
-    const skippedText = skippedCount
-      ? ` · 복원 불가/불변/포털 후속 ${skippedCount}개는 제외 또는 현재 값 유지`
-      : "";
-    const isClone = result.mode === "clone";
-    const headingText = result.safetyRunId
-      ? (isClone ? "복제 완료 · 사후 형상 비교 확인됨" : "복원 완료 · 안전 백업 및 사후 비교 확인됨")
-      : "묶음 백업 완료";
-    const tenantId = result.tenantId || this.state?.workspace?.tenantId || "";
-    const portalItems = result.safetyRunId ? portalTargetLinks(result, tenantId) : [];
-    const portalTodos = Array.isArray(result.portalTodos) ? result.portalTodos : [];
-    const portalTodoHtml = portalTodos.length
-      ? `<div class="plan-subsection result-portal-todos"><div class="plan-subsection-head"><div class="plan-subsection-title-group"><h3 class="plan-subsection-title">Azure 포털 직접 설정 항목 (${portalTodos.length}건)</h3></div></div><ul class="plan-flat-list portal-todo-list">${portalTodos.map((todo) => `<li><strong>${esc(todo.resource)} · ${esc(todo.title)}</strong><small>${esc(todo.portalGuide)}</small></li>`).join("")}</ul></div>`
-      : "";
-    const agentResultHtml = result.agent ? renderAgentResultSummary(result.agent, { esc, icon }) : "";
-    const portalHtml = portalItems.map((item) => item.primary
-      ? `<a class="button primary small portal-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${item.id} (새 탭에서 Azure 포털 열기)`)}">${icon("external")}Azure 포털에서 열기 · ${esc(item.name)}</a>`
-      : `<a class="button small portal-link" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer" title="${esc(`${item.id} (새 탭에서 Azure 포털 열기)`)}">${icon("external")}${esc(item.name)} <span class="muted">(${esc(item.typeLabel)})</span></a>`).join("");
-    return `<section class="bundle-result" aria-label="실행 완료 결과"><div class="bundle-result-head"><h2>${icon("check")}${headingText}</h2><code>${esc(result.safetyRunId || result.runId)}</code></div><span>안전 백업 / 작업 ID는 로그에서 추적${esc(skippedText)} · 서비스·주소·업무 데이터는 별도 검증</span>${agentResultHtml}${portalTodoHtml}<div class="bundle-result-actions">${portalHtml}<button class="button small" type="button" data-bundle="logs">${icon("logs")}실행 로그</button></div></section>`;
+    return jobResultHtml(this.model.result, { tenantId: this.state?.workspace?.tenantId || "" });
   }
 
   wantTargets() {

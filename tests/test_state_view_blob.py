@@ -9,6 +9,7 @@ from azure.core.exceptions import (
     ResourceModifiedError,
     ResourceNotFoundError,
 )
+from azure.storage.blob import StorageErrorCode
 
 from armbackup.archive import BlobArchive
 from armbackup.contracts import BackupError
@@ -79,6 +80,31 @@ def test_blob_view_uses_three_direct_reads_and_conditional_pointer_publication(c
         assert pointers[1][1] is True and pointers[1][2]
         assert pointers[1][3] is MatchConditions.IfNotModified
         assert all(not call[1] for call in container.uploads if "/views/heads/" not in call[0])
+
+
+def test_scope_lock_held_by_another_process_is_a_conflict_that_can_be_checked_first(config):
+    def failure(status, code):
+        error = HttpResponseError("private detail")
+        error.status_code, error.error_code = status, code
+        return error
+
+    container, lock = BlobContainer(), Mock()
+    container.get_blob_client = lambda name: lock
+    with patch("armbackup.archive.private_storage_check"), patch(
+        "armbackup.archive.ContainerClient", return_value=container,
+    ), patch("armbackup.archive.BlobLeaseClient") as leases:
+        archive = BlobArchive(config, Mock())
+        # What Blob storage really answers while the lock is leased; seen on App Service during a restart.
+        lock.upload_blob.side_effect = failure(412, StorageErrorCode.LEASE_ID_MISSING)
+        leases.return_value.acquire.side_effect = failure(409, StorageErrorCode.LEASE_ALREADY_PRESENT)
+        with pytest.raises(BackupError, match=r"Cannot acquire scope lock: .*\(HTTP 409 LeaseAlreadyPresent\)"):
+            with archive.guard("capture"):
+                pass
+        for state, held in (("leased", True), ("expired", False), ("available", False)):
+            lock.get_blob_properties.return_value = SimpleNamespace(lease=SimpleNamespace(state=state))
+            assert archive.held("capture") is held
+        lock.get_blob_properties.side_effect = ResourceNotFoundError()
+        assert archive.held("capture") is False
 
 
 def test_blob_pointer_conflicts_do_not_overwrite_and_auth_errors_are_not_cache_misses(config):

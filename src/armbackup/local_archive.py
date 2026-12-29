@@ -362,6 +362,13 @@ class LocalArchive:
 
             fcntl.flock(file.fileno(), fcntl.LOCK_UN if release else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def held(self, key: str) -> bool:
+        try:
+            with self.guard(key):
+                return False
+        except BackupError:
+            return True
+
     @contextmanager
     def guard(self, key: str) -> Iterator[None]:
         if not self._mutex.acquire(blocking=False):

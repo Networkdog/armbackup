@@ -7,6 +7,7 @@ import {
 import { HistoryPanel } from "./history-panel.mjs";
 import { backupCalendarData } from "./backup-calendar.mjs";
 import { BundlePanel, portalTargetLinks } from "./bundle-panel.mjs";
+import { RecoveryPanel } from "./recovery-panel.mjs";
 import { BACKUP_STATUS, backupHealth, recentDaysHtml, recentLegendHtml, recentResourceDays, relativeTime } from "./backup-view.mjs";
 import { renderDiffWorkbenchHtml } from "./diff-view.mjs";
 import {
@@ -59,6 +60,7 @@ initSidebarCollapse();
 initActionTooltips(document);
 const pages = { settings: "백업 대상", status: "백업 현황", restore: "복원·복제", logs: "로그", storage: "저장소", admin: "관리" };
 const kinds = { manual: "수동 백업", safety: "복원 전 안전 백업", scheduled: "일일 백업", bundle: "개별·묶음 백업" };
+const DECISIONS = { pending: "처리 방법 미정", continue: "이어서 진행 선택", undo: "되돌리기 선택", keep: "그대로 두기 선택" };
 const JOB_STATES = { Queued: "대기", Running: "진행 중", Succeeded: "완료", Failed: "실패" };
 let state;
 let session;
@@ -100,6 +102,25 @@ const ui = {
   storage: createStorageState(),
   activePane() { return this.page === "storage" ? this.storage.pane : this.pane; },
 };
+// Options of the last stopped restore or clone, so that its plan can be made again in this browser.
+let replanInputs = null;
+const recovery = new RecoveryPanel({
+  api,
+  start: (plan, link) => startBackgroundOperation("bundle-restore", {
+    planId: plan.id, approvalSha256: plan.approvalSha256, confirmGroup: plan.confirmation,
+  }, { mode: plan.mode, recovery: link }),
+  replan: (record) => replanStopped(record),
+  canReplan: (record) => record.mode !== "clone" || replanInputs?.jobId === record.jobId,
+  replanning: (record) => Boolean(ui.restore?.bundle) && bundlePreferences?.failureContext?.failedJobId === record.jobId,
+  closeReplan: () => closeRestorePlan(),
+  onKept: () => toast("현재 상태를 그대로 두고 작업을 닫았습니다."),
+  onDetail: (record) => showStoppedDetail(record).catch(showError),
+  onLogs: (result) => openLogs(result?.ticket || ""),
+  onError: (error) => showError(error),
+  busy: () => ui.busy,
+  tenantId: () => state?.workspace?.tenantId || "",
+  time: (value) => date(value, true),
+});
 const failure = (error) => error instanceof Error ? error.message : "알 수 없는 오류입니다. 작업 성공을 가정하지 않습니다.";
 const LOADING_HTML = '<div class="initial-loading"><span class="spinner" aria-hidden="true"></span></div>';
 const UI_DATE_FORMATTERS = new Map();
@@ -153,11 +174,11 @@ function showError(error, options = {}) {
   const loginHref = error instanceof ConsoleError && error.loginUrl
     ? error.loginUrl
     : location.hostname.endsWith(".azurewebsites.net") ? "/.auth/login/aad?post_login_redirect_uri=%2F" : "";
-  const recovery = authorization
+  const nextSteps = authorization
     ? [...(loginHref ? [{ label: "다시 로그인", href: loginHref }] : []),
     { label: "페이지 새로고침", run: () => location.reload() }]
     : [
-      ...(failedJob?.sourceRunId ? [{ label: "부분 적용 다시 검토", run: () => action("recover-bundle").catch(showError) }] : []),
+      ...(failedJob?.recoveryPending ? [{ label: "처리 방법 선택", run: openRecovery }] : []),
       { label: "상태 다시 확인", run: () => (session ? refresh() : bootstrap()).catch(showError) },
     ];
   const baseDetails = error?.details && typeof error.details === "object"
@@ -168,7 +189,7 @@ function showError(error, options = {}) {
       errorCode: error instanceof Error ? error.name : "Error",
     };
   const useJobKey = Boolean(failedJob?.id && ui.job?.id === failedJob.id);
-  errors.show(failure(error), recovery, {
+  errors.show(failure(error), nextSteps, {
     ...options,
     ...(useJobKey ? { key: "job" } : {}),
     details: {
@@ -433,14 +454,21 @@ function renderBundleWorkbench(intent = ui.restore?.intent || "restore") {
   const slot = $("#restore-plan-section");
   if (!slot) return;
   if (bundlePanel) { bundlePreferences = bundlePanel.snapshot(); bundlePanel.destroy(); bundlePanel = null; }
-  const currentBundleJob = ["Queued", "Running"].includes(ui.job?.status)
+  const currentBundleJob = !ui.job?.recovery && ["Queued", "Running"].includes(ui.job?.status)
     && (ui.job?.action === "bundle-restore" || (ui.job?.action === "bundle-backup" && ui.job?.origin !== "status"))
     ? ui.job
     : null;
   bundlePanel = new BundlePanel(slot, {
     api, state, model: bundlePreferences, timezone: ui.timezone, embedded: true, intent,
     activeJob: currentBundleJob,
-    startBackground: (actionName, payload, meta = {}) => startBackgroundOperation(actionName, payload, meta),
+    startBackground: (actionName, payload, meta = {}) => {
+      const stopped = bundlePanel.model.failureContext?.failedJobId;
+      if (actionName !== "bundle-restore" || !recovery.pending.some((record) => record.jobId === stopped)) {
+        return startBackgroundOperation(actionName, payload, meta);
+      }
+      replanInputs = { jobId: stopped, model: bundlePanel.model };
+      return startBackgroundOperation(actionName, payload, { ...meta, recovery: { choice: "continue", jobId: stopped } });
+    },
     dialogElement: $("#app-dialog"), openDialog: dialog, closeDialog,
     notify: (notice) => notifier.notify(notice),
     writeLocked: () => Boolean(ui.stale),
@@ -454,9 +482,53 @@ function renderBundleWorkbench(intent = ui.restore?.intent || "restore") {
       } finally { ui.busy = false; }
     },
     refresh: async () => { historyCache = null; await refresh("latest"); },
-    onLogs: (search) => { ui.logFilters.search = search; ui.logTab = "analytics"; location.hash = "logs"; loadLogs().catch(showError); },
+    onLogs: (search) => openLogs(search),
   });
   bundlePreferences = bundlePanel.model;
+}
+function openLogs(search) {
+  ui.logFilters.search = search;
+  ui.logTab = "analytics";
+  location.hash = "logs";
+  loadLogs().catch(showError);
+}
+function openRecovery() {
+  if (location.hash === "#restore") { recovery.focus(); return; }
+  window.addEventListener("hashchange", () => recovery.focus(), { once: true });
+  location.hash = "restore";
+}
+function announceRecoveries() {
+  if (!recovery.pending.length || ui.page === "restore") { notifier.dismiss("recovery"); return; }
+  notifier.notify({
+    key: "recovery", level: "warning", dedupe: true, details: false,
+    message: `중간에 멈춘 복원·복제 작업 ${recovery.pending.length}건의 처리 방법을 정하지 않았습니다.`,
+    actions: [{ label: "처리 방법 선택", run: openRecovery }],
+  });
+}
+async function settleRecovery(job) {
+  await recovery.finish(job);
+  if (ui.page === "restore") recovery.focus(); else announceRecoveries();
+}
+async function showStoppedDetail(record) {
+  const job = await api.job(record.jobId);
+  showNotificationDetail({ level: "error", message: jobFailureError(job).message, at: record.stoppedAt,
+    details: { kind: "job-failed", job, diagnostics: job.diagnostics || null } });
+}
+// Continue a stopped job with a changed plan. Restore plans need only the backup and the resources;
+// clone options exist only in the browser that made them.
+function replanStopped(record) {
+  const inputs = replanInputs?.jobId === record.jobId ? replanInputs.model : {
+    runId: record.sourceRunId, selected: record.rootResourceIds, primaryResourceIds: record.rootResourceIds, mode: record.mode,
+  };
+  bundlePreferences = {
+    ...inputs, plan: null, result: null, error: "", busy: false, failedExecution: null,
+    failureContext: { failedJobId: record.jobId, errorCode: record.failure?.errorCode || "", errorMessage: record.failure?.errorMessage || "" },
+  };
+  ui.restoreTarget = record.rootResourceIds[0] || ui.restoreTarget;
+  ui.restoreStepOverrides = {};
+  ui.restore = { bundle: true, intent: record.mode === "clone" ? "clone" : "restore", runId: record.sourceRunId };
+  renderRestore();
+  scrollRestoreSectionIntoView("#restore-plan-section");
 }
 
 function notifyBundleJobCompleted(job) {
@@ -489,6 +561,15 @@ function notifyBundleJobCompleted(job) {
         captureFailures: result.captureFailures || [],
         workspace: state?.workspace || null,
       } : null,
+    });
+    return;
+  }
+  if (job.recovery?.choice === "undo") {
+    const left = result.recovery?.created?.length || 0;
+    notifier.notify({
+      key: "bundle-done", level: "success",
+      message: `되돌리기를 마치고 작업 전 설정과 같은지 확인했습니다.${left ? ` 새로 만든 리소스 ${left}개는 남아 있습니다.` : ""}`,
+      actions: ui.page !== "restore" ? [{ label: "복원·복제 결과 보기", run: () => { location.hash = "restore"; } }] : [],
     });
     return;
   }
@@ -537,6 +618,17 @@ function notifyBundleJobCompleted(job) {
 
 function applyBundleJobOutcomeToState(job) {
   if (job.action === "bundle-backup" && job.origin === "status") return;
+  if (job.recovery || job.recoveryPending) {
+    if (!job.recovery) {
+      const model = bundlePanel?.model || bundlePreferences;
+      replanInputs = model?.selected?.length ? { jobId: job.id, model } : null;
+      closeRestorePlan();
+    } else if (job.recoveryPending && replanInputs?.jobId === job.recovery.jobId) {
+      replanInputs.jobId = job.id;
+    }
+    settleRecovery(job).catch(showError);
+    return;
+  }
   const intent = job.operationMode === "clone" || job.result?.mode === "clone" ? "clone" : "restore";
   const primaryId = job.result?.primaryResourceIds?.[0] || job.plannedResources?.[0] || ui.restoreTarget || "";
   if (primaryId && !ui.restoreTarget) ui.restoreTarget = primaryId;
@@ -562,14 +654,17 @@ function applyBundleJobOutcomeToState(job) {
 }
 
 async function startBackgroundOperation(actionName, payload, meta = {}) {
-  if (ui.busy || ui.stale) throw new ConsoleError("상태를 다시 조회하고 진행 중인 작업이 끝난 뒤 실행하세요.");
+  // A recovery plan was checked against live Azure just now, so an old screen snapshot does not block it.
+  if (ui.busy || (ui.stale && !meta.recovery)) throw new ConsoleError("상태를 다시 조회하고 진행 중인 작업이 끝난 뒤 실행하세요.");
   const submitted = await api.submitOperation(actionName, payload);
   const enriched = {
     ...submitted,
     ...(meta.mode ? { operationMode: meta.mode } : {}),
     ...(meta.origin ? { origin: meta.origin } : {}),
     ...(meta.targetName ? { targetResourceName: meta.targetName } : {}),
+    ...(meta.recovery ? { recovery: meta.recovery } : {}),
   };
+  if (meta.recovery) closeRestorePlan();
   ui.job = enriched;
   ui.busy = true;
   writeTrackedJobId(enriched.id);
@@ -588,7 +683,11 @@ function trackBackgroundJob(initialJob) {
   writeTrackedJobId(trackedId);
   renderOperation();
   syncViewStatus();
-  bundlePanel?.setActiveJob(initialJob);
+  const showProgress = (job) => {
+    if (initialJob.recovery) recovery.setJob(job);
+    else { bundlePanel?.setActiveJob(job); recovery.sync(); }
+  };
+  showProgress(initialJob);
 
   (async () => {
     const limit = initialJob.action === "bundle-restore" ? 3600 : 1200;
@@ -602,10 +701,12 @@ function trackBackgroundJob(initialJob) {
         continue;
       }
       if (activeJobTrackerId !== trackedId) return;
+      // The server adds the link to the stopped job when its worker starts.
+      if (initialJob.recovery) current = { recovery: initialJob.recovery, ...current };
       ui.job = current;
       if (["Queued", "Running"].includes(current.status)) {
         renderOperation();
-        bundlePanel?.setActiveJob(current);
+        showProgress(current);
         continue;
       }
       activeJobTrackerId = "";
@@ -615,6 +716,7 @@ function trackBackgroundJob(initialJob) {
       historyCache = null;
       renderOperation();
       syncViewStatus();
+      recovery.sync();
       if (["bundle-restore", "bundle-backup"].includes(current.action)) {
         applyBundleJobOutcomeToState(current);
         if (current.status === "Succeeded") notifyBundleJobCompleted(current);
@@ -645,11 +747,13 @@ function trackBackgroundJob(initialJob) {
     activeJobTrackerId = "";
     ui.busy = false;
     syncViewStatus();
+    recovery.sync();
     showError(new ConsoleError(`작업 ${trackedId}의 상태 확인 대기가 길어졌습니다. 서버 백그라운드에서는 계속 진행 중일 수 있으니 로그·작업 기록을 확인해 주세요.`));
   })();
 }
 
 async function resumeServerJobs() {
+  recovery.load().then(announceRecoveries);
   let activeOp = state?.activeOperations?.[0] || null;
   let recentOps = [];
   if (typeof api.jobs === "function") {
@@ -663,7 +767,7 @@ async function resumeServerJobs() {
   }
   const savedId = readTrackedJobId();
   if (activeOp) {
-    if ((activeOp.action === "bundle-restore" || (activeOp.action === "bundle-backup" && activeOp.origin !== "status")) && !ui.restore) {
+    if (!activeOp.recovery && (activeOp.action === "bundle-restore" || (activeOp.action === "bundle-backup" && activeOp.origin !== "status")) && !ui.restore) {
       const intent = activeOp.operationMode === "clone" ? "clone" : "restore";
       const targetRes = activeOp.plannedResources?.[0] || "";
       if (targetRes && !ui.restoreTarget) ui.restoreTarget = targetRes;
@@ -753,6 +857,7 @@ function selectRestoreAction(record, intent = "restore") {
     };
     renderBundleWorkbench(intent);
   }
+  recovery.clearResult();
   scrollRestoreSectionIntoView("#restore-step-3, #restore-plan-section");
 }
 function openBundle(row, sourceRunId = row?.snapshot.sourceRunId || ui.runId, intent = "restore") {
@@ -900,6 +1005,7 @@ function renderRestoreCalendar(resourceId = "") {
         intent: ui.restore.intent || "restore",
         defaultRestoreMode,
       }).catch(showError);
+      recovery.sync();
     },
     onRestore: (record, intent = "restore") => {
       try { startRestore(record.resourceId, record.afterRunId, true, intent); }
@@ -934,7 +1040,7 @@ function renderOperation() {
     || (ui.job.action === "bundle-backup" && ui.job.origin !== "status");
   const actions = running && isRestoreJob && ui.page !== "restore"
     ? [{ label: "복원·복제 진행 보기", run: () => { location.hash = "restore"; } }]
-    : (failed && ui.job.sourceRunId ? [{ label: "부분 적용 다시 검토", run: () => action("recover-bundle").catch(showError) }] : []);
+    : (failed && ui.job.recoveryPending ? [{ label: "처리 방법 선택", run: openRecovery }] : []);
   notifier.notify({
     key: "job", level: running ? "progress" : "error", dedupe: true,
     message: `${readableJob(ui.job)}\n${JOB_STATES[ui.job.status] || ui.job.status} · ${detail}`,
@@ -1628,7 +1734,7 @@ function renderRestore() {
     ) || available[0];
     if (preferred) ui.restoreTarget = preferred.resource.id;
   }
-  if (!ui.restore?.bundle && ["Queued", "Running"].includes(ui.job?.status)
+  if (!ui.restore?.bundle && !ui.job?.recovery && ["Queued", "Running"].includes(ui.job?.status)
       && (ui.job?.action === "bundle-restore" || (ui.job?.action === "bundle-backup" && ui.job?.origin !== "status"))) {
     ui.restore = {
       bundle: true,
@@ -1638,7 +1744,8 @@ function renderRestore() {
     ui.restoreStepOverrides = {};
   }
   const chosen = restoreItem(state, ui.restoreTarget)?.resource.id || "";
-  target.innerHTML = `${restoreHeading()}<div class="restore-stepper" id="restore-stepper">${restoreTargetPanel()}</div>`;
+  target.innerHTML = `${restoreHeading()}<div id="restore-recovery" class="restore-recovery"></div><div class="restore-stepper" id="restore-stepper">${restoreTargetPanel()}</div>`;
+  recovery.mount($("#restore-recovery"));
   if (!chosen) {
     $("#restore-stepper")?.insertAdjacentHTML(
       "beforeend",
@@ -1692,7 +1799,7 @@ function renderLogs() {
       : `${esc(archiveLabel())}에 저장한 작업 완료 기록입니다. Log Analytics 조회 결과와 혼합하거나 대신하지 않습니다. 실행 중 작업은 상단 작업 ID로 확인하세요.`}</div>
     <section class="panel below-table"><div class="panel-header"><h2 class="panel-title">${ui.logTab === "analytics" ? "ArmBackup_CL · 지정 Workspace" : "서버의 영속 작업 이력"}</h2><span class="panel-header-note">${timezone()} · 원천 분리</span></div>
       ${ui.logTab === "analytics" ? `<form class="toolbar" id="logs-form"><label class="search-field">${icon("search")}<input type="search" name="search" aria-label="로그 검색" placeholder="이벤트·티켓·리소스·작업 ID" value="${esc(filters.search)}"></label><select name="days" aria-label="로그 조회 기간">${[1, 7, 30].map((days) => `<option value="${days}" ${days === filters.days ? "selected" : ""}>최근 ${days === 1 ? "24시간" : days + "일"}</option>`).join("")}</select><select name="level" aria-label="로그 수준"><option value="">모든 수준</option>${["Information", "Warning", "Error"].map((level) => `<option ${filters.level === level ? "selected" : ""}>${level}</option>`).join("")}</select><button class="button primary" type="submit" ${ui.loading || queryDisabled ? "disabled" : ""}>실제 로그 조회</button></form>` : ""}
-      ${entries.length ? `<div class="table-scroll"><table class="logs-table" aria-label="${ui.logTab === "analytics" ? "실제 Log Analytics 로그" : "서버 작업 완료 기록"}"><colgroup><col class="time-col"><col class="level-col"><col class="event-col"><col><col class="detail-col"></colgroup><thead><tr><th>시각 · ${timezone()}</th><th>${ui.logTab === "analytics" ? "수준" : "결과"}</th><th>${ui.logTab === "analytics" ? "이벤트" : "작업"}</th><th>티켓 · 추적 ID · 대상</th><th><span class="sr-only">상세</span></th></tr></thead><tbody>${entries.map((entry, index) => `<tr><td><time class="table-time">${date(entry.time || entry.finishedAt)}</time><span class="table-sub">${ui.logTab === "analytics" ? "Log Analytics" : esc(archiveLabel())}</span></td><td><span class="log-level ${entry.level || (entry.status === "Failed" ? "Error" : "Information")}">${esc(entry.level || entry.status)}</span></td><td class="log-event mono">${esc(entry.event || entry.action)}</td><td><span class="log-message">${esc(entry.ticket || entry.details?.ticket || "티켓 없음")}</span><span class="table-sub mono">${esc(entry.correlationId || entry.id)}</span><span class="table-sub">${esc((entry.resourceId || entry.targetResourceId || "").split("/").at(-1))}</span></td><td><button class="icon-button" data-action="log-detail" data-index="${index}" aria-label="로그 ${index + 1} 상세">${icon("chevron")}</button></td></tr>`).join("")}</tbody></table></div>` : logsEmpty()}
+      ${entries.length ? `<div class="table-scroll"><table class="logs-table" aria-label="${ui.logTab === "analytics" ? "실제 Log Analytics 로그" : "서버 작업 완료 기록"}"><colgroup><col class="time-col"><col class="level-col"><col class="event-col"><col><col class="detail-col"></colgroup><thead><tr><th>시각 · ${timezone()}</th><th>${ui.logTab === "analytics" ? "수준" : "결과"}</th><th>${ui.logTab === "analytics" ? "이벤트" : "작업"}</th><th>티켓 · 추적 ID · 대상</th><th><span class="sr-only">상세</span></th></tr></thead><tbody>${entries.map((entry, index) => `<tr><td><time class="table-time">${date(entry.time || entry.finishedAt)}</time><span class="table-sub">${ui.logTab === "analytics" ? "Log Analytics" : esc(archiveLabel())}</span></td><td><span class="log-level ${entry.level || (entry.status === "Failed" ? "Error" : "Information")}">${esc(entry.level || entry.status)}</span>${entry.decision ? `<span class="table-sub">${DECISIONS[entry.decision.choice] || ""}</span>` : ""}</td><td class="log-event"><span class="mono">${esc(entry.event || entry.action)}</span>${entry.recovery ? `<span class="table-sub">${entry.recovery.choice === "undo" ? "되돌리기" : "이어서 진행"} · ${esc(entry.recovery.jobId.slice(0, 8))}</span>` : ""}</td><td><span class="log-message">${esc(entry.ticket || entry.details?.ticket || "티켓 없음")}</span><span class="table-sub mono">${esc(entry.correlationId || entry.id)}</span><span class="table-sub">${esc((entry.resourceId || entry.targetResourceId || "").split("/").at(-1))}</span></td><td><button class="icon-button" data-action="log-detail" data-index="${index}" aria-label="로그 ${index + 1} 상세">${icon("chevron")}</button></td></tr>`).join("")}</tbody></table></div>` : logsEmpty()}
       <div class="table-bottom"><span>${entries.length}건 · ${ui.logTab === "analytics" ? "최대 200건, 지정 RG와 상관관계 범위만" : "최근 완료 작업 최대 30건"}</span>${ui.logTab === "journal" ? button("refresh", "작업 상태 새로고침", "refresh") : ""}</div></section>
     ${ui.logs?.query && ui.logTab === "analytics" ? `<details class="panel query-panel"><summary>실제 실행한 KQL 확인</summary><pre>${esc(ui.logs.query)}</pre></details>` : ""}`;
 }
@@ -1753,17 +1860,6 @@ async function action(name, target) {
     }
     return;
   }
-  if (name === "recover-bundle") {
-    const job = ui.job;
-    await refresh();
-    const pending = (job.plannedResources || []).filter((id) => !(job.appliedResources || []).some((applied) => applied.toLowerCase() === id.toLowerCase()));
-    bundlePreferences = { runId: job.sourceRunId, selected: pending, includeRelated: false, mode: "create" };
-    ui.restoreTarget = pending[0] || ui.restoreTarget;
-    ui.restore = { bundle: true, intent: "restore", runId: job.sourceRunId };
-    if (location.hash === "#restore") render(); else location.hash = "restore";
-    toast("현재 존재·부재를 다시 확인하고 생성/업데이트를 나눠 검토하세요. 이미 적용한 자원은 자동 롤백하지 않습니다.", "warning");
-    return;
-  }
   const readOnlyActions = new Set([
     "storage-refresh", "storage-query-prefix", "storage-dir", "storage-open-dir",
     "storage-toggle-dir", "storage-toggle-row", "storage-clear-search", "storage-inspect-blob",
@@ -1774,7 +1870,7 @@ async function action(name, target) {
   if (ui.loading || (ui.busy && !readOnlyActions.has(name))) {
     throw new ConsoleError("조회 또는 백그라운드 작업이 진행 중입니다. 완료 상태를 확인한 뒤 새 작업을 실행해 주세요.");
   }
-  if (name === "refresh") { historyCache = null; await refresh(ui.runId, true, true); return; }
+  if (name === "refresh") { historyCache = null; await refresh(ui.runId, true, true); await recovery.load(); return; }
   if (name === "storage-refresh") { ui.storage.error = ""; await loadStorage(ui.storage.requestPrefix, true); return; }
   if (name === "storage-query-prefix") {
     const nextPrefix = target.dataset.prefix || "";

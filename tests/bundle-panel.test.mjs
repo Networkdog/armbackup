@@ -1416,6 +1416,35 @@ test("execution failure renders live Azure diagnosis card and 1-click AI replan 
   assert.equal(nextReviewPayload.failureContext?.failedJobId, "11111111-aaaa-bbbb-cccc-222222222222");
 });
 
+test("replanning a stopped clone keeps the names, the location and the scope the operator chose", async () => {
+  const lbId = "/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Network/loadBalancers/lb";
+  const ipId = "/subscriptions/s1/resourceGroups/rg/providers/Microsoft.Network/publicIPAddresses/ip";
+  const node = (id, resourceType) => ({ id, name: id.split("/").at(-1), resourceType, restoreSupported: true, parentId: null, cloneHints: {} });
+  const graph = { nodes: [node(lbId, "microsoft.network/loadbalancers"), node(ipId, "microsoft.network/publicipaddresses")],
+    edges: [{ from: lbId, to: ipId, kind: "reference" }], addresses: [] };
+  const reviews = [];
+  const panel = Object.create(BundlePanel.prototype);
+  Object.assign(panel, {
+    alive: true, embedded: true, intent: "clone", timezone: "UTC", generation: 0, state: { current: {}, workspace: {} }, targets: null,
+    root: { innerHTML: "", querySelector: () => null, querySelectorAll: () => [] },
+    model: {
+      runId: "run", selected: [lbId], primaryResourceIds: [lbId], includeRelated: true, excludedRelated: [ipId], mode: "clone",
+      cloneNameMode: "direct", directNames: { [lbId.toLowerCase()]: "lb-dr" }, targetSubscription: "s1", targetGroup: "rg-dr",
+      failureContext: { failedJobId: "11111111-aaaa-bbbb-cccc-222222222222" },
+    },
+    api: {
+      bundleAnalyze: async () => ({ graph, resolvedMode: "clone", includeRelated: true, excludedRelated: [], prefilled: {},
+        targets: { enabled: true, currentSubscription: "s1", resourceGroups: [], virtualNetworks: [] }, initialPlan: { id: "default-names", actions: [] } }),
+      bundleReview: async (input) => { reviews.push(input); return { id: "chosen-names", actions: [] }; },
+    },
+  });
+  await panel.load();
+  assert.equal(panel.model.plan.id, "chosen-names");
+  assert.equal(reviews.length, 1);
+  assert.deepEqual([reviews[0].targetResourceGroup, reviews[0].excludedRelated], ["rg-dr", [ipId]]);
+  assert.match(JSON.stringify(reviews[0].overrides), /lb-dr/);
+});
+
 test("Microsoft Learn MCP official doc references and status render in plan drawer, failure diagnosis, and memory modal", async () => {
   const { renderAgentMemoryDialogBody } = await import("../src/armbackup/ui_static/agent-visualizer.mjs");
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);

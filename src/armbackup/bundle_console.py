@@ -10,6 +10,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from azure.core.exceptions import AzureError
+
 from armbackup.agent_harness import run_agent_harness_loop
 from armbackup.azure_semantics import (
     POOL_MODES,
@@ -40,7 +42,6 @@ from armbackup.clone_scenarios import (
     scenario_fingerprint,
     validate_custom_scenario,
 )
-from armbackup.comparison import compare
 from armbackup.config import API_VERSION, UUID, keys
 from armbackup.contracts import (
     ArmHttpError,
@@ -56,6 +57,18 @@ from armbackup.contracts import (
 from armbackup.feedback_store import ArmFlightRecorder, instrument_console_arm, summarize_arm_body
 from armbackup.pack_format import build_pack
 from armbackup.plan_store import compute_blueprint_key
+from armbackup.recovery import (
+    STARTED,
+    STOPPED,
+    ChangeLedger,
+    OriginSource,
+    already_applied,
+    compare_written,
+    decide,
+    find_pending,
+    load_pending,
+    write_record,
+)
 from armbackup.resource_bundles import bundle_definition, clone_targets, dependency_owner, topology
 from armbackup.resource_profiles import (
     AGW,
@@ -885,6 +898,12 @@ class BundleConsole:
                     normalized.setdefault("errorMessage", str(job_doc["error"])[:300])
                 if job_doc.get("errorCode"):
                     normalized.setdefault("errorCode", str(job_doc["errorCode"]))
+            record = find_pending(self.console.archive, failed_job_id, self.config.scope)
+            if record is not None:
+                owned_targets |= {
+                    str(item["resourceId"]).lower() for item in ChangeLedger(record["resources"]).touched()
+                    if not item["originPresent"]
+                }
         for k in ("errorCode", "errorMessage", "liveSummary", "operatorGuidance", "suggestedClonePrefix"):
             val = raw_ctx.get(k)
             if isinstance(val, str) and val.strip():
@@ -1270,7 +1289,10 @@ class BundleConsole:
             "cloneScenarioCatalogs": self._scenario_catalogs(source, resources) if is_clone else [],
         }
 
-    def prepare(self, payload: JsonObject, *, _task_name: str = "plan_restore_workflow") -> JsonObject:
+    def prepare(
+        self, payload: JsonObject, *, _task_name: str = "plan_restore_workflow",
+        _origin: OriginSource | None = None,
+    ) -> JsonObject:
         keys(payload, {"runId", "resourceIds", "mode", "includeRelated", "ticket", "reason",
                        "acknowledgeExternal", "clonePrefix", "targetSubscriptionId", "targetResourceGroup",
                        "excludedRelated", "overrides", "immutableConflict",
@@ -1304,9 +1326,12 @@ class BundleConsole:
                 raise BackupError(f"Bundle {field} is required")
             else:
                 resolved_audit[field] = value.strip()
-        source = self.console.read_run(run_id)
-        if not source["verified"]:
-            raise BackupError("Bundle backup completion/integrity is unconfirmed")
+        if _origin is None:
+            source = self.console.read_run(run_id)
+            if not source["verified"]:
+                raise BackupError("Bundle backup completion/integrity is unconfirmed")
+        else:
+            source = {"envelopes": _origin.envelopes}
         graph = topology(source["envelopes"])
         self._mark_profile(graph, source["envelopes"])
         payload, clone_scenario = self._materialize_clone_scenario(payload, graph)
@@ -1332,7 +1357,8 @@ class BundleConsole:
         if target_location is not None and not isinstance(target_location, str):
             raise BackupError("targetLocation must be a string")
         definition = bundle_definition(graph, resources, include_related=related,
-                                       exclude_related=self._excluded_related(payload))
+                                       exclude_related=self._excluded_related(payload),
+                                       only=_origin.only if _origin else None)
         nodes = {node["id"].lower(): node for node in graph["nodes"]}
         selected_key_set = {rid.lower() for rid in definition["resourceIds"]}
         for d_item in deferred_items:
@@ -1413,6 +1439,7 @@ class BundleConsole:
 
         root_ids = {rid.lower() for rid in resources}
         actions = []
+        live_targets: dict[str, JsonObject] = {}
         for resource_id in definition["resourceIds"]:
             node = nodes[resource_id.lower()]
             parent_id_low = str(node.get("parentId") or "").lower()
@@ -1841,10 +1868,16 @@ class BundleConsole:
                 "snapshotSha256": digest(encode_json(next(item for item in source["envelopes"]
                                                          if item["resourceId"].lower() == resource_id.lower()))),
             }
+            unsent = list(proc_spec.get("projection", {}).get("stripPaths") or [])
+            if unsent:
+                action_entry["unsentPaths"] = unsent
             if procedure_api_override:
                 action_entry["procedureApiOverride"] = procedure_api_override
             if proc_stab > 0:
                 action_entry["stabilizationDelaySeconds"] = proc_stab
+            if _origin is not None:
+                action_entry["sourceRunId"] = _origin.runs[resource_id.lower()]
+            live_targets[resource.id.lower()] = observed
             actions.append(action_entry)
         allowed_sub = target["subscriptionId"] if target else None
         if mode == "clone":
@@ -1971,6 +2004,10 @@ class BundleConsole:
             for act in actions:
                 if any(a.get("path") == "apiVersion" for a in (act.get("adjustments") or [])):
                     act["blueprintApiOverride"] = act["apiVersion"]
+        for act in actions:
+            target_key = str(act["resourceId"]).lower()
+            if target_key in owned_recovery_targets and already_applied(act, live_targets[target_key]):
+                act["noChange"] = True
         bodies_by_source = {
             str(act.get("sourceResourceId") or act["resourceId"]).lower(): act["body"]
             for act in actions
@@ -2019,24 +2056,37 @@ class BundleConsole:
             plan["target"] = target
             plan["targetScope"] = target["id"]
             plan["limitations"].append("The managed identity needs write access to the target resource group; this is not pre-verified")
+        failed_job_id = str((failure_ctx or {}).get("failedJobId") or "")
+        if _origin is not None:
+            plan["recovery"] = _origin.link
+        elif failed_job_id and find_pending(self.console.archive, failed_job_id, self.config.scope):
+            plan["recovery"] = {"choice": "continue", "jobId": failed_job_id}
+        return self.save_plan(plan)
+
+    def save_plan(self, plan: JsonObject) -> JsonObject:
+        """Store a reviewed plan and return what the operator approves; bodies stay on the server."""
         sha = digest(encode_json(plan))
         with self.console.archive.guard("capture"):
             self.console.guard_scope()
-            events = self.console.events(identifier, identifier, plan["ticket"])
+            events = self.console.events(plan["id"], plan["id"], plan["ticket"])
             events.emit("bundle_plan_reviewed", status="PendingApproval", resource_id=self.config.scope,
-                        resources=len(actions), planSha256=sha)
+                        resources=len(plan["actions"]), planSha256=sha)
             events.flush()
-            self.console.archive.put(f"console/bundle-plans/{identifier}.json", encode_json(plan))
-        return {"id": identifier, "approvalSha256": sha, "sourceRunId": run_id, "mode": mode,
+            self.console.archive.put(f"console/bundle-plans/{plan['id']}.json", encode_json(plan))
+        return {"id": plan["id"], "approvalSha256": sha, "sourceRunId": plan["sourceRunId"],
+                "mode": plan["operationMode"],
                 "ticket": plan["ticket"], "reason": plan["reason"], "expiresAt": plan["expiresAt"],
-                "actions": [{key: value for key, value in action.items() if key != "body"} for action in actions],
-                "sharedDependencies": external, "addressDependencies": addresses,
-                "target": target, "confirmation": self._confirmation_for(plan, self.config.confirmation),
-                "bundle": definition, "limitations": plan["limitations"],
-                "portalTodos": portal_todos,
-                "cloneScenario": clone_scenario,
-                "includeRelated": related,
-                "agentPlan": agent_plan}
+                "actions": [{key: value for key, value in action.items() if key != "body"}
+                            for action in plan["actions"]],
+                "sharedDependencies": plan["sharedDependencies"],
+                "addressDependencies": plan["addressDependencies"],
+                "target": plan.get("target"),
+                "confirmation": self._confirmation_for(plan, self.config.confirmation),
+                "bundle": plan["bundle"], "limitations": plan["limitations"],
+                "portalTodos": plan.get("portalTodos", []),
+                "cloneScenario": plan.get("cloneScenario"),
+                "includeRelated": plan["bundle"]["includeRelated"],
+                "agentPlan": plan["agentPlan"]}
 
     def _expected_action_api(self, resource_type: str, source_capture_api: str) -> str:
         rtype = resource_type.lower()
@@ -2074,7 +2124,8 @@ class BundleConsole:
             if observed["status"] == "present":
                 entry, envelope, content = capture.capture_envelope(
                     resource, action["apiVersion"],
-                    {"tags": observed.get("metadataTags", {}), "bundlePlanId": plan["id"]},
+                    {"tags": observed.get("metadataTags", {}), "bundlePlanId": plan["id"],
+                     "ownershipParent": ownership_parent(resource.id) or ""},
                 )
                 events.emit("resource_captured", resource_id=resource.id, status="Succeeded",
                             bytes=len(content), apiVersion=action["apiVersion"])
@@ -2139,6 +2190,9 @@ class BundleConsole:
         applied: list[str] = []
         verified: list[str] = []
         created_by_parent: dict[str, str] = {}
+        link: JsonObject | None = plan.get("recovery")
+        previous: JsonObject | None = None
+        started: JsonObject | None = None
         target_scope = plan.get("targetScope")
         op_mode = str(plan.get("operationMode", plan["mode"]))
         orchestrator = self.console.agent_orchestrator
@@ -2183,6 +2237,8 @@ class BundleConsole:
 
         with self.console.archive.guard("capture"), instrument_console_arm(self.console, flight_recorder):
             self.console.guard_scope()
+            if link is not None:
+                previous = load_pending(self.console.archive, link["jobId"], self.config.scope)
             if target_scope:
                 target = plan["target"]
                 if self._target(target["subscriptionId"], target["resourceGroup"])["id"] != target_scope:
@@ -2216,6 +2272,7 @@ class BundleConsole:
                 completedCount=0,
                 currentResourceName="",
                 **({"portalTodos": deepcopy(plan["portalTodos"])} if plan.get("portalTodos") else {}),
+                **({"recovery": deepcopy(link)} if link else {}),
             )
             safety_id = self._safety(plan, job, events)
             agent_state.setdefault("timeline", []).append({
@@ -2225,12 +2282,17 @@ class BundleConsole:
                 "detail": f"대상 리소스 {len(plan['actions'])}건의 변경 전 스냅샷 무결성 확인 완료",
             })
             _sync_agent_job()
-            source = self.console.read_run(plan["sourceRunId"])
-            if not source["verified"]:
-                raise BackupError("Bundle source no longer verifies")
-            snapshots = {item["resourceId"].lower(): item for item in source["envelopes"]}
+            ledger = ChangeLedger(previous["resources"] if previous else None)
+            sources: dict[str, dict[str, JsonObject]] = {}
             for action in plan["actions"]:
-                snapshot = snapshots.get(action.get("sourceResourceId", action["resourceId"]).lower())
+                ledger.register(action, safety_id)
+                source_run_id = str(action.get("sourceRunId") or plan["sourceRunId"])
+                if source_run_id not in sources:
+                    source = self.console.read_run(source_run_id)
+                    if not source["verified"]:
+                        raise BackupError("Bundle source no longer verifies")
+                    sources[source_run_id] = {item["resourceId"].lower(): item for item in source["envelopes"]}
+                snapshot = sources[source_run_id].get(action.get("sourceResourceId", action["resourceId"]).lower())
                 if snapshot is None or digest(encode_json(snapshot)) != action["snapshotSha256"]:
                     raise BackupError("Bundle source changed after review")
             allowed_sub = plan["target"]["subscriptionId"] if isinstance(plan.get("target"), dict) else None
@@ -2293,6 +2355,27 @@ class BundleConsole:
                     action_exec_mode = "clone" if (op_mode == "clone" and not expect_present) else ("update" if expect_present else "create")
                     agent_steps = agent_state.get("steps") or []
                     agent_step = agent_steps[idx] if idx < len(agent_steps) and isinstance(agent_steps[idx], dict) else None
+                    if action.get("noChange"):
+                        applied.append(resource.id)
+                        steps[idx].update({"status": "applied", "skipped": True})
+                        if agent_step is not None:
+                            agent_step["status"] = "skipped"
+                        _sync_agent_job(phase="applying", appliedResources=list(applied), completedCount=len(applied))
+                        continue
+                    if started is None:
+                        started = {
+                            "schemaVersion": 1, "jobId": job["id"], "scope": self.config.scope,
+                            "choice": link["choice"] if link else "apply", "ticket": plan["ticket"],
+                            "safetyRunId": safety_id, "startedAt": utc_now(),
+                            # Undo keeps the plan it interrupted, so the operator can still move forward again.
+                            "forward": (previous["forward"] if previous and link and link["choice"] == "undo"
+                                        else {key: value for key, value in plan.items() if key != "recovery"}),
+                            "resources": list(ledger.entries.values()),
+                        }
+                        write_record(self.console.archive, STARTED, started)
+                        if link is not None:
+                            decide(self.console.archive, link["jobId"], link["choice"], job["id"])
+                    ledger.mark_written(resource.id)
                     step_started = time.monotonic()
                     steps[idx]["status"] = "applying"
                     if agent_step is not None:
@@ -2464,10 +2547,7 @@ class BundleConsole:
                         currentResourceName=action["name"],
                     )
                     observed = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
-                    comparison = compare(
-                        {"raw": {**action["body"], "id": resource.id}, "captureApiVersion": action["apiVersion"]},
-                        observed, resource.type, complete=True,
-                    )
+                    comparison = compare_written(action, observed)
                     api_evolved = action["apiVersion"] != action.get("sourceCaptureApiVersion", action["apiVersion"])
                     only_newer_api_defaults = (
                         api_evolved
@@ -2485,13 +2565,11 @@ class BundleConsole:
                     if comparison["status"] != "same" and not only_newer_api_defaults and reapply_allowed:
                         # Attempt one corrective re-apply when initial creation ignored mutable sub-properties
                         try:
+                            ledger.mark_written(resource.id)
                             re_body = restore_body(action["body"], resource.type)
                             self.console.arm.request("PUT", resource.id, action["apiVersion"], re_body)
                             observed_re = self.console.observe(resource, action["apiVersion"], target_scope=target_scope)
-                            comparison_re = compare(
-                                {"raw": {**action["body"], "id": resource.id}, "captureApiVersion": action["apiVersion"]},
-                                observed_re, resource.type, complete=True,
-                            )
+                            comparison_re = compare_written(action, observed_re)
                             if comparison_re["status"] == "same":
                                 observed = observed_re
                                 comparison = comparison_re
@@ -2594,6 +2672,8 @@ class BundleConsole:
                     feedback=failed_feedback,
                     **({"liveSituation": compact_final_sit} if compact_final_sit else {}),
                 )
+                if started is not None:
+                    self._hold_for_decision(job, started, ledger, replan_proposal, dynamic_omitted_or_kept, target_scope)
                 raise
 
             orchestrator.finalize_execution(
@@ -2617,6 +2697,8 @@ class BundleConsole:
                 promoted_procedures=list(agent_state.get("promotedProcedures") or []),
             )
             _sync_agent_job(feedback=feedback_meta)
+            if link is not None and started is None:
+                decide(self.console.archive, link["jobId"], link["choice"], job["id"])
             events.flush()
             events.emit("bundle_restore_completed", status="Succeeded", resource_id=self.config.scope,
                         resources=len(applied), safetyRunId=safety_id, planId=identifier)
@@ -2655,7 +2737,38 @@ class BundleConsole:
                 "portalTodos": list(plan.get("portalTodos", [])),
                 "agent": deepcopy(agent_state),
                 "feedback": feedback_meta,
+                **({"recovery": deepcopy(link)} if link else {}),
                 "verifiedAt": utc_now(), "sharedResourcesWriteAttempted": False}
+
+    def _hold_for_decision(
+        self, job: JsonObject, started: JsonObject, ledger: ChangeLedger, proposal: JsonObject,
+        adaptations: list[JsonObject], target_scope: str | None,
+    ) -> None:
+        """Leave what was written on record, so the operator can continue, undo or keep it later."""
+        actions = {str(action["resourceId"]).lower(): action for action in started["forward"]["actions"]}
+        for item in adaptations if started["choice"] != "undo" else []:
+            action = actions.get(str(item.get("resourceId") or "").lower())
+            if action is not None:
+                action["adjustments"].append({key: item[key] for key in ("path", "change", "reason") if key in item})
+        failed = proposal.get("failedStep") or {}
+        try:
+            ledger.settle(lambda item: self.console.observe(
+                self.config.resource(item["resourceId"], target_scope), item["apiVersion"], target_scope=target_scope,
+            ), started["forward"]["actions"])
+            outcome: JsonObject = {"recoveryPending": not ledger.unchanged()}
+            if outcome["recoveryPending"]:
+                write_record(self.console.archive, STOPPED, {
+                    **started, "stoppedAt": utc_now(), "resources": list(ledger.entries.values()),
+                    "failure": {
+                        **{key: failed.get(key) for key in ("step", "name", "resourceId", "resourceType")},
+                        **{key: proposal.get(key) for key in ("errorCode", "httpStatus", "errorMessage")},
+                    },
+                })
+        except (BackupError, AzureError, OSError, ValueError) as exc:
+            # The original failure matters more; the safety backup still allows a manual restore.
+            outcome = {"recoveryError": str(exc) if isinstance(exc, BackupError) else type(exc).__name__}
+        with self.console.jobs_lock:
+            job.update(outcome)
 
 
 def json_document(value: bytes) -> JsonObject:

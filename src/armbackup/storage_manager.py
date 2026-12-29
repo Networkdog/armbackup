@@ -46,6 +46,7 @@ from armbackup.pack_format import (
     pack_blob_name,
     read_pack_full,
 )
+from armbackup.recovery import pending_origin_runs, undecided
 
 LOGGER = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9), "KST")
@@ -315,6 +316,7 @@ class InternalDataRetention:
             )
             protected = (
                 job_id.lower() in active_jobs
+                or undecided({str(b["name"]).rsplit("/", 1)[1] for b in job_blobs})
                 or (not has_finished and latest_mod > recent_inflight_cutoff)
             )
             sortable_jobs.append((latest_mod, job_id, job_blobs, protected))
@@ -498,6 +500,7 @@ class BackupRetentionManager:
         now: datetime,
     ) -> JsonObject:
         pinned_ids = self.pinned_run_ids()
+        undecided_ids = pending_origin_runs(self.archive)
         v2_runs = self.catalog.reconcile(locked=False)
         v2_ids = {str(item["runId"]) for item in v2_runs}
 
@@ -622,6 +625,8 @@ class BackupRetentionManager:
 
             if run_id in pinned_ids:
                 keep, reason = True, "pinned"
+            elif run_id in undecided_ids:
+                keep, reason = True, "recovery-pending"
             elif not r["verified"]:
                 if age_seconds <= 7200:
                     keep, reason = True, "recent-grace"

@@ -41,6 +41,16 @@ def test_url_escape_rejected(url):
         arm_url(url, "2024-01-01")
 
 
+def test_azure_resources_cannot_be_deleted_unless_a_cleanup_script_opts_in():
+    client, session = client_with([response(204)])
+    with pytest.raises(BackupError, match="deletion is not supported"):
+        client.request("DELETE", "/subscriptions/x/resourceGroups/rg", "2022-12-01")
+    session.request.assert_not_called()
+    client.allow_delete = True
+    client.request("DELETE", "/subscriptions/x/resourceGroups/rg", "2022-12-01")
+    session.request.assert_called_once()
+
+
 def test_http_retry_and_token_destination():
     client, session = client_with([response(429, headers={"Retry-After": "0"}), response(data={"ok": 1})])
     assert client.request("GET", "/subscriptions", "2022-12-01") == {"ok": 1}

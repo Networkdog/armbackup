@@ -1663,6 +1663,18 @@ def test_comparison_named_paths_missing_null_readonly_and_limits():
     assert compare(snapshot, current, NSG, complete=False)["status"] == "unknown"
 
 
+def test_an_added_named_entry_does_not_make_the_other_entries_look_changed():
+    def gateway(*names, port=80):
+        return {"properties": {"httpListeners": [{"name": name, "properties": {"port": port}} for name in names]}}
+
+    diff, _ = differences(gateway("admin", "api", "www"), gateway("api", "www"))
+    assert [(item["path"], item["afterPresent"]) for item in diff] == [("properties.httpListeners[admin]", False)]
+    assert [item["path"] for item in differences(gateway("API"), gateway("api", port=81))[0]] == [
+        "properties.httpListeners[api].name", "properties.httpListeners[api].properties.port"]
+    # Entries without a unique name can only be compared by position.
+    assert [item["path"] for item in differences(gateway("a", "a"), gateway("a", "a", port=81))[0]] == [
+        "properties.httpListeners[0].properties.port", "properties.httpListeners[1].properties.port"]
+
 def test_projection_is_independent_of_the_immutable_source_snapshot():
     raw = nsg()
     raw["properties"]["securityRules"][0]["properties"]["sourcePortRanges"] = []

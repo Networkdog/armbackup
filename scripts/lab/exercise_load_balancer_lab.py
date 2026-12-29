@@ -39,6 +39,7 @@ def run(path: Path, confirmation: str, test_group: str = "") -> None:
     if config.inventory_scope != "lab" or confirmation != config.group:
         raise BackupError("This owned-resource validation runner requires its exact test RG confirmation")
     console = LiveConsole.connect(config)
+    console.arm.allow_delete = True
     output = path.parent / f"load-balancer-experiment-{time.time_ns()}.local.json"
     evidence: JsonObject = {"scope": config.scope, "startedAt": utc_now(), "scenarios": [],
                             "targets": {}, "jobs": [], "safetyRuns": [], "httpChecks": 0}

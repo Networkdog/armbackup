@@ -392,8 +392,11 @@ def restore_order(graph: JsonObject, selected_ids: list[str]) -> list[str]:
 
 def bundle_definition(graph: JsonObject, roots: list[str], *, include_related: bool,
                       exclude_related: tuple[str, ...] | list[str] = (),
-                      require_restorable: bool = True) -> JsonObject:
+                      require_restorable: bool = True,
+                      only: frozenset[str] | None = None) -> JsonObject:
     selected = select_bundle(graph, roots, include_related=include_related, exclude_related=exclude_related)
+    if only is not None:
+        selected = [resource_id for resource_id in selected if resource_id.lower() in only]
     nodes = {node["id"].lower(): node for node in graph["nodes"]}
     for resource_id in selected:
         node = nodes[resource_id.lower()]

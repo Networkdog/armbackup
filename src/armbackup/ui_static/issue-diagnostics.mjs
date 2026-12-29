@@ -185,6 +185,9 @@ export function translateReasonFragment(rawText = "") {
   if (/RequestDisallowedByPolicy|DisallowedByPolicy/i.test(text)) {
     return "구독 또는 관리 그룹에 할당된 Azure Policy 정책에 의해 요청이 거부되었습니다.";
   }
+  if (/ScopeLocked/i.test(text)) {
+    return "대상이나 상위 범위의 읽기 전용(ReadOnly) 잠금 때문에 Azure가 변경을 거부했습니다.";
+  }
   if (/LinkedAuthorizationFailed/i.test(text)) {
     return "연결하려는 참조 리소스(서브넷·공용 IP·WAF·Key Vault 등)에 대한 관리 ID 권한이 부족합니다.";
   }
@@ -732,8 +735,8 @@ function classifyRootCause(combinedText, { level, details, job, diag, httpStatus
       steps: [
         "아래 '리소스별 실행 단계'에서 이미 적용된 리소스와 실패한 리소스·속성 경로를 먼저 확인하세요.",
         "Azure 포털과 [백업 현황]의 '새로고침'으로 대상 리소스의 현재 실제 상태를 확인하세요.",
-        job?.sourceRunId
-          ? "미적용 리소스만 이어서 처리하려면 알림의 '부분 적용 다시 검토'를 사용하고, 이전 상태로 되돌려야 한다면 보관된 안전 백업 시점을 선택해 복원을 검토하세요."
+        job?.recoveryPending
+          ? "복원·복제 화면에서 이어서 진행, 되돌리기, 그대로 두기 중 하나를 선택하세요. 고르기 전에는 아무것도 바꾸지 않습니다."
           : "안전 백업 시점과 현재 형상을 비교한 뒤 재적용 여부를 결정하세요.",
       ],
       quickAction: { label: "복원·복제 화면 열기", hash: "#restore" },

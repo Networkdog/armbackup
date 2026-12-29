@@ -22,6 +22,7 @@ def run(path: Path, confirmation: str, resume: Path | None = None, cleanup_only:
     if confirmation != config.group:
         raise BackupError("Exact owned LAB confirmation required")
     console = LiveConsole.connect(config)
+    console.arm.allow_delete = True
     seed = json.loads((path.parent / "complex-resources.local.json").read_bytes())
     if seed["scope"] != config.scope:
         raise BackupError("Gateway seed scope mismatch")

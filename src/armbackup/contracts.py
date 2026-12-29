@@ -227,6 +227,9 @@ class Archive(Protocol):
 
     def guard(self, key: str) -> AbstractContextManager[None]: ...
 
+    def held(self, key: str) -> bool:
+        """Whether an operation in this or another server process owns the lock."""
+
     def assert_lock(self) -> None: ...
 
 

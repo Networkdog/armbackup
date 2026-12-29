@@ -82,7 +82,7 @@ GET은 ARG 행이 아니라 실제 리소스 ID에 보낸다. API는 명시 over
 - **단일 패키지(`ARMBKP02`) + 바이트 오프셋 조회**: 실행마다 Discovery·매니페스트·완료 표식과 개별 리소스 스냅샷을 1개의 `.pack` 파일로 기록해 소형 Blob 난립과 `PutBlob`/`ListBlobs` 비용을 줄인다. 복원이나 변경 상세 조회 시에는 전체 파일을 받지 않고 헤더 색인의 `(offset, length)`로 해당 리소스 청크만 HTTP Range GET으로 읽고 SHA-256을 검증한다.
 - **자가 치유 월별 카탈로그(`catalog/v2/`)**: 백업 달력과 변경 이력은 `configSha256`·`prevDiff`만 담은 월별 세그먼트에서 즉시 조회한다. 카탈로그는 파생 뷰이며 `runs/v2/` 목록(`size`, `etag`)과 대조해 누락·고아·파손이 있으면 `.pack` 원본에서 자동 복구한다. 백업 만료 삭제 시에는 항상 카탈로그를 먼저 갱신한 뒤 `.pack`을 제거한다.
 - **구버전(`v1`) 호환 및 마이그레이션(`StorageManager`)**: 기존 `runs/<UTC-run-id>/{discovery,manifest,COMPLETE,resources/*}.json` 형식도 Dual-Read로 함께 읽으며, `DataMigrationManager`가 모든 스냅샷의 재독출 SHA-256 일치 여부를 검증한 뒤 `v2 .pack`으로 무손실 전환한다.
-- **내부 데이터·백업 보존 관리**: `InternalDataRetention`이 화면 캐시·만료 복원 계획·오래된 작업 이력·초과 설정 개정본을 상한 이내로 정리하고, `BackupRetentionManager`가 일별·주별·월별(GFS) 보존, 안전 백업 단기 보존, 최소 정상본 및 리소스별 최신본 보호 가드레일, 장기 보관 `.pack`의 Cool 티어 전환을 수행한다.
+- **내부 데이터·백업 보존 관리**: `InternalDataRetention`이 화면 캐시·만료 복원 계획·오래된 작업 이력·초과 설정 개정본을 상한 이내로 정리하고, `BackupRetentionManager`가 일별·주별·월별(GFS) 보존, 안전 백업 단기 보존, 최소 정상본 및 리소스별 최신본 보호 가드레일(처리 방법을 정하지 않은 멈춘 작업의 기록과 안전 백업 포함), 장기 보관 `.pack`의 Cool 티어 전환을 수행한다.
 
 | 상태 | 의미 |
 | --- | --- |

@@ -721,6 +721,13 @@ def restore_projection(raw: JsonObject, resource_type: str) -> tuple[JsonObject,
         isolation = props.pop("networkIsolationEnabled", None)
         if isolation is not None and not isinstance(isolation, bool):
             raise BackupError("Invalid observed network-isolation flag")
+        if isolation:
+            omissions.append({
+                "path": "properties.networkIsolationEnabled",
+                "change": "dropped",
+                "reason": "사설 전용 배포 계층(Network Isolated)은 만든 뒤에 바꿀 수 없어 요청에서 제외합니다. "
+                          "공용 IP 없이 복제하려면 대상 구독에 EnableApplicationGatewayNetworkIsolation 기능을 먼저 등록해야 합니다.",
+            })
         backlinks = {
             "frontendIPConfigurations": ("httpListeners", "listeners"),
             "frontendPorts": ("httpListeners", "listeners"),
@@ -733,7 +740,7 @@ def restore_projection(raw: JsonObject, resource_type: str) -> tuple[JsonObject,
             "probes": ("backendHttpSettings", "backendSettings"),
             "sslCertificates": ("httpListeners", "listeners"),
             "sslProfiles": ("httpListeners", "listeners"),
-            "rewriteRuleSets": ("requestRoutingRules", "pathRules"),
+            "rewriteRuleSets": ("requestRoutingRules", "urlPathMaps", "pathRules"),
         }
         own = str(raw.get("id", "")).lower()
         for collection, fields in backlinks.items():
@@ -747,6 +754,9 @@ def restore_projection(raw: JsonObject, resource_type: str) -> tuple[JsonObject,
                     if any(not isinstance(item, dict) or not str(item.get("id", "")).lower().startswith(own + "/")
                            for item in values):
                         raise BackupError("Gateway response backlink points outside the captured resource")
+        for rewrite in props.get("rewriteRuleSets", []) if isinstance(props.get("rewriteRuleSets"), list) else []:
+            if isinstance(rewrite, dict):
+                rewrite.pop("type", None)
         for index, listener in enumerate(props.get("httpListeners", []) if isinstance(props.get("httpListeners"), list) else []):
             if not isinstance(listener, dict) or not isinstance(listener.get("properties"), dict):
                 continue

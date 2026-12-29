@@ -365,7 +365,8 @@ export function readableJob(job) {
   }
   const actions = { backup: "백업", policy: "대상 설정 저장", restore: "복원",
     "bundle-backup": job.origin === "status" ? "개별 항목 백업" : "묶음 백업",
-    "bundle-restore": job.operationMode === "clone" ? "단일·묶음 복제" : "단일·묶음 복원",
+    "bundle-restore": job.recovery ? (job.recovery.choice === "undo" ? "되돌리기" : "이어서 진행")
+      : job.operationMode === "clone" ? "단일·묶음 복제" : "단일·묶음 복원",
     purge: "모든 백업 삭제",
     maintenance: "저장소 보존 정리",
     migration: "백업 포맷 마이그레이션" };
@@ -389,7 +390,12 @@ export function jobFailureError(current) {
   const friendly = summarizeJobError(current);
   const raw = String(current.error || "작업 실패").trim();
   const reasonText = friendly || raw;
-  const rollbackWarning = current.warning ? "\nAzure가 변경됐을 수 있습니다. 실패는 롤백을 의미하지 않습니다." : "";
+  const rollbackWarning = current.recoveryPending
+    ? "\n자동으로 되돌리지 않았습니다. 복원·복제 화면에서 처리 방법을 선택하세요."
+    : current.recoveryError
+      ? "\n작업 기록을 저장하지 못해 이어서 진행하거나 되돌릴 수 없습니다. Azure 상태를 확인하고 안전 백업으로 복원하세요."
+      : current.recoveryPending === false ? "\nAzure 리소스는 작업 전과 같습니다."
+        : current.warning ? "\nAzure가 변경됐을 수 있습니다. 실패는 롤백을 의미하지 않습니다." : "";
   return new ConsoleError(
     `${stage}${reasonText}${current.safetyRunId ? ` · 안전 백업 ${current.safetyRunId}` : ""}${rollbackWarning}`,
     0,
@@ -555,6 +561,9 @@ export class LiveClient {
   async bundle(runId) { return this.request(`/api/bundle?runId=${encodeURIComponent(runId)}`); }
   async bundleAnalyze(input) { return this.request("/api/bundle/analyze", input); }
   async bundleReview(input) { return this.request("/api/bundle/review", input); }
+  async recoveries() { return this.request("/api/bundle/recovery"); }
+  async reviewRecovery(input) { return this.request("/api/bundle/recovery/review", input); }
+  async keepRecovery(jobId) { return this.request("/api/bundle/recovery/keep", { jobId }); }
   async diagnostics(resourceId) { return this.request(`/api/diagnostics?resourceId=${encodeURIComponent(resourceId)}`); }
   async historyDetail(record) {
     const query = new URLSearchParams({ beforeRunId: record.beforeRunId,

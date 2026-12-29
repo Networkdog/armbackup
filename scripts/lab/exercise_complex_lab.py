@@ -28,6 +28,7 @@ def run(path: Path, mode: str, confirmation: str, resume_run: str = "", complete
     if definition["scope"] != config.scope:
         raise BackupError("Complex validation scope mismatch")
     console = LiveConsole.connect(config)
+    console.arm.allow_delete = True
     suffix = "-partial" if complete_partial else "-resumed" if resume_run else ""
     evidence_path = path.parent / f"complex-{mode}{suffix}.local.json"
     if evidence_path.exists():
